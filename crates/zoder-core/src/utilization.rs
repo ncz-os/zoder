@@ -726,6 +726,17 @@ impl RouteKnobSettings {
         self.provider.is_empty() && self.account.is_empty()
     }
 
+    /// Resolve the provider defaults for `provider`.
+    pub fn provider_defaults(&self, provider: Provider) -> ProviderKnobDefaults {
+        // Trim the key as well so a hand-edited `provider.openai_codex  `
+        // entry resolves like the canonical key.
+        self.provider
+            .iter()
+            .find(|(key, _)| key.trim() == provider_config_key(provider))
+            .map(|(_, value)| value.clone())
+            .unwrap_or_default()
+    }
+
     fn normalized_account_key(
         &self,
         provider: Provider,
@@ -741,17 +752,6 @@ impl RouteKnobSettings {
             account_id.trim(),
             plan.trim()
         ))
-    }
-
-    /// Resolve the provider defaults for `provider`.
-    pub fn provider_defaults(&self, provider: Provider) -> ProviderKnobDefaults {
-        // Trim the key as well so a hand-edited `provider.openai_codex  `
-        // entry resolves like the canonical key.
-        self.provider
-            .iter()
-            .find(|(key, _)| key.trim() == provider_config_key(provider))
-            .map(|(_, value)| value.clone())
-            .unwrap_or_default()
     }
 
     /// Resolve the account override configured under the exact canonical
