@@ -552,15 +552,15 @@ fn a_truncated_diff_is_classified_diff_truncated_in_the_result() {
     );
 }
 
-/// REGRESSION: `--exclude` globs are applied when the diff is acquired, so a
-/// repo whose excluded files push the raw diff past the 1 MiB cap reviews the
-/// kept files instead of failing with `diff_truncated`. The unexcluded control
-/// run proves the fixture really is over the cap; the excluded run must reach
-/// the reviewer with the kept change only and be approved.
+/// REGRESSION: exclusions apply before acquisition, but removing any changed
+/// file still makes the requested whole-diff review incomplete.
 #[tokio::test]
-async fn excluded_files_keep_a_raw_diff_over_the_cap_reviewable() {
+async fn a_partial_exclusion_set_refuses_to_approve() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let repo = seed_repo_with_generated_file(dir.path());
+    let repo = seed_repo(dir.path());
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    std::fs::write(repo.join("src/kept.rs"), "fn main() {}\n").unwrap();
+    std::fs::write(repo.join("src/excluded.rs"), "fn generated() {}\n").unwrap();
 
     let provider = MockServer::start().await;
     Mock::given(method("POST"))
@@ -583,54 +583,72 @@ async fn excluded_files_keep_a_raw_diff_over_the_cap_reviewable() {
         .await;
     seed_home_with_provider(dir.path(), &provider.uri());
 
-    let control = run(zoder(dir.path()).current_dir(&repo).args([
-        "--json",
-        "review",
-        "--scope",
-        "working-tree",
-    ]));
-    assert_eq!(
-        json_code(&control).as_deref(),
-        Some("diff_truncated"),
-        "fixture must be over the cap without --exclude: stdout:\n{}\nstderr:\n{}",
-        stdout(&control),
-        stderr(&control)
-    );
-
     let output = run(zoder(dir.path()).current_dir(&repo).args([
         "--json",
         "review",
         "--scope",
         "working-tree",
         "--exclude",
-        "src/*.h",
+        "src/excluded.rs",
     ]));
-    assert_eq!(
+    assert_ne!(
         exit_code(&output),
         exit_code::SUCCESS,
-        "excluded files must drop before the cap: stdout:\n{}\nstderr:\n{}",
+        "a partial exclusion set cannot be approved: stdout:\n{}\nstderr:\n{}",
         stdout(&output),
         stderr(&output)
     );
     let doc = single_json_document(&output);
-    assert!(doc.get("failure").is_none(), "{doc}");
-    assert_eq!(doc["verdict"], "approve", "{doc}");
+    assert_ne!(doc["verdict"], "approve", "{doc}");
+    assert_eq!(json_code(&output).as_deref(), Some("config"), "{doc}");
+    assert!(
+        doc["exclusions"]["count"].as_u64().unwrap_or(0) > 0,
+        "{doc}"
+    );
+    assert!(provider.received_requests().await.unwrap().is_empty());
+}
 
-    let sent: String = provider
-        .received_requests()
-        .await
-        .expect("request recording is on")
-        .iter()
-        .map(|r| String::from_utf8_lossy(&r.body).into_owned())
-        .collect();
-    assert!(
-        sent.contains("+two"),
-        "the kept change must reach the reviewer"
+/// REGRESSION: a reviewer whose response omits its model cannot prove which
+/// reviewer served an approval.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_missing_response_model_does_not_approve() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let repo = seed_repo(dir.path());
+    std::fs::write(repo.join("change.rs"), "fn main() {}\n").unwrap();
+
+    let provider = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": "mock",
+            "object": "chat.completion",
+            "created": 0,
+            "model": null,
+            "choices": [{
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": "{\"verdict\":\"approve\",\"summary\":\"No concrete defects.\",\"findings\":[],\"next_steps\":[]}",
+                },
+                "finish_reason": "stop",
+            }],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+        })))
+        .mount(&provider)
+        .await;
+    seed_home_with_provider(dir.path(), &provider.uri());
+
+    let output = run(zoder(dir.path())
+        .current_dir(&repo)
+        .args(["--json", "review"]));
+    assert_ne!(
+        exit_code(&output),
+        exit_code::SUCCESS,
+        "stdout:\n{}\nstderr:\n{}",
+        stdout(&output),
+        stderr(&output)
     );
-    assert!(
-        !sent.contains("padding-padding"),
-        "excluded content must not reach the reviewer"
-    );
+    let doc = single_json_document(&output);
+    assert_ne!(doc["verdict"], "approve", "{doc}");
 }
 
 /// A successful review must NOT carry a `failure` field: the field is
