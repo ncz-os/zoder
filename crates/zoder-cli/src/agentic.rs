@@ -4229,7 +4229,12 @@ fn build_diff(
             let d = run_git_diff(cwd, &["diff", &format!("{b}...HEAD")])?;
             Ok((format!("branch (base {b})"), d))
         }
-        ReviewScope::Auto => unreachable!(),
+        // `effective` is built from `scope` two matches up: `Auto` resolves
+        // to `WorkingTree` on a dirty tree and to `Branch` otherwise, so this
+        // arm is unreachable by construction.
+        ReviewScope::Auto => {
+            anyhow::bail!("review incomplete: unresolved review scope")
+        }
     }
 }
 
@@ -5195,6 +5200,7 @@ struct ChunkTask {
 /// What one completed chunk contributes to the review. `cost_usd` and
 /// `receipts` cover EVERY call the chunk made (an invalid first reply, its
 /// repair, a rejected candidate), not only the call whose verdict is used.
+#[derive(Debug)]
 struct ChunkOutcome {
     completion: Completion,
     review: ReviewOutput,
@@ -5218,6 +5224,54 @@ struct PinnedModel {
 struct IndexedChunkOutcome {
     idx: usize,
     outcome: ChunkOutcome,
+}
+
+/// Merge the first chunk with the later parallel outcomes back into chunk
+/// order. Returns the ordered outcomes (slot `i` holds chunk `i`).
+///
+/// An out-of-range index, a duplicate index, or a missing slot is an
+/// incomplete review and fails closed (never an approval); the caller turns
+/// the error into the incomplete-review path.
+fn build_ordered_chunk_outcomes(
+    first: ChunkOutcome,
+    parallel_outcomes: Vec<IndexedChunkOutcome>,
+    total: usize,
+) -> anyhow::Result<Vec<ChunkOutcome>> {
+    let mut ordered: Vec<Option<ChunkOutcome>> =
+        std::iter::repeat_with(|| None).take(total).collect();
+    *ordered
+        .get_mut(0)
+        .ok_or_else(|| anyhow::anyhow!("review incomplete: chunk plan is empty"))? = Some(first);
+    for outcome in parallel_outcomes {
+        let slot = ordered.get_mut(outcome.idx).ok_or_else(|| {
+            anyhow::anyhow!(
+                "review incomplete: chunk index {} out of range for {} planned chunks",
+                outcome.idx,
+                total
+            )
+        })?;
+        if slot.is_some() {
+            anyhow::bail!(
+                "review incomplete: duplicate result for chunk {} of {}",
+                outcome.idx + 1,
+                total
+            );
+        }
+        *slot = Some(outcome.outcome);
+    }
+    ordered
+        .into_iter()
+        .enumerate()
+        .map(|(idx, slot)| {
+            slot.ok_or_else(|| {
+                anyhow::anyhow!(
+                    "review incomplete: missing result for chunk {} of {}",
+                    idx + 1,
+                    total
+                )
+            })
+        })
+        .collect()
 }
 
 /// Run the later chunks of one reviewer through `buffer_unordered`: at most
@@ -5804,16 +5858,11 @@ async fn complete_review_chunks_with_concurrency(
         run_parallel_chunks(cli, eng, author_models, system, tasks, blocker, concurrency).await?;
 
     // ---- the deterministic merge, in CHUNK order ------------------------
-    let mut ordered: Vec<Option<ChunkOutcome>> =
-        std::iter::repeat_with(|| None).take(users.len()).collect();
-    ordered[0] = Some(first);
-    for outcome in parallel_outcomes {
-        ordered[outcome.idx] = Some(outcome.outcome);
-    }
+    let ordered: Vec<ChunkOutcome> =
+        build_ordered_chunk_outcomes(first, parallel_outcomes, users.len())?;
     let mut chunk_records: Vec<ChunkCompletion> = Vec::with_capacity(users.len());
     let mut reviews: Vec<ReviewOutput> = Vec::with_capacity(users.len());
-    for (idx, slot) in ordered.into_iter().enumerate() {
-        let outcome = slot.expect("every completed chunk has its plan slot");
+    for (idx, outcome) in ordered.into_iter().enumerate() {
         if idx > 0 && mixed_model_chunk(&pin.served, &outcome.completion.model) {
             anyhow::bail!(
                 "review chunk {}/{} was served by {}, after earlier chunks were served by {}; refusing a mixed-model approval",
@@ -24639,6 +24688,84 @@ data: [DONE]\n\n";
             mixed_model_chunk("model-a", "model-b"),
             "a chunk served by a different model is a mixed-model approval"
         );
+    }
+
+    fn stub_chunk_outcome(marker: &str) -> ChunkOutcome {
+        ChunkOutcome {
+            completion: Completion {
+                requested_model: "model-a".into(),
+                model: "model-a".into(),
+                content: marker.into(),
+                cost_usd: 0.0,
+                receipts: Vec::new(),
+                chunks: 1,
+                length_exhausted: false,
+                max_tokens: 0,
+            },
+            review: ReviewOutput {
+                verdict: "comment".into(),
+                summary: marker.into(),
+                findings: Vec::new(),
+                next_steps: Vec::new(),
+                escalation_reason: None,
+                forced_family_conflict: false,
+                filtered_findings: Vec::new(),
+            },
+            structured: true,
+            skipped: Vec::new(),
+            escalation_reason: None,
+            forced: false,
+            cost_usd: 0.0,
+            receipts: Vec::new(),
+        }
+    }
+
+    fn chunk_markers(ordered: &[ChunkOutcome]) -> Vec<String> {
+        ordered.iter().map(|o| o.review.summary.clone()).collect()
+    }
+
+    /// The deterministic chunk merge is a pure helper: valid outcomes land in
+    /// plan order regardless of arrival order; an out-of-range index, a
+    /// duplicate index, or a missing slot is an incomplete review and fails
+    /// closed (an error, never an approval).
+    #[test]
+    fn ordered_chunk_merge_validates_and_restores_plan_order() {
+        let later = |idx: usize, marker: &str| IndexedChunkOutcome {
+            idx,
+            outcome: stub_chunk_outcome(marker),
+        };
+        // Arrival order must not matter: reversed input still merges in plan
+        // order.
+        let forward = build_ordered_chunk_outcomes(
+            stub_chunk_outcome("c0"),
+            vec![later(1, "c1"), later(2, "c2")],
+            3,
+        )
+        .expect("valid outcomes must merge");
+        let reversed = build_ordered_chunk_outcomes(
+            stub_chunk_outcome("c0"),
+            vec![later(2, "c2"), later(1, "c1")],
+            3,
+        )
+        .expect("valid outcomes must merge in any arrival order");
+        assert_eq!(chunk_markers(&forward), vec!["c0", "c1", "c2"]);
+        assert_eq!(chunk_markers(&reversed), chunk_markers(&forward));
+
+        let err = build_ordered_chunk_outcomes(stub_chunk_outcome("c0"), vec![later(3, "c3")], 3)
+            .expect_err("an out-of-range index is an incomplete review");
+        assert!(err.to_string().contains("review incomplete"), "{err:#}");
+
+        let err = build_ordered_chunk_outcomes(
+            stub_chunk_outcome("c0"),
+            vec![later(1, "c1"), later(1, "c1-dup")],
+            3,
+        )
+        .expect_err("a duplicate index is an incomplete review");
+        assert!(err.to_string().contains("review incomplete"), "{err:#}");
+
+        let err = build_ordered_chunk_outcomes(stub_chunk_outcome("c0"), vec![], 2)
+            .expect_err("a missing slot is an incomplete review");
+        assert!(err.to_string().contains("review incomplete"), "{err:#}");
     }
 
     fn fp_finding(location: &Option<String>, title: &str, disposition: &str) -> Finding {

@@ -487,6 +487,10 @@ impl ConnectedTransport {
 pub enum TransportReader {
     Unix(tokio::io::ReadHalf<UnixStream>),
     ChildStdout(tokio::process::ChildStdout),
+    /// Placeholder that allocates no descriptors and reports EOF when read.
+    /// Used with `std::mem::replace` after the live half has been moved out;
+    /// it is never part of a live I/O path.
+    Inert,
 }
 
 /// Write-half of a connected ACP transport (works for either a Unix socket or a
@@ -494,6 +498,10 @@ pub enum TransportReader {
 pub enum TransportWriter {
     Unix(tokio::io::WriteHalf<UnixStream>),
     ChildStdin(tokio::process::ChildStdin),
+    /// Placeholder that allocates no descriptors. Writes and flushes are
+    /// rejected; shutdown is a no-op. Used with `std::mem::replace` after the
+    /// live half has been moved out; it is never part of a live I/O path.
+    Inert,
 }
 
 /// Selects which agentic engine `run_agent_dispatch` drives. Today: the local
@@ -533,6 +541,7 @@ impl tokio::io::AsyncRead for TransportReader {
         match &mut *self {
             TransportReader::Unix(r) => std::pin::Pin::new(r).poll_read(cx, buf),
             TransportReader::ChildStdout(r) => std::pin::Pin::new(r).poll_read(cx, buf),
+            TransportReader::Inert => std::task::Poll::Ready(Ok(())),
         }
     }
 }
@@ -546,6 +555,10 @@ impl tokio::io::AsyncWrite for TransportWriter {
         match &mut *self {
             TransportWriter::Unix(w) => std::pin::Pin::new(w).poll_write(cx, buf),
             TransportWriter::ChildStdin(w) => std::pin::Pin::new(w).poll_write(cx, buf),
+            TransportWriter::Inert => std::task::Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "write on placeholder transport half",
+            ))),
         }
     }
     fn poll_flush(
@@ -555,6 +568,10 @@ impl tokio::io::AsyncWrite for TransportWriter {
         match &mut *self {
             TransportWriter::Unix(w) => std::pin::Pin::new(w).poll_flush(cx),
             TransportWriter::ChildStdin(w) => std::pin::Pin::new(w).poll_flush(cx),
+            TransportWriter::Inert => std::task::Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "flush on placeholder transport half",
+            ))),
         }
     }
     fn poll_shutdown(
@@ -564,6 +581,7 @@ impl tokio::io::AsyncWrite for TransportWriter {
         match &mut *self {
             TransportWriter::Unix(w) => std::pin::Pin::new(w).poll_shutdown(cx),
             TransportWriter::ChildStdin(w) => std::pin::Pin::new(w).poll_shutdown(cx),
+            TransportWriter::Inert => std::task::Poll::Ready(Ok(())),
         }
     }
 }
@@ -4905,17 +4923,15 @@ pub(crate) async fn run_goose_agent_with_conn<F: FnMut(AgentEvent)>(
 /// The placeholder is never read from because `kill_child()` only mutates
 /// `conn.child`. Real I/O flows through the moved halves.
 fn dummy_reader() -> TransportReader {
-    // `tokio::io::empty()` returns an `Empty` reader that always yields
-    // EOF; we route it through `Unix` so the enum variant is generic. It
-    // will never be polled.
-    let (a, _b) = tokio::net::UnixStream::pair().expect("unix stream pair");
-    TransportReader::Unix(tokio::io::split(a).0)
+    // Infallible placeholder: allocates no descriptors and reports EOF if
+    // ever polled. It is never polled because `kill_child()` only mutates
+    // `conn.child`; real I/O flows through the moved halves.
+    TransportReader::Inert
 }
 
 /// Symmetric placeholder for [`TransportWriter`].
 fn dummy_writer() -> TransportWriter {
-    let (a, _b) = tokio::net::UnixStream::pair().expect("unix stream pair");
-    TransportWriter::Unix(tokio::io::split(a).1)
+    TransportWriter::Inert
 }
 
 /// Core goose driver: speak the standard ACP handshake, session, and prompt
@@ -6210,6 +6226,27 @@ mod tests {
     // every call site.
     #![allow(clippy::cloned_ref_to_slice_refs)]
     use super::*;
+
+    /// Placeholder transport halves construct infallibly, allocate no
+    /// descriptors, and are never part of a live I/O path: the reader
+    /// reports EOF and the writer rejects writes.
+    #[tokio::test]
+    async fn placeholder_halves_construct_infallibly_and_read_eof_reject_writes() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut reader = dummy_reader();
+        let mut buf = [0u8; 8];
+        let n = reader
+            .read(&mut buf)
+            .await
+            .expect("placeholder reader must report EOF");
+        assert_eq!(n, 0, "placeholder reader must report EOF (0 bytes)");
+        let mut writer = dummy_writer();
+        let err = writer
+            .write(b"x")
+            .await
+            .expect_err("placeholder writer must reject writes");
+        assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
+    }
 
     /// The verbatim `turn_complete.content` zeroclaw 0.8.3 sends when every
     /// provider attempt fails. Captured from a real run: an agent alias
@@ -11113,12 +11150,10 @@ mod tests {
     /// `mem::replace` in the Elapsed-branch test below has somewhere
     /// to put the moved halves.
     fn dummy_reader_for_tests() -> TransportReader {
-        let (a, _b) = tokio::net::UnixStream::pair().expect("unix stream pair");
-        TransportReader::Unix(tokio::io::split(a).0)
+        TransportReader::Inert
     }
     fn dummy_writer_for_tests() -> TransportWriter {
-        let (a, _b) = tokio::net::UnixStream::pair().expect("unix stream pair");
-        TransportWriter::Unix(tokio::io::split(a).1)
+        TransportWriter::Inert
     }
 
     #[tokio::test]
