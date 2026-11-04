@@ -1,0 +1,113 @@
+# freebuff/FB121-20261102 — review and landing record (FB121 collector, 2026-11-04)
+
+Branch: `freebuff/FB121-20261102`. Tip reviewed here:
+`75b956710c59fbfefac908f31eb59cc0180fe644` (merge of `origin/master`
+`608332f4` into the branch, on top of the three FB121 commits `1f2cbca0`,
+`e7e252ba`, `eda3b204`). Nothing was merged by this pass: landing is the
+merge pass's job.
+
+No `FREEBUFF-BATCH10-SUMMARY.md` exists in the repository or on any ref, so
+the task text for the batch was taken from the branch's own `PLAN-FB121.md`
+(task, per-item BEFORE/FIX/TESTS statements, and the landing notes) and each
+claim was checked against the source, not the prose.
+
+## What the branch changes
+
+| Item | Files | Behaviour |
+|---|---|---|
+| F4r | `crates/zoder-cli/src/agentic.rs` | `review_gate_parse` returns `GatedReview::{Verdict, Unparseable}`. A strict whole-reply verdict or a *blocking* verdict object embedded in prose votes; an approve-shaped extraction and a verdict-less reply (prose-only or empty) become `Unparseable` and are pushed as a non-voting `ReviewerSlot::Failed`, so the panel reports an incomplete/unavailable review instead of `review_blocked`. |
+| F5.2 | `crates/zoder-cli/src/agentic.rs` | `author_failed_with_empty_diff(err, empty) = err.is_some() && empty`, computed once (`agentic.rs:10756`) and used by BOTH the `--check` gate (`:10759`) and the review gate (`:11118`, function at `:9709`). The session-limit arm keeps its own wording and stays first. The skip records the author error, so teardown attributes the real cause. |
+| F5.5 | `crates/acp-client/src/lib.rs` | `session_new_reject_message(had_session_id, err)` (`:6024`): a rejected *resume* keeps `session/new resume failed: {err}`, a *fresh* create says `session/new failed: {err}`. Both call sites pass `effective_session_id.is_some()` (`:3035`, `:4990`). |
+
+## Branch state
+
+`git merge-base --is-ancestor origin/master HEAD` holds: the branch already
+carries master (`608332f4`) as an ancestor, so no rebase or merge was needed
+and none was performed. The branch is three commits plus the three FB121
+source files over master; it touches no other path and introduces no
+conflict marker.
+
+## Not superseded
+
+The defects still reproduce on the reviewed tree; nothing on master already
+fixes them:
+
+- The loop path was already strict (`run_loop_review_once` maps any
+  non-structured reply to `reviewer_unavailable`), so F4r is panel-only, as
+  the plan states. Before F4r the panel counted the fail-closed
+  `request_changes` as an `Ok` vote.
+- Before F5.2 the `--check` gate skipped only on `author_session_limit`
+  (`agentic.rs:10620`, `:10759`); any other author failure with an empty
+  diff still ran the check. On the review side the session-limit arm is
+  still its own branch (`:11096`), just ahead of the new generalized arm.
+- Before F5.5 both drivers bailed with `session/new resume failed: {err}` on
+  a fresh `session/new`.
+
+## Findings disposition (each checked against source and tests)
+
+| Finding | Verdict | Evidence |
+|---|---|---|
+| F4r is a fail-open: a panel of one `approve` plus one prose-only reply now exits 0 (`comment`, `complete=false`) where it used to block | **Not a defect** — intended, still fail-closed | The change removes a *synthetic* block for a review that never happened; it never converts a real block. `aggregate_review_verdicts` (`agentic.rs:7171`) keeps `worst_rank >= 2 -> request_changes`, so a blocking verdict object embedded in prose still blocks (`review_gate_keeps_a_prose_embedded_block_voting`), and an all-prose panel yields `ok_models == 0` -> `request_changes` + `reviewers_unavailable` (`cmd_review`'s `ok_models == 0` bail). An incomplete panel is reported `complete=false`, never `complete=true` with `approve`. Pinned by `prose_only_panel_is_unavailable_not_a_block`. |
+| F4r leaks into the loop path | **Not a defect** | `review_gate_parse` has one non-test caller, `agentic.rs:6475` (the `zoder review` panel). The loop uses `strict_review` at `agentic.rs:1352` and errors when it is not a structured review. |
+| F4r drops the reviewer's raw reply from the audit trail | **Fixed in the landing pass before this review** | The `Unparseable` arm now takes the trail from the turn's own `c.content`, not from the fail-closed `ReviewOutput` the gate synthesized, and wraps over-long replies in the 2000-char cap. |
+| F5.2 skip could resolve the loop as success | **Not a defect** | `decide_loop_resolution` (`agentic.rs:9339`) needs `check_satisfied`, which for a configured check is `check_passed == Some(true)`; the skip leaves `None`. An empty diff is also not `substance_accept_eligible` (`:4577`), which the anti-gaming guard rejects. `resolved` is the only gate for committing (`:11460`, `:11770`, `:11888`). |
+| F5.2 leaves `--check` un-run silently | **Not a defect** | Same honest record as the session-limit arm: `check_passed: None` with the configured command still recorded, and the skip is printed and written to `review_error`. |
+| F5.2 skip still blames the reviewer at teardown | **Not a defect** | `loop_failure` prefers the author error (author-priority); pinned by `loop_failure_names_non_limit_author_cause_after_skipped_review`. |
+| F5.5 message change breaks the session-limit classification (so retry/fallback would change) | **Not a defect** | `is_session_limit_message` (`acp-client/src/lib.rs:5845`) matches the daemon's verbatim message — `"session limit"` with `-32001` — which both wordings carry unchanged. Pinned by `mr1_reliability_regression`'s fresh-wording assertion (`:14346`). |
+| F5.5 maps a rejected resume to the fresh wording (or the reverse) | **Not a defect** | Both call sites pass the bool captured from `effective_session_id` *before* the attempt: `:2964-2969` then `:3035`, and `:4885-4890` then `:4990`. `effective_session_id` is `opts.session_id` or the persisted record's id, exactly what `session/new` sent. Pinned by `session_new_reject_message_names_the_attempt` (`:14359`) and by the two drivers' fresh-reject tests. |
+| F4r double-counts cost or drops a receipt | **Not a defect** | `total_cost += c.cost_usd` / `receipts.extend(c.receipts)` run once, before the gate match (`agentic.rs:6469-6473`). |
+| `parse_review` became dead code (clippy `dead_code`) | **Not a defect** | It has many unit-test callers and is annotated `#[cfg_attr(not(test), allow(dead_code))]` with a doc pointer at the gate (`agentic.rs:3108`). |
+| `PLAN-FB121.md` is developer scratch | **Not a defect** | The plan is this family's standard deliverable and is present for the other landing passes; it records the BEFORE/FIX/TESTS evidence per item. |
+
+## Checks run on this host
+
+- `cargo test --workspace` on the reviewed tree (branch tip `75b95671`):
+  **2557 passed / 0 failed / 2 ignored** across 30 suites. This collector
+  changed no Rust code, so that is also the after count: two consecutive
+  full runs on this tree (the run that produced the review and the run
+  after this file was added) both measured 2557 / 0. The `PLAN-FB121.md` landing
+  notes record 2489 / 1
+  (`reaper::tests::a_teardown_with_a_leftover_still_reaps_it_and_converges_in_one_round`,
+  an environmental reaper-round/process-table dependency) on the pre-rebase
+  tree and 2555 / 0 on the rebased one; neither reproduces here.
+- `rustfmt --check` with the pinned toolchain (1.96.1, rustfmt 1.9.0): clean
+  on both touched files. `cargo fmt --all` was deliberately not run.
+- `cargo clippy -D warnings` is not clean on this host for reasons outside
+  the branch (recorded in the plan: agent-descriptor corpus, reaper doc
+  comment, mnemos `await_holding_lock`, several agentic `needless_borrow`).
+  No new clippy finding lands inside the branch's hunks.
+
+## Review
+
+Two non-author models reviewed the change; neither is the author family and
+neither served it a summary in place of code.
+
+1. **`cerberus-reviewer`** (CERBERUS llama-server, `gpt-oss-20b`) —
+   **APPROVE**, zero findings, in two runs: a source-excerpt adjudication of
+   the five fail-closed invariants, and `zoder review --base origin/master`
+   over the branch (one chunk, complete, 0 findings). The same model's
+   prose scorecard in the plain-text run was discarded as boilerplate; it
+   carries no evidence.
+2. **`tydeus-reviewer`** (TYDEUS llama-server) — **APPROVE**, five findings
+   all dispositioned *disproved* above. Its one objection (a prose-only slot
+   not blocking) is the intended contract change tracked in the findings
+   table, where the surviving blockers — embedded blocking verdicts,
+   all-fail panels, and the loop path — are pinned by tests. Its
+   "excerpts insufficient" hits were re-asked with the exact excerpts.
+3. `zoder review --base origin/master --model tydeus-reviewer --json`
+   (in-tree review of the branch): `approve`, `complete: true`, 0 findings.
+
+Verdict: **APPROVE** — no real defect found; no correct code was changed to
+satisfy a disproved claim.
+
+## Unverified
+
+- No live-daemon end-to-end run of the panel or the loop: both need a
+  running engine session and a review provider, and the branch's own tests
+  drive them through mocks. The panel and loop conclusions above rest on the
+  unit/aggregate tests and on source reading.
+- `cargo clippy -D warnings` cannot be shown clean on this host for reasons
+  outside the branch (see above).
+- The pinned 1.96.1 toolchain was used for `rustfmt --check` only; the build
+  and test run used the host's `cargo` 1.97.1, which satisfies the pin's
+  components but is a newer compiler than the pinned one.
