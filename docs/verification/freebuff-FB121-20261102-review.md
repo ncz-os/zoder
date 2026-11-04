@@ -11,21 +11,48 @@ the task text for the batch was taken from the branch's own `PLAN-FB121.md`
 (task, per-item BEFORE/FIX/TESTS statements, and the landing notes) and each
 claim was checked against the source, not the prose.
 
+## Scope of this record on its continuation branch
+
+This record was written against the reviewed tip `75b95671` above, which
+carried the three FB121 source changes. It was re-applied by cherry-pick onto
+the continuation head branch `freebuff/FB121-20261102-r2` (cut from master
+`608332f4`), and that branch does **not** carry those three commits:
+`eda3b204`, `e7e252ba` and `1f2cbca0` are all outside `master` and are not
+part of `r2`. Consequently, on `r2`:
+
+- `review_gate_parse` (`crates/zoder-cli/src/agentic.rs:3155`) still returns
+  `ReviewOutput` and still fails an approve-shaped extraction closed into
+  `request_changes` — the pre-F4r behaviour. `GatedReview` does not exist.
+- `author_failed_with_empty_diff` does not exist; the `--check` gate still
+  skips only on `author_session_limit` — the pre-F5.2 behaviour.
+- `session_new_reject_message` does not exist; a fresh `session/new` failure
+  still reports `session/new resume failed:` — the pre-F5.5 behaviour.
+
+So the three sections below describe the reviewed branch, and they hold
+**only** for a tree that contains its three commits. Where this record is
+carried on a branch without them, the items are *unfixed on that tree*, not
+verified on it. Every line citation in the table is likewise a citation into
+`75b95671`, not into `r2` (on `r2`, `agentic.rs:10756` and
+`acp-client/src/lib.rs:6024` are unrelated lines).
+
 ## What the branch changes
 
 | Item | Files | Behaviour |
 |---|---|---|
 | F4r | `crates/zoder-cli/src/agentic.rs` | `review_gate_parse` returns `GatedReview::{Verdict, Unparseable}`. A strict whole-reply verdict or a *blocking* verdict object embedded in prose votes; an approve-shaped extraction and a verdict-less reply (prose-only or empty) become `Unparseable` and are pushed as a non-voting `ReviewerSlot::Failed`, so the panel reports an incomplete/unavailable review instead of `review_blocked`. |
-| F5.2 | `crates/zoder-cli/src/agentic.rs` | `author_failed_with_empty_diff(err, empty) = err.is_some() && empty`, computed once (`agentic.rs:10756`) and used by BOTH the `--check` gate (`:10759`) and the review gate (`:11118`, function at `:9709`). The session-limit arm keeps its own wording and stays first. The skip records the author error, so teardown attributes the real cause. |
-| F5.5 | `crates/acp-client/src/lib.rs` | `session_new_reject_message(had_session_id, err)` (`:6024`): a rejected *resume* keeps `session/new resume failed: {err}`, a *fresh* create says `session/new failed: {err}`. Both call sites pass `effective_session_id.is_some()` (`:3035`, `:4990`). |
+| F5.2 | `crates/zoder-cli/src/agentic.rs` | `author_failed_with_empty_diff(err, empty) = err.is_some() && empty`, computed once (`agentic.rs:10756` and `:11118` on `75b95671`) and used by BOTH the `--check` gate (`:10759`) and the review gate (function at `:9709`). The session-limit arm keeps its own wording and stays first. The skip records the author error, so teardown attributes the real cause. |
+| F5.5 | `crates/acp-client/src/lib.rs` | `session_new_reject_message(had_session_id, err)` (`:6024` on `75b95671`): a rejected *resume* keeps `session/new resume failed: {err}`, a *fresh* create says `session/new failed: {err}`. Both call sites pass `effective_session_id.is_some()` (`:3035`, `:4990`). |
 
 ## Branch state
 
-`git merge-base --is-ancestor origin/master HEAD` holds: the branch already
-carries master (`608332f4`) as an ancestor, so no rebase or merge was needed
-and none was performed. The branch is three commits plus the three FB121
-source files over master; it touches no other path and introduces no
-conflict marker.
+On the reviewed tip, `git merge-base --is-ancestor origin/master HEAD` held:
+the branch already carried master (`608332f4`) as an ancestor, so no rebase or
+merge was needed and none was performed. The branch was three commits plus the
+three FB121 source files over master; it touched no other path and introduced
+no conflict marker.
+
+On the continuation branch `r2`, master (`608332f4`) is likewise an ancestor;
+`r2` adds this record only.
 
 ## Not superseded
 
@@ -37,13 +64,22 @@ fixes them:
   the plan states. Before F4r the panel counted the fail-closed
   `request_changes` as an `Ok` vote.
 - Before F5.2 the `--check` gate skipped only on `author_session_limit`
-  (`agentic.rs:10620`, `:10759`); any other author failure with an empty
-  diff still ran the check. On the review side the session-limit arm is
-  still its own branch (`:11096`), just ahead of the new generalized arm.
+  (on the reviewed tip: `agentic.rs:10620`, `:10759`); any other author
+  failure with an empty diff still ran the check. On the review side the
+  session-limit arm is still its own branch (`:11096`), just ahead of the new
+  generalized arm.
 - Before F5.5 both drivers bailed with `session/new resume failed: {err}` on
   a fresh `session/new`.
 
+Because the three commits are absent from `r2`, all three items remain
+unfixed on `r2`; nothing on `r2` makes this record's analysis stale, and
+nothing in it should be read as "already fixed on `r2`".
+
 ## Findings disposition (each checked against source and tests)
+
+Each row below was adjudicated against the reviewed tip `75b95671`. The tests
+named in the Evidence column exist on that tip and **not** on `r2`; on `r2`
+they name no test at all, so the row's evidence does not transfer.
 
 | Finding | Verdict | Evidence |
 |---|---|---|
@@ -57,21 +93,28 @@ fixes them:
 | F5.5 maps a rejected resume to the fresh wording (or the reverse) | **Not a defect** | Both call sites pass the bool captured from `effective_session_id` *before* the attempt: `:2964-2969` then `:3035`, and `:4885-4890` then `:4990`. `effective_session_id` is `opts.session_id` or the persisted record's id, exactly what `session/new` sent. Pinned by `session_new_reject_message_names_the_attempt` (`:14359`) and by the two drivers' fresh-reject tests. |
 | F4r double-counts cost or drops a receipt | **Not a defect** | `total_cost += c.cost_usd` / `receipts.extend(c.receipts)` run once, before the gate match (`agentic.rs:6469-6473`). |
 | `parse_review` became dead code (clippy `dead_code`) | **Not a defect** | It has many unit-test callers and is annotated `#[cfg_attr(not(test), allow(dead_code))]` with a doc pointer at the gate (`agentic.rs:3108`). |
-| `PLAN-FB121.md` is developer scratch | **Not a defect** | The plan is this family's standard deliverable and is present for the other landing passes; it records the BEFORE/FIX/TESTS evidence per item. |
+| `PLAN-FB121.md` is developer scratch | **Not a defect** | The plan is this family's standard deliverable and is present for the other landing passes (`PLAN-FB108/110/111/130/133.md`); it records the BEFORE/FIX/TESTS evidence per item. It is not on `r2`. |
 
 ## Checks run on this host
 
-- `cargo test --workspace` on the reviewed tree (branch tip `75b95671`):
-  **2557 passed / 0 failed / 2 ignored** across 30 suites. This collector
-  changed no Rust code, so that is also the after count: two consecutive
-  full runs on this tree (the run that produced the review and the run
-  after this file was added) both measured 2557 / 0. The `PLAN-FB121.md` landing
-  notes record 2489 / 1
+- Reviewed tree (branch tip `75b95671`): **2557 passed / 0 failed / 2
+  ignored** across 30 suites, as recorded by this pass when it wrote the
+  record. The `PLAN-FB121.md` landing notes record 2489 / 1
   (`reaper::tests::a_teardown_with_a_leftover_still_reaps_it_and_converges_in_one_round`,
   an environmental reaper-round/process-table dependency) on the pre-rebase
   tree and 2555 / 0 on the rebased one; neither reproduces here.
+- Continuation branch `r2` (this record's landing), `cargo test --workspace
+  --no-fail-fast`, toolchain 1.96.1: before (master `608332f4`)
+  **2547 passed / 0 failed / 0 ignored** in 30 suites, exit 0; after (r2 with
+  this record) **2547 passed / 0 failed / 0 ignored** in 30 suites, exit 0.
+  Failures did not grow (both zero). `r2` changes no Rust code, so the two
+  runs exercise the same code — the identical counts are the expected
+  result, not a coincidence, and they differ from the `75b95671` numbers
+  above because that tip contains the three FB121 commits and `r2` does not.
 - `rustfmt --check` with the pinned toolchain (1.96.1, rustfmt 1.9.0): clean
-  on both touched files. `cargo fmt --all` was deliberately not run.
+  on the two Rust files the reviewed branch touched. `cargo fmt --all` was
+  deliberately not run. On `r2`, which touches only this Markdown file,
+  `rustfmt` has nothing to check.
 - `cargo clippy -D warnings` is not clean on this host for reasons outside
   the branch (recorded in the plan: agent-descriptor corpus, reaper doc
   comment, mnemos `await_holding_lock`, several agentic `needless_borrow`).
@@ -79,8 +122,8 @@ fixes them:
 
 ## Review
 
-Two non-author models reviewed the change; neither is the author family and
-neither served it a summary in place of code.
+Two non-author models reviewed the change on `75b95671`; neither is the
+author family and neither served it a summary in place of code.
 
 1. **`cerberus-reviewer`** (CERBERUS llama-server, `gpt-oss-20b`) —
    **APPROVE**, zero findings, in two runs: a source-excerpt adjudication of
@@ -97,8 +140,9 @@ neither served it a summary in place of code.
 3. `zoder review --base origin/master --model tydeus-reviewer --json`
    (in-tree review of the branch): `approve`, `complete: true`, 0 findings.
 
-Verdict: **APPROVE** — no real defect found; no correct code was changed to
-satisfy a disproved claim.
+Verdict: **APPROVE** for the reviewed tip `75b95671` — no real defect found;
+no correct code was changed to satisfy a disproved claim. That verdict does
+not certify `r2`: `r2` does not contain the reviewed code.
 
 ## Unverified
 
@@ -108,6 +152,11 @@ satisfy a disproved claim.
   unit/aggregate tests and on source reading.
 - `cargo clippy -D warnings` cannot be shown clean on this host for reasons
   outside the branch (see above).
-- The pinned 1.96.1 toolchain was used for `rustfmt --check` only; the build
-  and test run used the host's `cargo` 1.97.1, which satisfies the pin's
-  components but is a newer compiler than the pinned one.
+- The pinned 1.96.1 toolchain was used for `rustfmt --check` only on the
+  reviewed tip; the build and test run there used the host's `cargo` 1.97.1,
+  which satisfies the pin's components but is a newer compiler than the
+  pinned one. The `r2` runs above did use the pinned 1.96.1.
+- The three FB121 source items (F4r, F5.2, F5.5) are **not landed** on `r2`.
+  Re-applying them is out of scope for a record-only continuation; they must
+  be brought over by cherry-picking `eda3b204`, `e7e252ba` and `1f2cbca0`
+  onto a branch that should carry them.
