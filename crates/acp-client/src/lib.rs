@@ -1708,24 +1708,53 @@ pub struct AgentRun {
     pub failure_detail: Option<String>,
 }
 
-/// Decide whether a `turn_complete` frame's `content` is the engine's sole
-/// explanation of a failed turn, and therefore must be surfaced by the caller.
+/// Decide whether a `turn_complete` frame's `content` is the engine's
+/// explanation of a turn that did not complete, and therefore must be
+/// surfaced by the caller.
 ///
-/// It qualifies only when the turn did NOT complete AND nothing was streamed
-/// beforehand (`streamed` still empty). Both conditions matter:
-///   * a completed turn's terminal content is ordinary model output;
-///   * if chunks were streamed, the caller has already printed them and
-///     re-printing the terminal copy would duplicate the whole turn.
+/// A completed turn's terminal content is ordinary model output: never a
+/// failure detail. For any other outcome the terminal content is the
+/// explanation unless it only repeats what was already streamed:
+///   * nothing streamed: the content is the whole explanation;
+///   * the content is (or is contained in) the streamed text, e.g. a timeout
+///     whose terminal copy is the partial work: the caller already printed
+///     it, so it is not a reason and re-printing it would duplicate the turn;
+///   * the content extends the streamed text: only the new tail is the
+///     explanation;
+///   * otherwise (the engine's error after an agentic turn that streamed
+///     model text, then failed on its next request): the content is the
+///     explanation and must be kept.
+///
+/// The last case is the 2026-11-11 fault: an author turn streamed its
+/// reasoning ("Base passes both tests, so the branch is genuinely behind"),
+/// ran tools, and then the engine refused the next request with "This
+/// request exceeds the selected model's context window". Because text had
+/// been streamed the reason was dropped, the loop recorded `author_outcome:
+/// failed` with `author_error: null`, and the job surfaced only as "no
+/// commits on top of base".
 fn terminal_failure_detail(
     outcome: &AgentOutcome,
     streamed: &str,
     terminal: &str,
 ) -> Option<String> {
-    if *outcome != AgentOutcome::Completed && streamed.is_empty() && !terminal.is_empty() {
-        Some(terminal.to_string())
-    } else {
-        None
+    if *outcome == AgentOutcome::Completed {
+        return None;
     }
+    let trimmed = terminal.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if streamed.is_empty() {
+        return Some(terminal.to_string());
+    }
+    if streamed.contains(trimmed) {
+        return None;
+    }
+    if let Some(rest) = terminal.strip_prefix(streamed) {
+        let rest = rest.trim();
+        return (!rest.is_empty()).then(|| rest.to_string());
+    }
+    Some(terminal.to_string())
 }
 
 impl AgentRun {
@@ -2361,6 +2390,14 @@ pub async fn cancel_session(
                 let Ok(frame) = serde_json::from_str::<Value>(line.trim()) else {
                     continue;
                 };
+                // A daemon that answers the cancel with "there is no turn to
+                // cancel" has settled it: the session is unknown, finished,
+                // or already cancelled, so nothing of it can still be
+                // editing. Waiting for a `turn_complete` that will never be
+                // sent would report a silent daemon when the daemon spoke.
+                if cancel_reply_proves_no_turn(&frame) {
+                    return Ok(());
+                }
                 if frame.get("method").and_then(Value::as_str) == Some("session/update") {
                     let kind = frame
                         .pointer("/params/type")
@@ -2412,6 +2449,39 @@ pub async fn cancel_session(
             }
         }
     }
+}
+
+/// Does this frame, read after our `session/cancel`, say there is no turn
+/// left to cancel?
+///
+/// Only a JSON-RPC `error` reply counts, and only one whose message says the
+/// session is unknown, finished or already cancelled. The cancel is sent on
+/// a fresh connection that carried nothing but `initialize` (already
+/// consumed) and the cancel itself, so an error read here can only be the
+/// daemon's answer to that cancel. A `turn_complete` is still the ordinary
+/// acknowledgement; this is the "already settled" one, which a daemon sends
+/// when a retry lands after the turn has already ended.
+fn cancel_reply_proves_no_turn(frame: &Value) -> bool {
+    let Some(error) = frame.get("error") else {
+        return false;
+    };
+    let message = error
+        .get("message")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    const SETTLED_MARKERS: [&str; 9] = [
+        "unknown session",
+        "session not found",
+        "no such session",
+        "no active turn",
+        "no turn",
+        "not running",
+        "nothing to cancel",
+        "already cancelled",
+        "already completed",
+    ];
+    SETTLED_MARKERS.iter().any(|m| message.contains(m))
 }
 
 /// Call one JSON-RPC method on the local zeroclaw daemon and return its result.
@@ -3030,7 +3100,7 @@ async fn drive<F: FnMut(AgentEvent)>(
         Ok(v) => v,
         Err(err) => {
             if !may_replace_rejected_session(opts, &err) {
-                anyhow::bail!("session/new resume failed: {err}");
+                return Err(session_new_rejected(effective_session_id.is_some(), &err));
             }
             // Recoverable reject: an evicted session, or one owned by a
             // different agent (the model-fallback case). Do not surface
@@ -4981,7 +5051,7 @@ where
         Ok(v) => v,
         Err(err) => {
             if !may_replace_rejected_session(opts, &err) {
-                anyhow::bail!("session/new resume failed: {err}");
+                return Err(session_new_rejected(effective_session_id.is_some(), &err));
             }
             // Engine rejected a resume. Z-24: do NOT clear the
             // on-disk record here. The previous behavior was to
@@ -5849,32 +5919,62 @@ fn is_session_limit_error(error: &RpcError) -> bool {
         && error.message.to_ascii_lowercase().contains("session limit")
 }
 
+/// Total nominal wait (before jitter) a client rides out a full daemon for
+/// before it reports `session_limit`.
+///
+/// 2026-11-11: the old budget was 6 tries over ~60 s. A daemon at capacity
+/// frees slots as other runs finish and close their sessions (or as the
+/// daemon's idle reaper evicts abandoned ones), which takes minutes, not
+/// seconds; 60 s turned every brief capacity squeeze on a shared host into a
+/// failed Hive job ("session_limit: daemon session capacity reached after 6
+/// tries"). Ten minutes is well inside every author/agent watchdog the fleet
+/// runs (1500-7200 s), and the outer watchdog still bounds it.
+pub(crate) const SESSION_LIMIT_RETRY_BUDGET: Duration = Duration::from_secs(600);
+
+/// Cap on one backoff step, so a long wait still re-asks every minute.
+const SESSION_LIMIT_MAX_DELAY: Duration = Duration::from_secs(60);
+
 /// Attempt budget for a daemon session-capacity refusal: 1 initial try plus
-/// one retry per schedule entry (6 tries total).
-pub(crate) const SESSION_LIMIT_MAX_ATTEMPTS: u32 = 6;
+/// one retry per schedule entry. Derived from the schedule (2 s doubling to
+/// a 60 s cap until [`SESSION_LIMIT_RETRY_BUDGET`] is covered): 15 tries.
+/// Pinned against the schedule by the tests.
+#[cfg(test)]
+pub(crate) const SESSION_LIMIT_MAX_ATTEMPTS: u32 = 15;
 
 /// Base backoff before retry attempt `attempt` (1-based: the delay slept
-/// after attempt N hit the session limit). 2 s doubling, 30 s cap:
-/// attempt 1 -> 2 s, 2 -> 4 s, 3 -> 8 s, 4 -> 16 s, 5 -> 30 s (capped).
-/// The caller adds jitter (see [`session_limit_jitter`]); this schedule is
-/// pure so tests pin it exactly.
+/// after attempt N hit the session limit). 2 s doubling, 60 s cap:
+/// 2, 4, 8, 16, 32, then 60 s. The caller adds jitter (see
+/// [`session_limit_jitter_seeded`]); this schedule is pure so tests pin it exactly.
 fn session_limit_retry_delay(attempt: u32) -> Duration {
     Duration::from_secs(
-        2u64.saturating_mul(1u64 << attempt.saturating_sub(1).min(4))
-            .min(30),
+        2u64.saturating_mul(1u64 << attempt.saturating_sub(1).min(5))
+            .min(SESSION_LIMIT_MAX_DELAY.as_secs()),
     )
 }
 
-/// Uplift `base` by 0..25% using a time-seeded xorshift: enough to spread a
-/// fleet of workers retrying a full daemon, small enough to keep the
-/// schedule's worst case near its nominal sum. No RNG dependency — the
-/// helper lives in `acp-client`, which has none.
-fn session_limit_jitter(base: Duration) -> Duration {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.subsec_nanos() as u64)
-        .unwrap_or(0x9E3779B9);
-    let mut x = nanos | 1;
+/// The pure base schedule: one entry per retry, until the entries sum to at
+/// least [`SESSION_LIMIT_RETRY_BUDGET`].
+fn session_limit_base_schedule() -> Vec<Duration> {
+    let mut out = Vec::new();
+    let mut total = Duration::ZERO;
+    let mut attempt = 1;
+    while total < SESSION_LIMIT_RETRY_BUDGET {
+        let delay = session_limit_retry_delay(attempt);
+        total += delay;
+        out.push(delay);
+        attempt += 1;
+    }
+    out
+}
+
+/// Uplift `base` by 0..25% using a xorshift seeded from the clock, the
+/// process id and the retry index: enough to spread a fleet of workers
+/// retrying one full daemon (the seed differs per process and per step, so
+/// workers that hit the limit in the same instant do not retry in lockstep),
+/// small enough to keep the worst case near the nominal budget. No RNG
+/// dependency: the helper lives in `acp-client`, which has none.
+fn session_limit_jitter_seeded(base: Duration, seed: u64) -> Duration {
+    let mut x = seed | 1;
     x ^= x >> 12;
     x ^= x << 25;
     x ^= x >> 27;
@@ -5882,10 +5982,24 @@ fn session_limit_jitter(base: Duration) -> Duration {
     base + Duration::from_millis(base.as_millis() as u64 * uplift_pct / 100)
 }
 
-/// Production retry delays: one jittered entry per retry (attempts 1..5).
+fn session_limit_jitter_seed(step: u64) -> u64 {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0x9E3779B9);
+    nanos
+        ^ (u64::from(std::process::id())).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ step.wrapping_mul(0xBF58_476D_1CE4_E5B9)
+}
+
+/// Production retry delays: one jittered entry per retry.
 fn session_limit_production_delays() -> Vec<Duration> {
-    (1..SESSION_LIMIT_MAX_ATTEMPTS)
-        .map(|attempt| session_limit_jitter(session_limit_retry_delay(attempt)))
+    session_limit_base_schedule()
+        .into_iter()
+        .enumerate()
+        .map(|(step, base)| {
+            session_limit_jitter_seeded(base, session_limit_jitter_seed(step as u64))
+        })
         .collect()
 }
 
@@ -5945,8 +6059,9 @@ where
 ///
 /// `delays[i]` is slept (as-is) after attempt `i + 1` hits the limit, so
 /// `delays.len() + 1` is the attempt budget. Production passes
-/// [`session_limit_production_delays`] (6 tries, ~2+4+8+16+30 s plus
-/// jitter); tests pass short or empty schedules for fast determinism.
+/// [`session_limit_production_delays`] (15 tries, 2 s doubling to a 60 s cap
+/// over ~10 min, plus jitter); tests pass short or empty schedules for fast
+/// determinism.
 ///
 /// Returns the result value on success, the non-limit JSON-RPC error as
 /// `Ok(Err(..))` for the caller's resume-reject path, and a fatal `Err` on
@@ -6019,6 +6134,18 @@ fn is_agent_ownership_rejection(error: &RpcError) -> bool {
 /// An explicit `--session` / `--continue` id is never replaced: the
 /// operator asked for that exact session and a silent fresh one would
 /// hide the problem.
+/// The terminal error for a `session/new` the engine rejected and the client
+/// will not replace. Only a request that carried a session id was a resume;
+/// calling a fresh create a "resume" sends the reader after a persistence bug
+/// that cannot exist on that path (ZD-21).
+fn session_new_rejected(resuming: bool, error: &RpcError) -> anyhow::Error {
+    if resuming {
+        anyhow!("session/new resume failed: {error}")
+    } else {
+        anyhow!("session/new failed: {error}")
+    }
+}
+
 fn may_replace_rejected_session(opts: &AgentOptions, error: &RpcError) -> bool {
     let replaceable = if opts.session_id.is_some() {
         opts.session_id_is_continuity_hint
@@ -6152,6 +6279,48 @@ mod tests {
     #[test]
     fn empty_terminal_content_yields_no_detail() {
         assert_eq!(terminal_failure_detail(&AgentOutcome::Failed, "", ""), None);
+    }
+
+    /// The engine's verbatim `turn_complete.content` for a turn whose next
+    /// request did not fit the model's context window (zeroclaw
+    /// `turn-context-window-exceeded-error`), captured from HYDRA session
+    /// 3163 on 2026-11-11.
+    const ZEROCLAW_CONTEXT_WINDOW_FAILURE: &str = "Agent turn failed: This request exceeds the \
+        selected model's context window. Reduce the request or enabled tools, or choose a \
+        model with a larger context window.";
+
+    /// 2026-11-11: an agentic author turn streams model text before its tool
+    /// calls, so `streamed` is never empty when the engine fails the turn
+    /// later. The engine's reason must survive anyway; before the fix it was
+    /// dropped and the loop recorded `author_error: null`.
+    #[test]
+    fn failed_turn_detail_is_kept_when_model_text_was_streamed_first() {
+        let streamed = "Base passes both tests, so the branch is genuinely behind. ";
+        let detail = terminal_failure_detail(
+            &AgentOutcome::Failed,
+            streamed,
+            ZEROCLAW_CONTEXT_WINDOW_FAILURE,
+        )
+        .expect("the engine's failure reason must survive streamed model text");
+        assert!(detail.contains("context window"), "{detail}");
+        assert!(!detail.contains("Base passes"), "{detail}");
+    }
+
+    /// A terminal copy that only extends the streamed text keeps the new
+    /// tail, never the duplicated prefix.
+    #[test]
+    fn failed_turn_detail_keeps_only_the_new_tail_of_an_extended_copy() {
+        let streamed = "partial work so far";
+        let terminal = "partial work so far\nturn failed: provider closed the stream";
+        assert_eq!(
+            terminal_failure_detail(&AgentOutcome::Failed, streamed, terminal).as_deref(),
+            Some("turn failed: provider closed the stream")
+        );
+        // A copy that is already inside the streamed text is no reason.
+        assert_eq!(
+            terminal_failure_detail(&AgentOutcome::Failed, "work so far, more", "work so far"),
+            None
+        );
     }
 
     #[test]
@@ -6645,6 +6814,39 @@ mod tests {
     /// The same wire rejection stays fatal for an EXPLICIT `--session`
     /// id: the operator asked for that session and a silent replacement
     /// would hide why it is unusable.
+    /// ZD-21: a FRESH `session/new` (no session id sent, nothing persisted)
+    /// that the daemon rejects must not be reported as a failed resume.
+    /// "resume failed" sends whoever reads the log looking for a session
+    /// persistence bug that cannot exist on this path.
+    #[tokio::test]
+    async fn fresh_session_new_rejection_is_not_called_a_resume() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("fresh-reject.sock");
+        let server = ownership_rejecting_daemon(socket.clone()).await;
+
+        let mut opts = AgentOptions::new(&socket, "agent-b", "/tmp", "fresh turn");
+        opts.timeout = Duration::from_secs(5);
+        assert!(opts.session_id.is_none() && !opts.persist_session_id);
+        let err = run_agent(&opts, |_| {})
+            .await
+            .expect_err("a rejected fresh session/new must fail the turn");
+        let frames = server.await.unwrap();
+
+        let text = err.to_string();
+        assert!(
+            !text.contains("resume"),
+            "no resume was attempted, so the error must not name one; got: {text}"
+        );
+        assert!(
+            text.contains("session/new failed") && text.contains("different agent"),
+            "the error must still name the call and the daemon's reason; got: {text}"
+        );
+        assert!(
+            frames[1]["params"].get("session_id").is_none(),
+            "precondition: the request carried no session id"
+        );
+    }
+
     #[tokio::test]
     async fn explicit_resume_ownership_rejection_remains_fatal() {
         let dir = tempfile::tempdir().unwrap();
@@ -11684,6 +11886,135 @@ mod tests {
         );
     }
 
+    /// A scripted cancel daemon: acks `initialize`, then on `session/cancel`
+    /// waits `ack_after` and writes `turn_complete` `acks` times, or answers
+    /// with the JSON-RPC error `error_reply` instead. Models the daemon that
+    /// is busy in a tool step (late ack), one that acks twice, and one that
+    /// says the session is already gone.
+    async fn spawn_scripted_cancel_daemon(
+        ack_after: Duration,
+        acks: usize,
+        error_reply: Option<&'static str>,
+    ) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let socket = dir.path().join("daemon.sock");
+        let listener = UnixListener::bind(&socket).expect("bind");
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let (read_half, mut write_half) = tokio::io::split(stream);
+                let mut reader = tokio::io::BufReader::new(read_half);
+                let mut line = String::new();
+                let _ = reader.read_line(&mut line).await;
+                let init_ack = serde_json::json!({
+                    "jsonrpc": "2.0", "id": "init", "result": { "protocolVersion": 1 }
+                });
+                let _ = write_half
+                    .write_all(format!("{init_ack}\n").as_bytes())
+                    .await;
+                let _ = write_half.flush().await;
+                line.clear();
+                let _ = reader.read_line(&mut line).await;
+                tokio::time::sleep(ack_after).await;
+                if let Some(message) = error_reply {
+                    let err = serde_json::json!({
+                        "jsonrpc": "2.0", "id": null,
+                        "error": { "code": -32602, "message": message }
+                    });
+                    let _ = write_half.write_all(format!("{err}\n").as_bytes()).await;
+                } else {
+                    for _ in 0..acks {
+                        let complete = serde_json::json!({
+                            "jsonrpc": "2.0", "method": "session/update",
+                            "params": { "type": "turn_complete", "outcome": "cancelled" }
+                        });
+                        let _ = write_half
+                            .write_all(format!("{complete}\n").as_bytes())
+                            .await;
+                    }
+                }
+                let _ = write_half.flush().await;
+                // Keep the connection open until the client hangs up, as the
+                // real daemon does.
+                line.clear();
+                let _ = reader.read_line(&mut line).await;
+            }
+        });
+        dir
+    }
+
+    /// The incident: the daemon is mid tool step and acknowledges only when
+    /// the step returns. A budget shorter than the step (the flat 5 s in
+    /// production) misses the ack and reports a silent daemon; a budget that
+    /// covers the step sees the SAME ack and settles. The fix scales the
+    /// budget with the step (`zoder_core::cancel_ack_budget`); this pins the
+    /// wire side of that argument.
+    #[tokio::test]
+    async fn cancel_session_misses_a_late_ack_under_the_flat_budget_and_sees_it_when_scaled() {
+        let step = Duration::from_millis(400);
+        let dir = spawn_scripted_cancel_daemon(step, 1, None).await;
+        let socket = dir.path().join("daemon.sock");
+        let flat = Duration::from_millis(150);
+        let res = cancel_session(&socket, "busy-step", flat).await;
+        let err = format!(
+            "{:#}",
+            res.expect_err("a budget shorter than the step cannot see the ack")
+        );
+        assert!(
+            err.contains("did not acknowledge session/cancel"),
+            "the flat budget reports a silent daemon: {err}"
+        );
+        let scaled = step * 3;
+        cancel_session(&socket, "busy-step", scaled)
+            .await
+            .expect("a budget that covers the step sees the ack");
+    }
+
+    /// A daemon that acknowledges twice (the ack of a first cancel and the
+    /// ack of a retry) settles on the first and never hangs on the second.
+    #[tokio::test]
+    async fn cancel_session_settles_on_the_first_of_two_acks() {
+        let dir = spawn_scripted_cancel_daemon(Duration::ZERO, 2, None).await;
+        let socket = dir.path().join("daemon.sock");
+        let start = std::time::Instant::now();
+        cancel_session(&socket, "acked-twice", Duration::from_secs(2))
+            .await
+            .expect("the first turn_complete settles the cancel");
+        assert!(start.elapsed() < Duration::from_secs(2));
+    }
+
+    /// A daemon that answers "unknown session" (the turn already ended, or a
+    /// retry landed after the first cancel settled it) has nothing left to
+    /// cancel: that reply is a settled cancel, not a silent daemon.
+    #[tokio::test]
+    async fn cancel_session_treats_an_unknown_session_reply_as_settled() {
+        let dir =
+            spawn_scripted_cancel_daemon(Duration::ZERO, 0, Some("Unknown session: already-done"))
+                .await;
+        let socket = dir.path().join("daemon.sock");
+        let start = std::time::Instant::now();
+        cancel_session(&socket, "already-done", Duration::from_secs(2))
+            .await
+            .expect("an unknown-session reply proves there is no turn to cancel");
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "the reply must settle the cancel before the budget elapses"
+        );
+    }
+
+    /// Any other error reply is NOT an acknowledgement: the daemon may still
+    /// be running the turn, so the budget elapses and the cancel is reported
+    /// unconfirmed exactly as before.
+    #[tokio::test]
+    async fn cancel_session_does_not_settle_on_an_unrelated_error_reply() {
+        let dir = spawn_scripted_cancel_daemon(Duration::ZERO, 0, Some("internal error")).await;
+        let socket = dir.path().join("daemon.sock");
+        let res = cancel_session(&socket, "still-running", Duration::from_millis(200)).await;
+        assert!(
+            res.is_err(),
+            "an unrelated error must not confirm the cancel"
+        );
+    }
+
     // -----------------------------------------------------------------
     // `sop_rpc_call`: thin JSON-RPC client for the `sops/*` engine
     // surface. Pinned here so the wire shape (handshake + `sops/<m>`
@@ -13150,6 +13481,13 @@ mod tests {
         /// so the silence after the tool result must be measured by the
         /// FIRST window — and not by the short between-events window.
         ToolWaitThenSilent { gap: Duration },
+        /// Complete the ACP handshake, read the prompt, stream `streamed` as
+        /// one `agent_message_chunk`, then end the turn with a FAILED
+        /// `turn_complete` whose content is `failure` (the engine's reason).
+        StreamedThenFailed {
+            streamed: &'static str,
+            failure: &'static str,
+        },
     }
 
     /// Run a fake zeroclaw daemon on `listener`.
@@ -13315,6 +13653,33 @@ mod tests {
                             "type": "turn_complete",
                             "outcome": "completed",
                             "content": "done",
+                        },
+                    }),
+                )
+                .await
+                .unwrap();
+                std::future::pending::<()>().await;
+            }
+            FakeEngine::StreamedThenFailed { streamed, failure } => {
+                write_frame(
+                    &mut write_half,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": { "type": "agent_message_chunk", "text": streamed },
+                    }),
+                )
+                .await
+                .unwrap();
+                write_frame(
+                    &mut write_half,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {
+                            "type": "turn_complete",
+                            "outcome": "failed",
+                            "content": failure,
                         },
                     }),
                 )
@@ -13552,6 +13917,43 @@ mod tests {
         assert!(
             elapsed >= Duration::from_millis(2500),
             "the turn must have waited for the tool; took {elapsed:?}"
+        );
+        server.abort();
+    }
+
+    /// 2026-11-11 (HYDRA, Hive author jobs on `muse_contrib`): the engine
+    /// failed the author turn with its context-window refusal AFTER the model
+    /// had streamed text, and `run_agent` returned `failure_detail: None`, so
+    /// the loop recorded `author_outcome: failed`, `author_error: null`. The
+    /// reason must reach the caller whatever was streamed first.
+    #[tokio::test]
+    async fn a_failed_turn_after_streamed_text_still_carries_the_engine_reason() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("streamed-then-failed.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let server = tokio::spawn(run_fake_zeroclaw(
+            listener,
+            FakeEngine::StreamedThenFailed {
+                streamed: "Base passes both tests, so the branch is genuinely behind. ",
+                failure: "Agent turn failed: This request exceeds the selected model's \
+                    context window. Reduce the request or enabled tools, or choose a model \
+                    with a larger context window.",
+            },
+        ));
+
+        let mut opts = AgentOptions::new(&socket, "author", dir.path(), "hello");
+        opts.timeout = Duration::from_secs(30);
+        let run = run_agent(&opts, |_| {})
+            .await
+            .expect("a failed turn is a result, not a transport error");
+
+        assert_eq!(run.outcome, AgentOutcome::Failed, "got {run:?}");
+        let detail = run
+            .failure_detail
+            .expect("the engine's reason must survive the streamed model text");
+        assert!(
+            detail.contains("exceeds the selected model's context window"),
+            "the caller must see why the turn ended; got {detail}"
         );
         server.abort();
     }
@@ -13868,6 +14270,54 @@ mod tests {
         server.abort();
     }
 
+    /// ZD-21, goose path: a fresh `session/new` the engine rejects is a
+    /// failed session/new, not a failed resume.
+    #[tokio::test]
+    async fn goose_fresh_session_new_rejection_is_not_called_a_resume() {
+        let script = r#"while IFS= read -r line; do
+  case "$line" in
+    *'"id":"init"'*) printf '%s\n' '{"jsonrpc":"2.0","id":"init","result":{"protocolVersion":1}}' ;;
+    *'"id":"new"'*) printf '%s\n' '{"jsonrpc":"2.0","id":"new","error":{"code":-32000,"message":"engine refused the session"}}' ;;
+  esac
+done
+"#;
+        let mut cmd = tokio::process::Command::new("/bin/sh");
+        cmd.arg("-c")
+            .arg(script)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true);
+        #[cfg(unix)]
+        cmd.process_group(0);
+        let mut child = cmd.spawn().expect("spawn the fake goose child");
+        let pid = child.id().expect("spawned child must have a pid");
+        let stdin = child.stdin.take().expect("piped stdin");
+        let stdout = child.stdout.take().expect("piped stdout");
+        let mut conn = ConnectedTransport {
+            reader: TransportReader::ChildStdout(stdout),
+            writer: TransportWriter::ChildStdin(stdin),
+            child: Some(child),
+            pgid: Some(pid as i32),
+        };
+
+        let mut opts = goose_opts(Some("gpt-4o-mini"));
+        opts.timeout = Duration::from_secs(10);
+        assert!(opts.session_id.is_none() && !opts.persist_session_id);
+        let err = run_goose_agent_with_conn(&mut conn, &opts, |_| {})
+            .await
+            .expect_err("a rejected fresh session/new must fail the turn");
+        let text = err.to_string();
+        assert!(
+            !text.contains("resume"),
+            "no resume was attempted, so the error must not name one; got: {text}"
+        );
+        assert!(
+            text.contains("session/new failed") && text.contains("engine refused the session"),
+            "the error must still name the call and the engine's reason; got: {text}"
+        );
+    }
+
     #[tokio::test]
     async fn goose_idle_timeout_teardown_leaves_no_child_process() {
         // The watchdog must end the turn through the EXISTING teardown path:
@@ -14070,26 +14520,50 @@ mod mr1_reliability_regression {
     /// Pinned exactly: a regression that stretches it delays every fleet
     /// turn against a full daemon; one that shrinks it hot-loops the daemon.
     #[test]
-    fn session_limit_retry_schedule_is_2s_doubling_capped_at_30s() {
-        let got: Vec<Duration> = (1..=SESSION_LIMIT_MAX_ATTEMPTS)
-            .map(session_limit_retry_delay)
+    fn session_limit_retry_schedule_is_2s_doubling_capped_at_60s_over_ten_minutes() {
+        let got = session_limit_base_schedule();
+        let mut want: Vec<Duration> = [2, 4, 8, 16, 32]
+            .into_iter()
+            .map(Duration::from_secs)
             .collect();
-        assert_eq!(
-            got,
-            vec![
-                Duration::from_secs(2),
-                Duration::from_secs(4),
-                Duration::from_secs(8),
-                Duration::from_secs(16),
-                Duration::from_secs(30),
-                Duration::from_secs(30),
-            ],
-            "schedule must be 2/4/8/16/30/30 s"
+        want.extend(std::iter::repeat_n(Duration::from_secs(60), 9));
+        assert_eq!(got, want, "schedule must be 2/4/8/16/32 s then 60 s steps");
+        let total: Duration = got.iter().sum();
+        assert!(
+            total >= SESSION_LIMIT_RETRY_BUDGET
+                && total < SESSION_LIMIT_RETRY_BUDGET + SESSION_LIMIT_MAX_DELAY,
+            "the schedule must cover the budget and stop there: {total:?}"
         );
         assert_eq!(
-            SESSION_LIMIT_MAX_ATTEMPTS, 6,
-            "attempt budget is 6 tries (1 initial + 5 retries)"
+            SESSION_LIMIT_MAX_ATTEMPTS as usize,
+            got.len() + 1,
+            "the attempt budget is 1 initial try + one per schedule entry"
         );
+        // 2026-11-11: the old ~60 s budget failed jobs during a capacity
+        // squeeze that lasts minutes. It must never shrink back to that.
+        assert!(total >= Duration::from_secs(600), "{total:?}");
+    }
+
+    /// The production schedule is the base schedule plus 0..25% jitter per
+    /// step, so its total stays inside [budget, 1.25 x budget + one step].
+    #[test]
+    fn session_limit_production_delays_jitter_every_step_within_bounds() {
+        let base = session_limit_base_schedule();
+        let got = session_limit_production_delays();
+        assert_eq!(got.len(), base.len());
+        for (g, b) in got.iter().zip(base.iter()) {
+            assert!(g >= b, "jitter must never shorten a step: {g:?} < {b:?}");
+            assert!(
+                *g <= *b + *b / 4,
+                "jitter must add at most 25%: {g:?} vs {b:?}"
+            );
+        }
+        // Different seeds (processes / steps) give different uplifts, so a
+        // fleet of workers does not retry in lockstep.
+        let spread: std::collections::HashSet<Duration> = (0..64u64)
+            .map(|seed| session_limit_jitter_seeded(Duration::from_secs(60), seed * 7919 + 1))
+            .collect();
+        assert!(spread.len() > 4, "jitter must actually spread: {spread:?}");
     }
 
     /// FB110: jitter spreads a fleet of retrying workers without changing
@@ -14098,8 +14572,8 @@ mod mr1_reliability_regression {
     #[test]
     fn session_limit_jitter_stays_within_quarter_uplift() {
         let base = Duration::from_secs(8);
-        for _ in 0..50 {
-            let j = session_limit_jitter(base);
+        for step in 0..50 {
+            let j = session_limit_jitter_seeded(base, session_limit_jitter_seed(step));
             assert!(j >= base, "jitter must never shorten the backoff: {j:?}");
             assert!(
                 j <= base + Duration::from_secs(2),

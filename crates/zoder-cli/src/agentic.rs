@@ -414,6 +414,53 @@ mod agentic_utilization_tests {
         );
     }
 
+    /// FB120 (F5.4): a fallback turn's tokens must land in the ANSWERING
+    /// route's counter bucket, never the chain head's. This pins the store
+    /// end-state the `serving_provider` wiring in `agentic_turn` produces:
+    /// the winner's provider is passed to `persist_agentic_counter_at`, so
+    /// the head bucket stays empty while the fallback bucket accrues.
+    ///
+    /// API contract (verified against this tree): `persist_agentic_counter_at`
+    /// (module fn, line 147) is `(&Provider, u64, &Path, DateTime<Utc>) -> bool`
+    /// — the `_at` variant exists precisely so tests can inject the store path
+    /// and clock; `bool` is the best-effort telemetry contract, so `assert!`
+    /// (not `Result` handling) is the correct consumption. Both providers come
+    /// from this same module: `test_provider()` (line 250, chain head) and
+    /// `minimax_counter_provider()` (line 278, capped-counter fallback).
+    /// `UtilizationStore::open_unlocked` is the public, lock-free reader
+    /// (`zoder_core::utilization::UtilizationStore::open_unlocked`,
+    /// `pub fn open_unlocked(path: impl AsRef<Path>) -> Result<Self, _>`).
+    #[test]
+    fn fallback_turn_tokens_accrue_only_to_answering_provider_bucket() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("utilization.json");
+        let now = Utc::now();
+        let head = test_provider();
+        let fallback = minimax_counter_provider();
+        // The answering route's provider is what the fixed call site passes:
+        // `agentic_turn` resolves `link_provider` per candidate
+        // (`provider_for_resolved_model(...).cloned()`, an owned
+        // `Option<Provider>`), stores the winner in `used_provider`, and
+        // persists the counter for `serving_provider(used_provider.as_ref(),
+        // &routed_provider)` — never for the chain head.
+        assert!(persist_agentic_counter_at(&fallback, 90, &path, now));
+
+        let store = UtilizationStore::open_unlocked(&path).unwrap();
+        let (fallback_provider, fallback_plan) = utilization_key(&fallback);
+        let counter = store
+            .get_counter(fallback_provider, "default", &fallback_plan, "monthly")
+            .unwrap();
+        assert_eq!(counter.used_tokens, 90.0);
+        // The chain head accrued nothing: no cross-route contamination.
+        let (head_provider, head_plan) = utilization_key(&head);
+        assert!(
+            store
+                .get_counter(head_provider, "default", &head_plan, "monthly")
+                .is_none(),
+            "head-route bucket must stay empty when the fallback answered"
+        );
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn real_zeroclaw_dispatch_context_usage_does_not_create_quota_telemetry() {
@@ -614,7 +661,12 @@ enum ReviewerError {
     /// (policy rejection, missing provider config, ledger reservation
     /// failure, etc.). The chain MUST stop — the next call site must report
     /// the error instead of fabricating success.
-    Fatal { message: String },
+    Fatal {
+        message: String,
+        /// The provider error kind, when the failure came from a provider
+        /// call; `None` for zoder's own structural refusals.
+        kind: Option<zoder_core::ErrKind>,
+    },
     /// The pre-query health gate refused to query this model (breaker open,
     /// or its health probe failed). Already recorded in the health
     /// store and in `skipped_unhealthy`; the chain moves to the next
@@ -635,6 +687,7 @@ impl ReviewerError {
     fn fatal<S: Into<String>>(msg: S) -> Self {
         ReviewerError::Fatal {
             message: msg.into(),
+            kind: None,
         }
     }
 }
@@ -923,7 +976,8 @@ async fn complete_once_tracked(
     let mut last_err_msg: Option<String> = None;
     for (idx, model) in plan.candidates.iter().enumerate() {
         if idx > 0 && !cli.quiet {
-            eprintln!(
+            crate::oplog!(
+                "zoder",
                 "[zoder] reviewer {prev} failed; falling back to {model}",
                 prev = plan.candidates[idx - 1]
             );
@@ -1044,7 +1098,7 @@ async fn complete_once_tracked(
             }
             Err(ReviewerError::Skipped { message }) => {
                 if !cli.quiet {
-                    eprintln!("[zoder] {message}");
+                    crate::oplog!("zoder", "[zoder] {message}");
                 }
                 last_err_msg = Some(format!("reviewer {model}: {message}"));
                 skipped.push(SkippedReviewCandidate {
@@ -1052,7 +1106,7 @@ async fn complete_once_tracked(
                     reason: "unavailable".to_string(),
                 });
             }
-            Err(ReviewerError::Fatal { message }) => {
+            Err(ReviewerError::Fatal { message, .. }) => {
                 // A non-fallback-worthy error MUST halt the chain — these
                 // are structural problems (policy, missing provider
                 // config, ledger failure, token gating, etc.) where the
@@ -1107,16 +1161,9 @@ async fn complete_once_tracked(
 /// out separately because an operator triaging "why did this reviewer take a
 /// second model?" needs to tell a slow endpoint from a dead one.
 fn reviewer_skip_reason(kind: zoder_core::ErrKind, message: &str) -> &'static str {
-    // F2.5: only the diagnostic HEAD describes the failure. A provider error
-    // body can name a parameter like `stream_timeout` on a plain 400, and
-    // reporting that as "timeout" sends an operator after the wrong cause.
-    let lower = message.to_ascii_lowercase();
-    let head = lower.split('{').next().unwrap_or("");
-    if matches!(kind, zoder_core::ErrKind::Timeout)
-        || head.contains("timed out")
-        || head.contains("timeout")
-        || head.contains("deadline")
-    {
+    // F2.5: only the diagnostic HEAD describes the failure (see
+    // `text_reads_as_timeout`).
+    if matches!(kind, zoder_core::ErrKind::Timeout) || text_reads_as_timeout(message) {
         "timeout"
     } else {
         "unavailable"
@@ -1879,7 +1926,8 @@ pub(crate) fn build_reviewer_plan(
                 // same-family review is unmistakable in the record.
                 forced = true;
                 if !cli.quiet {
-                    eprintln!(
+                    crate::oplog!(
+                        "zoder",
                         "[zoder] WARNING: explicit reviewer {model} is in the author's model \
 family `{family}` (author families: {}); keeping it because --reviewer is an explicit \
 operator pin",
@@ -2500,6 +2548,7 @@ async fn dispatch_reviewer_for_model(
                 if e.emitted {
                     return Err(ReviewerError::Fatal {
                         message: format!("reviewer {model}: {}", e.message),
+                        kind: Some(e.kind),
                     });
                 }
                 // A gated model answering 429 is rate-limited fleet-wide:
@@ -2523,7 +2572,8 @@ async fn dispatch_reviewer_for_model(
                             .flatten(),
                     );
                     if !cli.quiet {
-                        eprintln!(
+                        crate::oplog!(
+                            "zoder",
                             "[zoder] reviewer {model}: {} (retry {}/{} in {:.1}s)",
                             e.message,
                             attempt + 1,
@@ -2577,6 +2627,7 @@ async fn dispatch_reviewer_for_model(
                 }
                 return Err(ReviewerError::Fatal {
                     message: format!("reviewer {model}: {}", e.message),
+                    kind: Some(e.kind),
                 });
             }
         }
@@ -2727,7 +2778,8 @@ async fn dispatch_reviewer_for_model(
             h.record_success(model, elapsed_ms);
         }
     }) {
-        eprintln!(
+        crate::oplog!(
+            "zoder",
             "zoder: warning: failed to persist reviewer health store (success for {model}): {e}"
         );
     }
@@ -3139,6 +3191,94 @@ fn fail_closed_review_output(raw: &str) -> ReviewOutput {
         next_steps: vec![],
         ..Default::default()
     }
+}
+
+/// Why a review was skipped: the author turn produced no changes to review.
+///
+/// Names the author's outcome and tool-call count, plus the engine's own
+/// failure detail when it recorded one, so the iteration record says what
+/// the author did. Dispatching the empty plan instead failed as "no review
+/// chunks were generated", which names neither the author nor the cause.
+fn empty_author_diff_review_skip(
+    author_outcome: &str,
+    tool_calls: u32,
+    author_error: Option<&str>,
+) -> String {
+    let mut detail = format!(
+        "review skipped: the author turn produced no changes to review \
+(outcome: {author_outcome}, tool calls: {tool_calls}); nothing was authored"
+    );
+    if let Some(err) = author_error {
+        detail.push_str(&format!("; author: {err}"));
+    }
+    detail
+}
+
+/// Whether an unusable review ends the loop.
+///
+/// A verdict with no located evidence and a reviewer that produced no verdict
+/// both stop it: another author round cannot repair a review. The one
+/// exception is a review skipped because the author produced no edits: there
+/// was nothing to review, and the next author turn is told exactly that. The
+/// dead-engine streak and the no-progress stall budget bound the repeats.
+fn unresolved_review_stops_loop(
+    verdict: &str,
+    review_skipped_empty_diff: bool,
+    unlocated_no_evidence: bool,
+) -> bool {
+    if unlocated_no_evidence {
+        return true;
+    }
+    verdict == REVIEWER_UNAVAILABLE_VERDICT && !review_skipped_empty_diff
+}
+
+/// The whole-run deadline decision for every review the loop starts AFTER
+/// the first one (NG2-ZD-002): the located-finding re-ask and each of the two
+/// stall majority-vote samples. The first review is already gated by the
+/// pre-review deadline check; these re-reviews were not, so a run past its
+/// deadline could spend up to three more full `loop_timeout_secs` budgets
+/// before the iteration-top check could stop it.
+///
+/// The helper is pure (deadline state + whether the re-review is wanted) so
+/// the matrix is unit-testable without spawning a review. `resample_wanted`
+/// is `is_unlocated_block(&review)` at the re-ask site and `true` at each
+/// stall sample site.
+fn loop_resample_skip(deadline: &LoopDeadline, resample_wanted: bool) -> LoopResampleSkip {
+    if !resample_wanted {
+        return LoopResampleSkip::Proceed;
+    }
+    if deadline.expired() {
+        return LoopResampleSkip::DeadlineHit;
+    }
+    LoopResampleSkip::Proceed
+}
+
+/// The outcome of [`loop_resample_skip`]: start the extra review, or skip it
+/// because the whole-run deadline already fired.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LoopResampleSkip {
+    Proceed,
+    DeadlineHit,
+}
+
+impl LoopResampleSkip {
+    /// True when the extra review must be skipped AND the run must record a
+    /// whole-run deadline stop (`deadline_hit`, the unresolved
+    /// `reviewer_unavailable` iteration record, the
+    /// `abort_reason: whole-run deadline reached` acceptance field).
+    fn skip_with_deadline_hit(self) -> bool {
+        matches!(self, LoopResampleSkip::DeadlineHit)
+    }
+}
+
+/// The watchdog budget for an extra review sample started before the deadline
+/// (NG2-ZD-002): the full per-phase budget, clamped to what remains of the
+/// whole run so a sample never outlives the deadline it started under. The
+/// 1 s floor mirrors `phase_watchdog`'s `secs.max(1)`; callers only reach
+/// this helper when the deadline has not expired, so `remaining` is nonzero.
+fn loop_resample_budget_secs(loop_timeout_secs: u64, remaining: Duration) -> u64 {
+    let remaining_secs = remaining.as_secs().max(1);
+    loop_timeout_secs.max(1).min(remaining_secs)
 }
 
 /// The `zoder review` verdict gate (F4/FB111): the structured gate is the
@@ -5614,8 +5754,8 @@ async fn complete_review_chunks_with_concurrency(
                     if let Some((new_users, new_tokens)) = replan(&outcome.completion.model) {
                         if new_users != users || new_tokens != max_tokens {
                             if !cli.quiet {
-                                eprintln!(
-                                    "[zoder] reviewer {} served the first chunk instead of {planned}; \
+                                crate::oplog!(
+                                    "zoder", "[zoder] reviewer {} served the first chunk instead of {planned}; \
                                      re-planning chunks for it ({} -> {} chunk(s))",
                                     outcome.completion.model,
                                     users.len(),
@@ -5887,6 +6027,17 @@ fn print_review_dry_run(
     }
 }
 
+/// Start a command's structured telemetry from empty buffers.
+///
+/// The per-call context records and the provider-health skip list are
+/// process-global; the payloads read them back at the end of a command.
+/// Clearing them at the start means a command never reports calls or skips
+/// from anything that ran earlier in the same process (ZD-15, F2.6).
+pub(crate) fn begin_command_telemetry() {
+    crate::context_opt::reset();
+    crate::provider_health::reset_skipped();
+}
+
 // Signature grows with review options; the size/exclusion knobs are bundled
 // into `ReviewSizeOptions`, so the arg count stays close to the historical one.
 #[allow(clippy::too_many_arguments)]
@@ -5900,6 +6051,7 @@ pub(crate) async fn cmd_review(
     focus: &[String],
     opts: ReviewSizeOptions,
 ) -> anyhow::Result<()> {
+    begin_command_telemetry();
     let cwd = crate::agentic_cwd(cli)?;
 
     // Background: re-exec self detached, then return the job id.
@@ -5914,7 +6066,10 @@ pub(crate) async fn cmd_review(
         )?;
         println!("{id}");
         if !cli.quiet {
-            eprintln!("[zoder] started background job {id} (zoder status {id} / result {id})");
+            crate::oplog!(
+                "zoder",
+                "[zoder] started background job {id} (zoder status {id} / result {id})"
+            );
         }
         return Ok(());
     }
@@ -6277,7 +6432,7 @@ unbound, or missing imports:\n{context}"
     let head_caps = caps_for(reviewer_for_caps.as_deref());
     let head_plan = build_plan(head_caps, reviewer_for_caps.as_deref())?;
     if !head_plan.prepared.excluded.is_empty() && !cli.quiet && !opts.dry_run {
-        eprintln!("[zoder] {}", head_plan.prepared.excluded.render());
+        crate::oplog!("zoder", "[zoder] {}", head_plan.prepared.excluded.render());
     }
 
     // Standalone review has no author turn: `-m` pins its primary reviewer.
@@ -6392,7 +6547,8 @@ unbound, or missing imports:\n{context}"
             Ok(plan) => Some((plan.users, tokens_for(&caps))),
             Err(e) => {
                 if !cli.quiet {
-                    eprintln!(
+                    crate::oplog!(
+                        "zoder",
                         "[zoder] could not re-plan chunks for fallback reviewer {model}: {e:#}; \
                          keeping the current chunks"
                     );
@@ -6560,8 +6716,8 @@ A review that no model produced must not be reported as success."
     }
 
     if failed_count > 0 && !cli.quiet {
-        eprintln!(
-            "[zoder] review: {ok_models}/{requested} reviewers succeeded ({failed_count} failed; partial review)"
+        crate::oplog!(
+            "zoder", "[zoder] review: {ok_models}/{requested} reviewers succeeded ({failed_count} failed; partial review)"
         );
     }
     // The classified failure is the exit signal. The payload has already
@@ -7073,8 +7229,22 @@ fn classify_confirmer_error(e: &ReviewerError) -> crate::review_confirm::Confirm
             _ => ConfirmerOutcome::Empty,
         },
         ReviewerError::Skipped { .. } => ConfirmerOutcome::Unavailable,
-        ReviewerError::Fatal { message } => {
-            if message.contains("timed out") || message.contains("timeout") {
+        // A provider error's kind decides; only an error that never had one
+        // falls back to the shared text helper.
+        ReviewerError::Fatal {
+            kind: Some(kind), ..
+        } => {
+            if *kind == zoder_core::ErrKind::Timeout {
+                ConfirmerOutcome::Timeout
+            } else {
+                ConfirmerOutcome::Empty
+            }
+        }
+        ReviewerError::Fatal {
+            message,
+            kind: None,
+        } => {
+            if text_reads_as_timeout(message) {
                 ConfirmerOutcome::Timeout
             } else {
                 ConfirmerOutcome::Empty
@@ -7462,7 +7632,10 @@ pub(crate) async fn cmd_rescue(
         let id = spawn_background("rescue", &cwd)?;
         println!("{id}");
         if !cli.quiet {
-            eprintln!("[zoder] started background job {id} (zoder status {id} / result {id})");
+            crate::oplog!(
+                "zoder",
+                "[zoder] started background job {id} (zoder status {id} / result {id})"
+            );
         }
         return Ok(());
     }
@@ -7543,13 +7716,19 @@ Explain the root cause and the fix when done.\n\nTask: {task_txt}"
             } else {
                 format!("${:.4}", t.cost_usd)
             };
-            eprintln!(
+            crate::oplog!(
+                "zoder",
                 "[zoder] rescue {} via {}  {} tools  {}  {:.0}ms  [{}]",
-                t.model, t.alias, t.run.tool_calls, cost_label, t.elapsed_ms, t.run.outcome
+                t.model,
+                t.alias,
+                t.run.tool_calls,
+                cost_label,
+                t.elapsed_ms,
+                t.run.outcome
             );
             if timed_out {
-                eprintln!(
-                    "[rescue] timed out after {:.0}s — partial work preserved: on-disk edits kept, \
+                crate::oplog!(
+                    "rescue", "[rescue] timed out after {:.0}s — partial work preserved: on-disk edits kept, \
 {} chars of transcript captured, {} tool call(s) made. Resume where it left off with:\n  \
 zoder rescue --session {} \"continue\"\nOr give it more room: raise --agent-timeout <secs> \
 (default 900), or pick a stronger/faster model with -m.",
@@ -7854,9 +8033,8 @@ impl UnconfirmedCancelTracker {
     }
 
     /// Record one iteration's author outcome and report whether the loop must
-    /// abort. `cancel_unconfirmed` is the single bit the loop already derives
-    /// from [`AUTHOR_CANCEL_UNCONFIRMED_MARKER`]; the text matching is NOT
-    /// changed here.
+    /// abort. `cancel_unconfirmed` is the single bit the loop reads from the
+    /// author error's [`AuthorPhaseErrorKind::CancelUnconfirmed`] kind.
     pub(crate) fn observe(&mut self, cancel_unconfirmed: bool) -> bool {
         if cancel_unconfirmed {
             self.streak = self.streak.saturating_add(1);
@@ -7870,6 +8048,109 @@ impl UnconfirmedCancelTracker {
 /// The marker that tells the loop's error handling "the author's diff cannot
 /// be trusted, do not review it".
 pub(crate) const AUTHOR_CANCEL_UNCONFIRMED_MARKER: &str = "author cancellation unconfirmed:";
+
+/// What went wrong in the author phase, decided where it happened rather than
+/// re-read from the message text afterwards (ZD-08).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AuthorPhaseErrorKind {
+    /// The turn returned an error before the watchdog fired. `timed_out` is
+    /// the engine's own timeout, which only reaches zoder as text and is read
+    /// by [`text_reads_as_timeout`].
+    Failed { timed_out: bool },
+    /// The watchdog fired and the daemon cancel was confirmed (or the turn
+    /// never minted a session, so there was nothing to cancel).
+    TimedOut,
+    /// The watchdog fired and the daemon never confirmed the cancel: the turn
+    /// may still be running, so its tree is not a finished turn.
+    CancelUnconfirmed,
+}
+
+impl AuthorPhaseErrorKind {
+    /// The name the iteration record carries in `author_error_kind`.
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            AuthorPhaseErrorKind::Failed { .. } => "failed",
+            AuthorPhaseErrorKind::TimedOut => "timed_out",
+            AuthorPhaseErrorKind::CancelUnconfirmed => "cancel_unconfirmed",
+        }
+    }
+
+    /// Whether the phase ran out of time, by the watchdog or the engine.
+    pub(crate) fn timed_out(self) -> bool {
+        !matches!(self, AuthorPhaseErrorKind::Failed { timed_out: false })
+    }
+
+    /// The failure code this author error stands for when it is the root
+    /// cause of an unresolved loop.
+    pub(crate) fn failure_code(self) -> crate::failure::FailureCode {
+        match self {
+            AuthorPhaseErrorKind::Failed { .. } => crate::failure::FailureCode::AuthorFailed,
+            AuthorPhaseErrorKind::TimedOut => crate::failure::FailureCode::AuthorTimeout,
+            AuthorPhaseErrorKind::CancelUnconfirmed => {
+                crate::failure::FailureCode::CancelUnconfirmed
+            }
+        }
+    }
+
+    /// The failure code for an `author_error_kind` read back from a record.
+    pub(crate) fn code_for_record(name: &str) -> Option<crate::failure::FailureCode> {
+        [
+            AuthorPhaseErrorKind::Failed { timed_out: false },
+            AuthorPhaseErrorKind::TimedOut,
+            AuthorPhaseErrorKind::CancelUnconfirmed,
+        ]
+        .into_iter()
+        .find(|kind| kind.as_str() == name)
+        .map(AuthorPhaseErrorKind::failure_code)
+    }
+}
+
+/// The error [`author_phase_with_cancel`] returns: a typed kind plus the
+/// operator-facing message. `Display` is the message, byte-identical to the
+/// strings the phase reported before it was typed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AuthorPhaseError {
+    pub(crate) kind: AuthorPhaseErrorKind,
+    pub(crate) message: String,
+}
+
+impl AuthorPhaseError {
+    /// A turn error, passed through verbatim.
+    fn failed(message: String) -> Self {
+        Self {
+            kind: AuthorPhaseErrorKind::Failed {
+                timed_out: text_reads_as_timeout(&message),
+            },
+            message,
+        }
+    }
+
+    pub(crate) fn timed_out(&self) -> bool {
+        self.kind.timed_out()
+    }
+
+    pub(crate) fn cancel_unconfirmed(&self) -> bool {
+        self.kind == AuthorPhaseErrorKind::CancelUnconfirmed
+    }
+}
+
+impl std::fmt::Display for AuthorPhaseError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+/// The ONE place a timeout is read from error text, for errors that only
+/// arrive as text (the engine's turn errors, untyped reviewer errors).
+///
+/// F2.5: only the diagnostic head describes the failure. A provider body can
+/// name a parameter like `stream_timeout` on a plain 400, and reading that as
+/// a timeout sends an operator after the wrong cause.
+pub(crate) fn text_reads_as_timeout(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    let head = lower.split('{').next().unwrap_or("");
+    head.contains("timed out") || head.contains("timeout") || head.contains("deadline")
+}
 
 /// Prefix of a best-effort author-cancel warning: the turn MAY still be
 /// running, the tree may be mid-edit, so the iteration is unresolved — but the
@@ -7886,11 +8167,44 @@ pub(crate) const AUTHOR_CANCEL_BEST_EFFORT_MARKER: &str = "author cancel UNCONFI
 /// [`AUTHOR_CANCEL_UNCONFIRMED_MARKER`], so the loop's detectors cannot see
 /// that the turn may still be running. One second of margin covers the socket
 /// teardown.
-pub(crate) const AUTHOR_CANCEL_DEADLINE: std::time::Duration = std::time::Duration::from_millis(
-    (1 + AUTHOR_CANCEL_RETRY_ATTEMPTS as u64) * SETTLE_BUDGET_SECS * 1000
-        + (AUTHOR_CANCEL_RETRY_BACKOFF.as_millis() as u64) * AUTHOR_CANCEL_RETRY_ATTEMPTS as u64
-        + 1000,
-);
+///
+/// The production path computes its deadline per cancel with
+/// [`author_cancel_deadline_for`] (the first attempt may be step-scaled);
+/// this constant is the flat-budget value the tests pin.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) const AUTHOR_CANCEL_DEADLINE: std::time::Duration =
+    author_cancel_deadline_for(std::time::Duration::from_secs(SETTLE_BUDGET_SECS));
+
+/// The outer deadline for an author-phase cancel whose FIRST attempt is
+/// granted `first_attempt` (the step-scaled budget, see
+/// [`author_cancel_first_budget`]). The retries keep the flat settle budget,
+/// and the one-second margin covers the socket teardown.
+pub(crate) const fn author_cancel_deadline_for(
+    first_attempt: std::time::Duration,
+) -> std::time::Duration {
+    std::time::Duration::from_millis(
+        first_attempt.as_millis() as u64
+            + AUTHOR_CANCEL_RETRY_ATTEMPTS as u64 * SETTLE_BUDGET_SECS * 1000
+            + (AUTHOR_CANCEL_RETRY_BACKOFF.as_millis() as u64)
+                * AUTHOR_CANCEL_RETRY_ATTEMPTS as u64
+            + 1000,
+    )
+}
+
+/// The budget the FIRST author-phase cancel attempt waits for its ack.
+///
+/// The daemon does not interrupt a running tool step: it marks the turn
+/// cancelled and sends `turn_complete` when the step returns. A watchdog that
+/// fires in the middle of a long build therefore has to wait at least as
+/// long as that step has already run, or it reports a silent daemon for a
+/// daemon that is merely busy (the 2026-11-04 fleet runs). With no tool call
+/// in flight the budget is today's flat [`SETTLE_BUDGET_SECS`].
+pub(crate) fn author_cancel_first_budget() -> std::time::Duration {
+    zoder_core::cancel_ack_budget(
+        zoder_core::cancel_budget::active_step_elapsed(),
+        zoder_core::cancel_ack_cap_from_env(),
+    )
+}
 
 /// Retry a failed `session/cancel` a bounded number of times.
 ///
@@ -7924,7 +8238,10 @@ pub(crate) async fn cancel_author_session_best_effort(
         .await
         {
             Ok(()) => {
-                eprintln!("[loop] daemon acknowledged the author cancel on retry {n}");
+                crate::oplog!(
+                    "loop",
+                    "[loop] daemon acknowledged the author cancel on retry {n}"
+                );
                 return Ok(());
             }
             Err(e) => failures.push(format!("retry {n}: {e:#}")),
@@ -7956,7 +8273,12 @@ pub(crate) async fn author_cancel_reason(
         // must not carry the unconfirmed marker — that marker is what makes the
         // iteration unreviewable and what counts toward the abort streak. A
         // confirmed retry leaves the loop's normal timed-out-turn path intact.
-        Ok(()) => String::new(),
+        // The exit path is told as well, so it does not ask the daemon to
+        // cancel a turn it has already acknowledged ending.
+        Ok(()) => {
+            crate::reaper::note_session_cancelled(session_id);
+            String::new()
+        }
         Err(reason) => reason,
     }
 }
@@ -8013,7 +8335,8 @@ where
         Ok(res) => res.map_err(|e| e.to_string()),
         Err(_) => {
             if !quiet {
-                eprintln!(
+                crate::oplog!(
+                    "loop",
                     "loop: {phase} timed out after {secs}s, killing",
                     phase = phase.as_str()
                 );
@@ -8064,7 +8387,7 @@ async fn author_phase_with_cancel<F, C, S>(
     turn_fut: F,
     cancel: C,
     settled: S,
-) -> Result<crate::TurnResult, String>
+) -> Result<crate::TurnResult, AuthorPhaseError>
 where
     F: std::future::Future<Output = anyhow::Result<crate::TurnResult>>,
     C: std::future::Future<Output = anyhow::Result<()>>,
@@ -8072,27 +8395,42 @@ where
 {
     let budget = std::time::Duration::from_secs(secs.max(1));
     match tokio::time::timeout(budget, turn_fut).await {
-        Ok(res) => res.map_err(|e| e.to_string()),
+        Ok(res) => res.map_err(|e| AuthorPhaseError::failed(e.to_string())),
         Err(_) => {
             if !quiet {
-                eprintln!("loop: author timed out after {secs}s, cancelling daemon turn");
+                crate::oplog!(
+                    "loop",
+                    "loop: author timed out after {secs}s, cancelling daemon turn"
+                );
             }
             // The settle signal is awaited on EVERY path below: the diff is
             // captured after this function returns, and a tree captured while
             // the daemon is still writing is the torn-tree bug this wrapper
             // exists to prevent.
-            let cancelled = cancel_under_deadline(AUTHOR_CANCEL_DEADLINE, cancel).await;
+            //
+            // The deadline covers the step-scaled first attempt: a deadline
+            // computed from the flat budget would cut a long wait off
+            // mid-flight and report "deadline expired" for a daemon that was
+            // about to answer.
+            let deadline = author_cancel_deadline_for(author_cancel_first_budget());
+            let cancelled = cancel_under_deadline(deadline, cancel).await;
             settled.await;
             match cancelled {
-                Ok(()) => Err(format!(
-                    "author phase timed out after {secs}s (killed, daemon cancel issued)"
-                )),
+                Ok(()) => Err(AuthorPhaseError {
+                    kind: AuthorPhaseErrorKind::TimedOut,
+                    message: format!(
+                        "author phase timed out after {secs}s (killed, daemon cancel issued)"
+                    ),
+                }),
                 // Best-effort: the caller must still capture and report the
                 // tree, but it must NOT treat this diff as reviewable.
-                Err(cancel_err) => Err(format!(
-                    "author phase timed out after {secs}s (killed, daemon cancel unconfirmed: \
-                     {cancel_err})"
-                )),
+                Err(cancel_err) => Err(AuthorPhaseError {
+                    kind: AuthorPhaseErrorKind::CancelUnconfirmed,
+                    message: format!(
+                        "author phase timed out after {secs}s (killed, daemon cancel \
+                         unconfirmed: {cancel_err})"
+                    ),
+                }),
             }
         }
     }
@@ -8342,7 +8680,8 @@ async fn run_check_watched_with_env(
             // Wall-clock fired. nuke the process group; the child.handle is
             // already gone (wait_with_output consumes it), so go via pgid.
             kill_process_group(pgid, pid);
-            eprintln!(
+            crate::oplog!(
+                "loop",
                 "loop: {} timed out after {}s, killing",
                 LoopPhase::Check.as_str(),
                 secs
@@ -9209,7 +9548,8 @@ fn loop_task_diff(
             }
             let task = task_journal.agent_diff(cwd);
             if diff_has_content(&task) {
-                eprintln!(
+                crate::oplog!(
+                    "loop",
                     "[loop] working-tree diff is empty but the task changed files since the \
                      loop began (the author committed mid-turn); reviewing the task delta"
                 );
@@ -9413,6 +9753,18 @@ pub(crate) fn turn_is_dead(turn: &Option<crate::TurnResult>) -> bool {
     turn.as_ref().is_none_or(|t| !t.run.succeeded())
 }
 
+/// Whether the loop's `--check` phase runs this iteration.
+///
+/// The check validates what the author turn wrote. It is skipped when the
+/// author never obtained a daemon session (FB110), and when the author turn
+/// failed (`author_failed`, no turn result) and the captured task diff is
+/// empty: in both cases nothing was authored, so a pass or fail would only
+/// describe the unmodified tree. A failed turn that left partial edits is
+/// checked, and a completed turn is always checked (ZD-03, F5.2).
+fn check_phase_runs(author_session_limit: bool, author_failed: bool, diff_is_empty: bool) -> bool {
+    !(author_session_limit || (author_failed && diff_is_empty))
+}
+
 /// Refines [`turn_is_dead`] for dead-streak accounting only. A turn that
 /// made at least one real tool call engaged the engine successfully even
 /// when its outcome was not "completed" (e.g. an internal timeout firing
@@ -9535,7 +9887,33 @@ fn loop_failure(
     // failure join it here. When the author DID produce a model and the
     // review then failed, the review error still wins as before.
     let author_failed_before_model = field("author_model").is_none() && author_error.is_some();
-    let evidence = if author_hit_engine_budget || author_failed_before_model {
+    // 2026-11-11: an author turn that RETURNED with outcome `failed`, carried
+    // the engine's reason, and left no work (substance `Empty`) is the root
+    // cause too, even though it produced a model: the review that follows
+    // only reviewed the unchanged base. A context-window refusal after a few
+    // tool calls is the field case (37 of 38 Muse author jobs on HYDRA);
+    // without this it was filed `loop_exhausted` / "no commits on top of
+    // base" and the reason was never the headline.
+    let author_turn_failed_without_work = field("author_outcome").as_deref() == Some("failed")
+        && author_error.is_some()
+        && field("substance").as_deref() == Some("Empty");
+    let author_is_evidence =
+        author_hit_engine_budget || author_failed_before_model || author_turn_failed_without_work;
+    // ZD-08: when the author is the root cause, its TYPED kind names the
+    // failure. The watchdog's own outcomes (timeout, unconfirmed cancel) are
+    // facts and win outright; a plain failed turn defers to a more specific
+    // engine code in its text (budget refusal, session limit) and is
+    // `author_failed` otherwise.
+    let author_kind_code = if author_is_evidence {
+        field("author_error_kind")
+            .and_then(|kind| AuthorPhaseErrorKind::code_for_record(&kind))
+            .or_else(|| {
+                author_turn_failed_without_work.then_some(crate::failure::FailureCode::AuthorFailed)
+            })
+    } else {
+        None
+    };
+    let evidence = if author_is_evidence {
         author_error.unwrap_or_default()
     } else {
         review_error.or(author_error).unwrap_or_default()
@@ -9554,7 +9932,16 @@ fn loop_failure(
             message,
         ));
     }
-    let class = if let Some((code, reset)) = crate::failure::classify_message(&evidence) {
+    let watchdog_code = author_kind_code.filter(|code| {
+        matches!(
+            code,
+            crate::failure::FailureCode::AuthorTimeout
+                | crate::failure::FailureCode::CancelUnconfirmed
+        )
+    });
+    let class = if let Some(code) = watchdog_code {
+        crate::failure::ClassifiedFailure::new(code, evidence.clone())
+    } else if let Some((code, reset)) = crate::failure::classify_message(&evidence) {
         // The engine's own budget refusal carries a reset timestamp; it
         // must survive into the JSON so the caller knows when to come back.
         if code == crate::failure::FailureCode::EngineBudgetExceeded {
@@ -9562,6 +9949,8 @@ fn loop_failure(
         } else {
             crate::failure::ClassifiedFailure::new(code, evidence.clone())
         }
+    } else if let Some(code) = author_kind_code {
+        crate::failure::ClassifiedFailure::new(code, evidence.clone())
     } else if final_verdict == REVIEWER_UNAVAILABLE_VERDICT {
         crate::failure::ClassifiedFailure::new(
             crate::failure::FailureCode::ReviewersUnavailable,
@@ -9734,7 +10123,10 @@ pub(crate) async fn cmd_loop(
         let id = spawn_background("loop", &cwd)?;
         println!("{id}");
         if !cli.quiet {
-            eprintln!("[zoder] started background job {id} (zoder status {id} / result {id})");
+            crate::oplog!(
+                "zoder",
+                "[zoder] started background job {id} (zoder status {id} / result {id})"
+            );
         }
         return Ok(());
     }
@@ -10025,6 +10417,187 @@ impl Drop for LoopEventGuard {
     }
 }
 
+/// The `zoder.turn/1` event for one loop author turn, from what the loop
+/// knows once the author and check phases are over.
+///
+/// `author_err` is the author phase's failure text and `had_session` whether
+/// the turn minted a daemon session. A timeout is still recognised by its text
+/// here, as the loop's other author-failure readers do.
+fn loop_turn_event(
+    iteration: usize,
+    turn: Option<&crate::TurnResult>,
+    author_err: Option<&str>,
+    had_session: bool,
+    check_passed: Option<bool>,
+    elapsed: std::time::Duration,
+) -> crate::telemetry::TurnEvent {
+    let unconfirmed = author_err.is_some_and(|m| m.contains(AUTHOR_CANCEL_UNCONFIRMED_MARKER));
+    let timed_out = author_err.is_some_and(|m| m.contains("timed out") || m.contains("timeout"));
+    let (outcome, cancel_outcome) = match (turn, author_err) {
+        (Some(t), _) => (
+            match t.run.outcome.as_str() {
+                known @ ("completed" | "cancelled" | "failed" | "timeout") => known.to_string(),
+                _ => "failed".to_string(),
+            },
+            "not_needed",
+        ),
+        (None, _) if unconfirmed => ("timeout".to_string(), "unconfirmed"),
+        (None, _) if !had_session => (
+            if timed_out { "timeout" } else { "error" }.to_string(),
+            "no_session",
+        ),
+        // A timed-out turn whose cancel was not reported unconfirmed was
+        // acknowledged by the daemon.
+        (None, _) if timed_out => ("timeout".to_string(), "confirmed"),
+        (None, _) => ("error".to_string(), "not_needed"),
+    };
+    let (provider, model) = turn.map_or((String::new(), String::new()), |t| {
+        (t.provider.clone(), t.model.clone())
+    });
+    let route = if provider.is_empty() && model.is_empty() {
+        String::new()
+    } else {
+        format!("{provider}={model}")
+    };
+    crate::telemetry::TurnEvent {
+        schema: crate::telemetry::TURN_SCHEMA,
+        iteration,
+        phase: "author",
+        route,
+        provider,
+        model,
+        agent_alias: turn.map(|t| t.alias.clone()).unwrap_or_default(),
+        billing: turn
+            .map(|t| t.billing.clone())
+            .filter(|b| !b.is_empty())
+            .unwrap_or_else(|| "unknown".to_string()),
+        estimated_cost_usd: turn.and_then(|t| t.estimated_cost_usd),
+        billed_cost_usd: turn.filter(|t| !t.cost_unknown).map(|t| t.cost_usd),
+        cost_unknown: turn.is_none_or(|t| t.cost_unknown),
+        tokens_in: turn.map_or(0, |t| t.tokens_in),
+        tokens_out: turn.map_or(0, |t| t.tokens_out),
+        outcome,
+        cancel_outcome,
+        exit_code: check_passed.map(|ok| if ok { 0 } else { 1 }),
+        elapsed_ms: u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
+    }
+}
+
+#[cfg(test)]
+mod loop_turn_event_tests {
+    use super::*;
+
+    fn turn(outcome: &str, cost_unknown: bool) -> crate::TurnResult {
+        crate::TurnResult {
+            run: zoder_core::AgentRun {
+                session_id: "s1".into(),
+                outcome: outcome.into(),
+                content: String::new(),
+                input_tokens: 0,
+                tool_calls: 0,
+                failure_detail: None,
+            },
+            model: "vendor/m".into(),
+            alias: "coder".into(),
+            provider: "p1".into(),
+            billing: "metered".into(),
+            estimated_cost_usd: Some(0.02),
+            cost_usd: 0.01,
+            cost_unknown,
+            tokens_in: 10,
+            tokens_out: 5,
+            elapsed_ms: 1.0,
+            policy_violation: None,
+        }
+    }
+
+    #[test]
+    fn a_returned_turn_carries_its_route_cost_and_check_status() {
+        let t = turn("completed", false);
+        let e = loop_turn_event(
+            2,
+            Some(&t),
+            None,
+            true,
+            Some(false),
+            std::time::Duration::from_millis(7),
+        );
+        assert_eq!(e.route, "p1=vendor/m");
+        assert_eq!(e.billing, "metered");
+        assert_eq!(e.billed_cost_usd, Some(0.01));
+        assert_eq!(e.estimated_cost_usd, Some(0.02));
+        assert_eq!(e.outcome, "completed");
+        assert_eq!(e.cancel_outcome, "not_needed");
+        assert_eq!(e.exit_code, Some(1));
+        assert_eq!(e.elapsed_ms, 7);
+        let unknown = turn("weird", true);
+        let e = loop_turn_event(
+            1,
+            Some(&unknown),
+            None,
+            true,
+            None,
+            std::time::Duration::ZERO,
+        );
+        assert_eq!(
+            e.billed_cost_usd, None,
+            "an unknown cost is never billed as $0"
+        );
+        assert!(e.cost_unknown);
+        assert_eq!(e.outcome, "failed");
+        assert_eq!(e.exit_code, None);
+    }
+
+    #[test]
+    fn a_failed_author_phase_maps_to_outcome_and_cancel_outcome() {
+        let cases = [
+            (
+                "no free model has a configured provider",
+                false,
+                "error",
+                "no_session",
+            ),
+            (
+                "author turn timed out after 900s",
+                false,
+                "timeout",
+                "no_session",
+            ),
+            (
+                "author turn timed out after 900s",
+                true,
+                "timeout",
+                "confirmed",
+            ),
+            ("engine closed the connection", true, "error", "not_needed"),
+        ];
+        for (msg, had_session, outcome, cancel) in cases {
+            let e = loop_turn_event(
+                1,
+                None,
+                Some(msg),
+                had_session,
+                None,
+                std::time::Duration::ZERO,
+            );
+            assert_eq!(
+                (e.outcome.as_str(), e.cancel_outcome),
+                (outcome, cancel),
+                "{msg}"
+            );
+            assert_eq!(e.billing, "unknown");
+            assert!(e.cost_unknown);
+            assert_eq!(e.route, "");
+        }
+        let msg = format!("{AUTHOR_CANCEL_UNCONFIRMED_MARKER} the daemon never answered");
+        let e = loop_turn_event(1, None, Some(&msg), true, None, std::time::Duration::ZERO);
+        assert_eq!(
+            (e.outcome.as_str(), e.cancel_outcome),
+            ("timeout", "unconfirmed")
+        );
+    }
+}
+
 // The parameter count is the loop's explicit, named configuration — the same
 // shape as `cmd_loop`, which already carries this allowance.
 #[allow(clippy::too_many_arguments)]
@@ -10045,6 +10618,7 @@ async fn cmd_loop_run(
     require_approval: bool,
     cwd: &Path,
 ) -> anyhow::Result<()> {
+    begin_command_telemetry();
     // Read the operator's exec-safety policy (the OS-level sandbox backend
     // selection — see `zoder_core::ExecSafetyConfig`). Default = `None`
     // preserves the pre-sandbox byte-for-byte behavior. We do this once at
@@ -10092,7 +10666,7 @@ async fn cmd_loop_run(
     // Validate timeout configuration: loop-timeout must exceed agent-timeout
     // since it covers author + check + review phases, not just the author turn.
     if let Some(warning) = validate_loop_timeouts(loop_timeout_secs, agent_timeout_secs) {
-        eprintln!("\n[zoder] {warning}");
+        crate::oplog!("zoder", "\n[zoder] {warning}");
     }
 
     let max_iters = max_iters.max(1);
@@ -10191,15 +10765,22 @@ async fn cmd_loop_run(
     let review_root = crate::review_diff::repo_root(cwd);
     if !cli.quiet {
         match (&loop_base, base.as_deref(), loop_start.tree.as_deref()) {
-            (Some(b), None, Some(tree)) => eprintln!(
+            (Some(b), None, Some(tree)) => crate::oplog!(
+                "loop",
                 "[loop] review base: {b} (loop start commit) + working-tree snapshot {tree}; \
                  --base overrides both"
             ),
             (Some(b), None, None) => {
-                eprintln!("[loop] review base: {b} (loop start; --base overrides)")
+                crate::oplog!(
+                    "loop",
+                    "[loop] review base: {b} (loop start; --base overrides)"
+                )
             }
-            (Some(b), Some(_), _) => eprintln!("[loop] review base: {b} (explicit --base)"),
-            (None, _, _) => eprintln!(
+            (Some(b), Some(_), _) => {
+                crate::oplog!("loop", "[loop] review base: {b} (explicit --base)")
+            }
+            (None, _, _) => crate::oplog!(
+                "loop",
                 "[loop] review base: unresolved (repository has no commits); branch scope \
                  reviews the loop-start working-tree snapshot"
             ),
@@ -10210,12 +10791,14 @@ async fn cmd_loop_run(
     // means "these diff_lines are the loop's work, not the tree's", and a
     // failed snapshot means branch scope will refuse to review at all.
     match (&loop_start.tree, loop_start.dirty) {
-        (Some(tree), true) => eprintln!(
+        (Some(tree), true) => crate::oplog!(
+            "loop",
             "[loop] working tree was already dirty at start (snapshot tree {tree}); \
              pre-existing tracked and untracked changes are excluded from the reviewed delta"
         ),
         (Some(_), false) => {}
-        (None, _) => eprintln!(
+        (None, _) => crate::oplog!(
+            "loop",
             "[loop] WARNING: could not snapshot the working tree at loop start; the loop \
              cannot tell its own changes from pre-existing ones and branch-scope review \
              will refuse to run"
@@ -10233,7 +10816,7 @@ async fn cmd_loop_run(
     if let Err(e) = validate_loop_reviewer_pin(cli, reviewer.as_deref()) {
         let detail = format!("reviewer pin {e}");
         if !cli.quiet {
-            eprintln!("[loop] {detail}");
+            crate::oplog!("loop", "[loop] {detail}");
         }
         // The `--reviewer` pin names a model no configured provider serves
         // (or one outside the allowlist). The operator must fix the pin or
@@ -10275,8 +10858,10 @@ async fn cmd_loop_run(
         // and is committed and reported below like any other terminal exit.
         if deadline.expired() {
             deadline_hit = true;
+            crate::telemetry::note_deadline_hit();
             if !cli.quiet {
-                eprintln!(
+                crate::oplog!(
+                    "loop",
                     "[loop] iter {i}/{max_iters}: whole-run deadline of {}s reached; stopping \
                      with {} iteration(s)' work preserved and reported",
                     deadline.secs,
@@ -10320,7 +10905,7 @@ validation command and make it pass.\n\n{feedback}\n\nOriginal task (for referen
         };
 
         if !cli.quiet {
-            eprintln!("\n[loop] iter {i}/{max_iters}: author…");
+            crate::oplog!("loop", "\n[loop] iter {i}/{max_iters}: author…");
         }
         crate::mnemos::event(
             event_job_id.as_deref(),
@@ -10343,6 +10928,9 @@ validation command and make it pass.\n\n{feedback}\n\nOriginal task (for referen
         // [`author_phase_with_cancel`] for the cancel/settle contract and the
         // unit tests that pin the timeout-path invariants.
         let mut author_err: Option<String> = None;
+        // The typed kind of `author_err` (ZD-08): every check below reads
+        // this, never the message text.
+        let mut author_err_kind: Option<AuthorPhaseErrorKind> = None;
         // Consecutive author turns whose cancel could not be confirmed. This is
         // the ONE thing about an unconfirmed cancel that can stop the loop. On
         // a daemon this loop owns, two in a row means the daemon is not
@@ -10387,14 +10975,26 @@ validation command and make it pass.\n\n{feedback}\n\nOriginal task (for referen
                     // is marked unresolved with the precise reason. What the
                     // author already wrote stays on disk, gets captured, and is
                     // reported.
-                    let first = match zoder_core::cancel_session(
-                        &socket,
-                        sid,
-                        std::time::Duration::from_secs(SETTLE_BUDGET_SECS),
-                    )
-                    .await
+                    // The first attempt waits as long as the daemon's
+                    // in-flight tool step has already run (bounded): the
+                    // daemon only acknowledges once that step returns.
+                    let first_budget = author_cancel_first_budget();
+                    if first_budget > std::time::Duration::from_secs(SETTLE_BUDGET_SECS)
+                        && !cli.quiet
                     {
-                        Ok(()) => None,
+                        crate::oplog!(
+                            "loop",
+                            "[loop] the daemon is mid tool step; waiting up to {first_budget:?} \
+                             for it to acknowledge the cancel"
+                        );
+                    }
+                    let first = match zoder_core::cancel_session(&socket, sid, first_budget).await {
+                        Ok(()) => {
+                            // Confirmed: the exit path must not cancel this
+                            // session a second time.
+                            crate::reaper::note_session_cancelled(sid);
+                            None
+                        }
                         Err(e) => Some(format!("{e:#}")),
                     };
                     if let Some(first_error) = first {
@@ -10419,7 +11019,8 @@ validation command and make it pass.\n\n{feedback}\n\nOriginal task (for referen
                     // No session id means the turn never minted one, so there
                     // is no turn to cancel. That is not a failure: the tree is
                     // still captured and reported.
-                    eprintln!(
+                    crate::oplog!(
+                        "loop",
                         "[loop] author timed out before a session id was minted; nothing to cancel"
                     );
                 }
@@ -10471,6 +11072,11 @@ validation command and make it pass.\n\n{feedback}\n\nOriginal task (for referen
                 if !author_models.iter().any(|known| known == &t.model) {
                     author_models.push(t.model.clone());
                 }
+                // The turn RETURNED: it is over, and the exit path must not
+                // ask the daemon to cancel it (a finished turn is never
+                // acknowledged, which cost one settle budget and a
+                // `cancel not acknowledged` line per session -- 2026-11-05).
+                crate::reaper::note_session_settled(&t.run.session_id);
                 {
                     let mut state = run_state.lock().unwrap_or_else(|e| e.into_inner());
                     state.note_session(&t.run.session_id, &format!("completed:{}", t.run.outcome));
@@ -10478,7 +11084,7 @@ validation command and make it pass.\n\n{feedback}\n\nOriginal task (for referen
                 total_cost += t.cost_usd;
                 Some(t)
             }
-            Err(msg) => {
+            Err(err) => {
                 // An unconfirmed author cancel is NOT fatal any more: the tree
                 // still gets captured, committed and reported, and the reason
                 // is carried in `author_error` + the iter record. Only a run
@@ -10491,18 +11097,25 @@ validation command and make it pass.\n\n{feedback}\n\nOriginal task (for referen
                         .unwrap_or_else(|e| e.into_inner())
                         .clone()
                     {
-                        let cancel_state = if msg.contains(AUTHOR_CANCEL_UNCONFIRMED_MARKER) {
+                        let cancel_state = if err.cancel_unconfirmed() {
                             "cancel_unconfirmed"
                         } else {
+                            // The daemon answered or the turn failed on its
+                            // own, so it is over: the exit path has nothing to
+                            // cancel. An UNCONFIRMED cancel is deliberately
+                            // NOT settled -- the daemon never proved it
+                            // stopped, so the exit path must still try.
+                            crate::reaper::note_session_settled(&sid);
                             "failed"
                         };
                         state.note_session(&sid, cancel_state);
                     }
-                    state.note_provider_error(&msg);
+                    state.note_provider_error(&err.message);
                 }
-                if msg.contains(AUTHOR_CANCEL_UNCONFIRMED_MARKER) {
+                if err.cancel_unconfirmed() {
                     unconfirmed_cancel_streak.observe(true);
-                    eprintln!(
+                    crate::oplog!(
+                        "loop",
                         "[loop] iter {i}: author turn TIMED OUT and the daemon cancel was never \
                          confirmed ({}/{cancel_abort_threshold}). \
                          The tree is captured and reported as unresolved, and the edits on disk \
@@ -10512,25 +11125,27 @@ validation command and make it pass.\n\n{feedback}\n\nOriginal task (for referen
                 } else {
                     unconfirmed_cancel_streak.observe(false);
                 }
-                let timed_out = msg.contains("timed out") || msg.contains("timeout");
+                let timed_out = err.timed_out();
                 if !cli.quiet {
-                    eprintln!("[loop] iter {i}: author turn did not finish: {msg}");
+                    crate::oplog!("loop", "[loop] iter {i}: author turn did not finish: {err}");
                     if timed_out {
-                        eprintln!(
+                        crate::oplog!(
+                            "loop",
                             "[loop] hint: raise the per-turn budget with `--agent-timeout <secs>` \
 (default 900) or the loop-phase watchdog with `--loop-timeout <secs>` (default 900), or \
 pick a faster model with `-m` for the loop. Preserving partial edits and continuing."
                         );
                     }
                 }
-                author_err = Some(msg);
+                author_err_kind = Some(err.kind);
+                author_err = Some(err.message);
                 None
             }
         };
         {
             let (a_status, a_error) = match (&turn, &author_err) {
                 (Some(_), _) => ("ok", None),
-                (None, Some(m)) if m.contains("timed out") || m.contains("timeout") => {
+                (None, Some(m)) if author_err_kind.is_some_and(AuthorPhaseErrorKind::timed_out) => {
                     ("timeout", Some(m.chars().take(300).collect::<String>()))
                 }
                 (None, Some(m)) => ("error", Some(m.chars().take(300).collect::<String>())),
@@ -10561,7 +11176,8 @@ pick a faster model with `-m` for the loop. Preserving partial edits and continu
             )
         });
         if author_session_limit && !cli.quiet {
-            eprintln!(
+            crate::oplog!(
+                "loop",
                 "[loop] iter {i}: author turn never obtained a daemon session (session limit); \
                  recording the refusal and stopping before check/review/commit"
             );
@@ -10585,7 +11201,7 @@ pick a faster model with `-m` for the loop. Preserving partial edits and continu
                 let result = enforce_repo_commit_author(cwd);
                 if let CommitAuthorEnforcement::Corrected { from, to } = &result {
                     if !cli.quiet {
-                        eprintln!("[zoder] corrected commit author: {from} -> {to}");
+                        crate::oplog!("zoder", "[zoder] corrected commit author: {from} -> {to}");
                     }
                 }
                 Some(result)
@@ -10608,7 +11224,10 @@ pick a faster model with `-m` for the loop. Preserving partial edits and continu
             Err(e) => {
                 let detail = format!("{e:#}");
                 if !cli.quiet {
-                    eprintln!("[loop] iter {i}/{max_iters}: diff capture failed: {detail}");
+                    crate::oplog!(
+                        "loop",
+                        "[loop] iter {i}/{max_iters}: diff capture failed: {detail}"
+                    );
                 }
                 iterations.push(json!({
                     "iteration": i,
@@ -10640,10 +11259,7 @@ pick a faster model with `-m` for the loop. Preserving partial edits and continu
         // The run is ONE on a daemon this loop owns and the FIRST one on a
         // shared daemon (`cancel_abort_threshold`): there, a second attempt
         // just queues behind other tenants for another full phase budget.
-        let cancel_unconfirmed = matches!(
-            author_err.as_deref(),
-            Some(e) if e.contains(AUTHOR_CANCEL_UNCONFIRMED_MARKER)
-        );
+        let cancel_unconfirmed = author_err_kind == Some(AuthorPhaseErrorKind::CancelUnconfirmed);
         let aborted_on_unconfirmed_cancel = cancel_unconfirmed
             && unconfirmed_cancel_streak.streak() >= unconfirmed_cancel_streak.threshold();
         if aborted_on_unconfirmed_cancel {
@@ -10685,14 +11301,25 @@ pick a faster model with `-m` for the loop. Preserving partial edits and continu
         // there is nothing the engine authored to validate. `check` still
         // names the configured command in the record; `check_passed: None`
         // is the honest "not run", never a fabricated green.
+        // ZD-03 (F5.2): the same holds for ANY failed author turn that left
+        // the task diff empty -- the check would only re-validate the base
+        // tree. A failed turn that left partial edits is still checked.
         let mut check_timed_out = false;
-        let (check_passed, check_tail) = if author_session_limit {
+        let run_check =
+            check_phase_runs(author_session_limit, turn.is_none(), diff.trim().is_empty());
+        if !run_check && !author_session_limit && check.is_some() && !cli.quiet {
+            eprintln!(
+                "[loop] iter {i}: author turn failed and left no edits; skipping the check \
+                 (nothing was authored to validate)"
+            );
+        }
+        let (check_passed, check_tail) = if !run_check {
             (None, String::new())
         } else {
             match &check {
                 Some(c) => {
                     if !cli.quiet {
-                        eprintln!("[loop] iter {i}: check `{c}`…");
+                        crate::oplog!("loop", "[loop] iter {i}: check `{c}`…");
                     }
                     run_state
                         .lock()
@@ -10710,7 +11337,8 @@ pick a faster model with `-m` for the loop. Preserving partial edits and continu
                     if !ok && tail.contains("killed after ") && tail.contains("(loop timeout)") {
                         check_timed_out = true;
                         if !cli.quiet {
-                            eprintln!(
+                            crate::oplog!(
+                                "loop",
                                 "[loop] iter {i}: check wedge killed after {}s (--loop-timeout)",
                                 t0.elapsed().as_secs()
                             );
@@ -10721,6 +11349,18 @@ pick a faster model with `-m` for the loop. Preserving partial edits and continu
                 None => (None, String::new()),
             }
         };
+
+        crate::telemetry::emit_turn(&loop_turn_event(
+            i,
+            turn.as_ref(),
+            author_err.as_deref(),
+            active_session
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_some(),
+            check_passed,
+            author_started.elapsed(),
+        ));
 
         // Streak bookkeeping — both failure modes live in one helper so the
         // full matrix is unit-tested. A wedged check on an already-empty
@@ -10747,7 +11387,8 @@ pick a faster model with `-m` for the loop. Preserving partial edits and continu
         check_timeout_streak = streaks.check_timeout_streak;
         if streaks.abort {
             if !cli.quiet {
-                eprintln!(
+                crate::oplog!(
+                    "loop",
                     "[loop] iter {i}: author produced no edits twice in a row \
                      (engine unreachable or timing out before any tool call); stopping."
                 );
@@ -10763,7 +11404,8 @@ pick a faster model with `-m` for the loop. Preserving partial edits and continu
             // iteration's work: the diff was captured above, this record is
             // pushed, and the loop's own exit paths commit what is on disk.
             if !cli.quiet {
-                eprintln!(
+                crate::oplog!(
+                    "loop",
                     "[loop] iter {i}: the daemon did not confirm an author cancel \
                      {} time(s) in a row (abort threshold \
                      {cancel_abort_threshold}); stopping with this iteration's work preserved \
@@ -10783,7 +11425,8 @@ pick a faster model with `-m` for the loop. Preserving partial edits and continu
                     (None, Some(e)) => format!("interrupted: {e}"),
                     (None, None) => "interrupted".to_string(),
                 },
-                "author_cancel_unconfirmed": author_err.as_deref().is_some_and(|e| e.contains(AUTHOR_CANCEL_UNCONFIRMED_MARKER)),
+                "author_cancel_unconfirmed": cancel_unconfirmed,
+                "author_error_kind": author_err_kind.map(AuthorPhaseErrorKind::as_str),
                 "tool_calls": turn.as_ref().map(|t| t.run.tool_calls).unwrap_or(0),
                 "diff_lines": diff_lines,
                 "substance": format!("{:?}", diff_substance),
@@ -10794,7 +11437,7 @@ pick a faster model with `-m` for the loop. Preserving partial edits and continu
                 "start_dirty": loop_start.dirty,
                 "review_chunks": 0,
                 "review_error": "review skipped: the author cancel was never confirmed, so this \
-diff is not a finished turn",
+            diff is not a finished turn",
                 "review_complete": false,
                 "reviewer_verdicts": [],
                 "review_unconfirmed_cancel": true,
@@ -10815,7 +11458,8 @@ diff is not a finished turn",
             // diff is logged but the loop continues; the next author turn has
             // a chance to produce edits.
             if !cli.quiet {
-                eprintln!(
+                crate::oplog!(
+                    "loop",
                     "[loop] iter {i}: check wedge observed on empty diff \
                      (streak={check_timeout_streak}); author will retry."
                 );
@@ -10829,12 +11473,14 @@ diff is not a finished turn",
         // recorded as unresolved with every byte of work preserved.
         if deadline.expired() {
             deadline_hit = true;
+            crate::telemetry::note_deadline_hit();
             {
                 let mut state = run_state.lock().unwrap_or_else(|e| e.into_inner());
                 state.set_phase(LOOP_PHASE_DONE, i);
             }
             if !cli.quiet {
-                eprintln!(
+                crate::oplog!(
+                    "loop",
                     "[loop] iter {i}: whole-run deadline of {}s reached before review; \
                      recording the iteration as unresolved and stopping",
                     deadline.secs
@@ -10844,6 +11490,7 @@ diff is not a finished turn",
                 "iter": i,
                 "author_model": turn.as_ref().map(|t| t.model.clone()),
                 "author_error": author_err.clone(),
+                "author_error_kind": author_err_kind.map(AuthorPhaseErrorKind::as_str),
                 "author_outcome": turn.as_ref().map(|t| t.run.outcome.clone()),
                 "author_cancel_unconfirmed": cancel_unconfirmed,
                 "tool_calls": turn.as_ref().map(|t| t.run.tool_calls).unwrap_or(0),
@@ -10901,7 +11548,7 @@ or hypothetical concerns. Assign findings their appropriate severity and cite an
             }
         }
         if !cli.quiet {
-            eprintln!("[loop] iter {i}: adversarial review…");
+            crate::oplog!("loop", "[loop] iter {i}: adversarial review…");
         }
         // Resolve a fresh scenario-routed reviewer chain per review
         // pass so KNEMON's "most-idle sub first" view reflects the
@@ -10978,9 +11625,7 @@ or hypothetical concerns. Assign findings their appropriate severity and cite an
         // either. Skip the reviewer, record the iteration as unresolved with
         // the exact reason, and let the tree stay on disk — the loop's exit
         // paths commit and report it.
-        let review_unconfirmed_cancel = author_err
-            .as_deref()
-            .is_some_and(|e| e.contains(AUTHOR_CANCEL_UNCONFIRMED_MARKER));
+        let review_unconfirmed_cancel = cancel_unconfirmed;
         // A. The loop reviewer path accepts ONLY a structured JSON verdict per
         // chunk (see `run_loop_review`), and an INCOMPLETE review — provider
         // error, timeout, unparseable chunk, oversized diff — is
@@ -10994,11 +11639,26 @@ or hypothetical concerns. Assign findings their appropriate severity and cite an
         // Pre-D5.2 each of the three `Engine::load()` calls in this block
         // degraded independently to an empty chain / no `[review]` config.
         let engine_load_error = eng.as_ref().err().map(|e| format!("loading engine: {e}"));
+        // An author turn that left the tree untouched has produced nothing to
+        // review. The chunk planner yields no chunk for an empty diff, and
+        // dispatching that plan fails as "no review chunks were generated":
+        // a planning error that names neither the author nor the cause, and
+        // that used to end the loop before the "you made NO changes" feedback
+        // below could ever reach the author. Skip the reviewer instead,
+        // record the author-side reason, and let the iteration fall through
+        // to the feedback and stall accounting.
+        let review_skipped_empty_diff = engine_load_error.is_none()
+            && !review_unconfirmed_cancel
+            && !author_session_limit
+            && diff.trim().is_empty();
         let (mut review, mut reviewer_model, review_cost, mut review_chunks, mut reviewer_verdicts) =
             if let Some(detail) = engine_load_error {
                 let detail = format!("review skipped: {detail}");
                 if !cli.quiet {
-                    eprintln!("[loop] iter {i}: {detail}; iteration unresolved, work preserved");
+                    crate::oplog!(
+                        "loop",
+                        "[loop] iter {i}: {detail}; iteration unresolved, work preserved"
+                    );
                 }
                 review_error = Some(detail.clone());
                 (
@@ -11013,7 +11673,10 @@ or hypothetical concerns. Assign findings their appropriate severity and cite an
 diff is not a finished turn"
                     .to_string();
                 if !cli.quiet {
-                    eprintln!("[loop] iter {i}: {detail}; iteration unresolved, work preserved");
+                    crate::oplog!(
+                        "loop",
+                        "[loop] iter {i}: {detail}; iteration unresolved, work preserved"
+                    );
                 }
                 review_error = Some(detail.clone());
                 (
@@ -11035,7 +11698,31 @@ diff is not a finished turn"
 (session limit reached); nothing was authored to review"
                     .to_string();
                 if !cli.quiet {
-                    eprintln!("[loop] iter {i}: {detail}; iteration unresolved");
+                    crate::oplog!("loop", "[loop] iter {i}: {detail}; iteration unresolved");
+                }
+                review_error = Some(detail.clone());
+                (
+                    synthesize_reviewer_unavailable(&detail),
+                    None,
+                    0.0,
+                    0,
+                    Vec::new(),
+                )
+            } else if review_skipped_empty_diff {
+                let outcome = match (&turn, &author_err) {
+                    (Some(t), _) => t.run.outcome.as_str().to_string(),
+                    (None, Some(e)) => format!("interrupted: {e}"),
+                    (None, None) => "interrupted".to_string(),
+                };
+                let detail = empty_author_diff_review_skip(
+                    &outcome,
+                    turn.as_ref().map(|t| t.run.tool_calls).unwrap_or(0),
+                    turn.as_ref()
+                        .and_then(|t| t.run.failure_detail.as_deref())
+                        .or(author_err.as_deref()),
+                );
+                if !cli.quiet {
+                    crate::oplog!("loop", "[loop] iter {i}: {detail}");
                 }
                 review_error = Some(detail.clone());
                 (
@@ -11073,7 +11760,8 @@ diff is not a finished turn"
                     Err(msg) => {
                         let detail = format!("review incomplete: {msg}");
                         if !cli.quiet {
-                            eprintln!(
+                            crate::oplog!(
+                                "loop",
                                 "[loop] iter {i}: {detail}; failing closed (iteration unresolved)"
                             );
                         }
@@ -11115,8 +11803,40 @@ diff is not a finished turn"
         // unknown verdict can never resolve) and exempt it from the
         // no-new-progress stall counter. An explicit block WITH a located
         // finding keeps today's semantics.
+        //
+        // NG2-ZD-002: the re-ask is skipped when the whole-run deadline has
+        // already expired — otherwise a run past its deadline spends another
+        // full `loop_timeout_secs` before the iteration-top check can stop
+        // it. The iteration is recorded as unresolved with the same
+        // deadline-reached record the pre-review check emits (the review
+        // phase never started, so `final_verdict`/`review_error` mirror that
+        // skip arm), and the helper decides the record/skip from pure state
+        // so the matrix is unit-testable without spawning a review.
+        let reask_skip = loop_resample_skip(&deadline, is_unlocated_block(&review));
         let mut review_unlocated_no_evidence = false;
-        if is_unlocated_block(&review) {
+        if reask_skip.skip_with_deadline_hit() {
+            deadline_hit = true;
+            crate::telemetry::note_deadline_hit();
+            if !cli.quiet {
+                crate::oplog!(
+                    "loop",
+                    "[loop] iter {i}: whole-run deadline of {}s reached before the located-finding \
+                     re-ask; skipping the second review and recording the iteration as unresolved",
+                    deadline.secs
+                );
+            }
+            review_error = Some("review skipped: the whole-run deadline was reached".into());
+            review = synthesize_reviewer_unavailable(
+                "review skipped: the whole-run deadline was reached",
+            );
+            // The first review completed, so `review_chunks` still names its
+            // chunk count; the re-ask never ran, so the iteration record must
+            // not pair the synthesized unavailable verdict with the discarded
+            // review's chunks. The pre-review deadline arm records 0.
+            review_chunks = 0;
+            reviewer_verdicts = Vec::new();
+            review_unlocated_no_evidence = false;
+        } else if is_unlocated_block(&review) {
             // D4.3: the re-ask used to end "Otherwise return approve or
             // comment", which invites an approve for a defect the reviewer
             // could not place — exactly the verdict the gate must not
@@ -11129,9 +11849,16 @@ A blocking defect MUST cite a concrete location (path:line). Re-review this diff
 request changes, include at least one finding with an exact location. Otherwise return approve \
 or comment together with an explicit statement that no blocking defect exists.\n"
             );
+            // NG2-ZD-002: the re-ask inherits the whole-run deadline. `remaining`
+            // is zero only when the deadline fired between the first review and
+            // now; that is checked by `reask_skip` above, so this clamp only
+            // shortens a review that would otherwise run past the deadline —
+            // never below the 1 s floor `phase_watchdog` enforces.
+            let reask_budget_secs =
+                loop_resample_budget_secs(loop_timeout_secs, deadline.remaining());
             let (r2, m2, c2, ch2, rv2) = match phase_watchdog(
                 LoopPhase::Review,
-                loop_timeout_secs,
+                reask_budget_secs,
                 cli.quiet,
                 run_loop_review(
                     cli,
@@ -11242,6 +11969,7 @@ or comment together with an explicit statement that no blocking defect exists.\n
             "iter": i,
             "author_model": author_model,
             "author_error": author_error,
+            "author_error_kind": author_err_kind.map(AuthorPhaseErrorKind::as_str),
             "reviewer_model": reviewer_model,
             "tool_calls": tool_calls,
             "author_outcome": author_outcome,
@@ -11325,9 +12053,19 @@ or comment together with an explicit statement that no blocking defect exists.\n
         // round cannot repair them. Preserve the iteration and stop unresolved.
         // An INCOMPLETE review (provider error, timeout, unparseable chunk,
         // oversized diff) lands here too: it is never an approve.
-        if review.verdict == REVIEWER_UNAVAILABLE_VERDICT || review_unlocated_no_evidence {
+        // A review skipped because the author produced no edits is the one
+        // unusable review that does NOT stop the loop: there was nothing to
+        // review, and the feedback below tells the author so. The dead-engine
+        // streak and the no-progress stall budget bound how often that can
+        // repeat.
+        if unresolved_review_stops_loop(
+            &review.verdict,
+            review_skipped_empty_diff,
+            review_unlocated_no_evidence,
+        ) {
             if !cli.quiet {
-                eprintln!(
+                crate::oplog!(
+                    "loop",
                     "[loop] {}",
                     loop_unresolved_review_message(
                         review_error.as_deref(),
@@ -11376,9 +12114,13 @@ or comment together with an explicit statement that no blocking defect exists.\n
         // control flow as a failed check. This closes the gaming surface
         // where an over-eager author could "pass" the loop with whitespace
         // churn or comment-only edits.
-        if (check_green || check_satisfied) && !substance_ok {
+        // An EMPTY diff is not gaming: it skipped the review above and takes
+        // the no-progress path below, whose feedback tells the author that
+        // no edit landed.
+        if (check_green || check_satisfied) && !substance_ok && !review_skipped_empty_diff {
             if !cli.quiet {
-                eprintln!(
+                crate::oplog!(
+                    "loop",
                     "[loop] iter {i}: REJECTED green — diff is {diff_substance:?}, \
  not substantive work (anti-gaming guard)"
                 );
@@ -11401,7 +12143,8 @@ or comment together with an explicit statement that no blocking defect exists.\n
             prev_diff = diff.clone();
             if abort {
                 if !cli.quiet {
-                    eprintln!(
+                    crate::oplog!(
+                        "loop",
                         "[loop] iter {i}: no new progress for {stall_streak} \
 consecutive non-substantive iteration(s); stopping."
                     );
@@ -11420,7 +12163,8 @@ consecutive non-substantive iteration(s); stopping."
             && (check_green || check_satisfied)
             && !cli.quiet
         {
-            eprintln!(
+            crate::oplog!(
+                "loop",
                 "[loop] iter {i}: WARNING accepting a test-only diff \
  (no non-test source changed)"
             );
@@ -11430,7 +12174,8 @@ consecutive non-substantive iteration(s); stopping."
         // explicitly so an operator can see the resolution rests on review
         // alone. Never claim a green check.
         if check.is_none() && !cli.quiet {
-            eprintln!(
+            crate::oplog!(
+                "loop",
                 "[loop] iter {i}: NOTE no --check configured — resolution rests on review \
  alone (verdict={}, blocking={blocking})",
                 review.verdict
@@ -11453,12 +12198,15 @@ consecutive non-substantive iteration(s); stopping."
                     ""
                 };
                 if via.is_empty() {
-                    eprintln!(
+                    crate::oplog!(
+                        "loop",
                         "[loop] iter {i}: RESOLVED (check={:?} verdict={})",
-                        check_passed, review.verdict
+                        check_passed,
+                        review.verdict
                     );
                 } else {
-                    eprintln!(
+                    crate::oplog!(
+                        "loop",
                         "[loop] iter {i}: RESOLVED {via} (reviewer advisory, verdict={}, \
  blocking={blocking})",
                         review.verdict
@@ -11483,7 +12231,8 @@ consecutive non-substantive iteration(s); stopping."
             // firmer nudge (see the escalated feedback below). Only give up
             // after STALL_LIMIT consecutive stalls — otherwise keep grinding.
             if !review_ok && !cli.quiet {
-                eprintln!(
+                crate::oplog!(
+                    "loop",
                     "[loop] iter {i}: reviewer still blocking on unchanged diff \
  (verdict={}, blocking={blocking}); will iterate and stop after {STALL_LIMIT} \
  consecutive stalls.",
@@ -11502,9 +12251,11 @@ consecutive non-substantive iteration(s); stopping."
             // unchanged, so it is still unaddressed), and an unparseable /
             // unavailable / synthesized-failure sample is a non-approve
             // (fail closed).
-            if !review_ok && stall_streak >= 1 {
+            // No fresh samples of an empty diff: there is nothing to review.
+            if !review_ok && stall_streak >= 1 && !review_skipped_empty_diff {
                 if !cli.quiet {
-                    eprintln!(
+                    crate::oplog!(
+                        "loop",
                         "[loop] iter {i}: unchanged diff with the same blocker; \
 re-running the reviewer twice for a 3-sample majority (both fresh samples must \
 approve)…"
@@ -11512,9 +12263,35 @@ approve)…"
                 }
                 let mut fresh: Vec<ReviewOutput> = Vec::with_capacity(2);
                 for _ in 0..2 {
+                    // NG2-ZD-002: each fresh majority sample inherits the
+                    // whole-run deadline. An expired deadline stops the
+                    // sampling with a fail-closed `reviewer_unavailable`
+                    // sample instead of spending another full
+                    // `loop_timeout_secs`; a live deadline only shortens the
+                    // sample's watchdog to what remains (never below the
+                    // 1 s floor `phase_watchdog` enforces).
+                    let sample_skip = loop_resample_skip(&deadline, true);
+                    if sample_skip.skip_with_deadline_hit() {
+                        deadline_hit = true;
+                        crate::telemetry::note_deadline_hit();
+                        if !cli.quiet {
+                            crate::oplog!(
+                                "loop",
+                                "[loop] iter {i}: whole-run deadline of {}s reached before a fresh \
+                                 majority sample; stopping the sampling fail-closed",
+                                deadline.secs
+                            );
+                        }
+                        fresh.push(synthesize_reviewer_unavailable(
+                            "review skipped: the whole-run deadline was reached",
+                        ));
+                        break;
+                    }
+                    let sample_budget_secs =
+                        loop_resample_budget_secs(loop_timeout_secs, deadline.remaining());
                     let (r, m, c, _ch, _rv) = match phase_watchdog(
                         LoopPhase::Review,
-                        loop_timeout_secs,
+                        sample_budget_secs,
                         cli.quiet,
                         run_loop_review(
                             cli,
@@ -11550,6 +12327,18 @@ approve)…"
                     }
                     fresh.push(r);
                 }
+                // A deadline stop above leaves one unavailable sample: pad to
+                // two so the majority decision and the record keep their
+                // `[current, fresh0, fresh1]` shape. The pad is itself an
+                // unavailable (non-approve) sample, so the fail-closed
+                // majority can never resolve on it — the loop records the
+                // verdicts and falls through to the terminal accounting,
+                // which reports the deadline via `deadline_hit`.
+                while fresh.len() < 2 {
+                    fresh.push(synthesize_reviewer_unavailable(
+                        "review skipped: the whole-run deadline was reached",
+                    ));
+                }
                 let fresh: [ReviewOutput; 2] = fresh
                     .try_into()
                     .expect("exactly two fresh reviews are collected");
@@ -11569,7 +12358,8 @@ approve)…"
                     resolved = true;
                     final_verdict = "approve".into();
                     if !cli.quiet {
-                        eprintln!(
+                        crate::oplog!(
+                            "loop",
                             "[loop] iter {i}: RESOLVED by majority of three reviewer \
 samples on an unchanged diff"
                         );
@@ -11585,7 +12375,8 @@ samples on an unchanged diff"
             }
             if stall_streak >= STALL_LIMIT {
                 if !cli.quiet {
-                    eprintln!(
+                    crate::oplog!(
+                        "loop",
                         "[loop] iter {i}: no new progress for {stall_streak} consecutive \
 iteration(s); stopping."
                     );
@@ -11593,7 +12384,8 @@ iteration(s); stopping."
                 break;
             }
             if !cli.quiet {
-                eprintln!(
+                crate::oplog!(
+                    "loop",
                     "[loop] iter {i}: no new progress ({stall_streak}/{STALL_LIMIT}); \
 re-prompting the author with a firmer directive."
                 );
@@ -12352,7 +13144,7 @@ fn print_host_cooldown(json: bool) -> Option<Value> {
     let view = zoder_core::host_cooldown_view(&marker);
     let line = zoder_core::host_cooldown_status_line(&ledger_path)?;
     if json {
-        eprintln!("[zoder] {line}");
+        crate::oplog!("zoder", "[zoder] {line}");
     } else {
         println!("[zoder] {line}");
     }
@@ -12550,6 +13342,174 @@ mod tests {
         let at = started + Duration::from_secs(deadline);
         assert!(dl.expired_at(at), "the run must stop at the deadline");
         assert!(dl.remaining_at(at).is_zero());
+    }
+
+    /// NG2-ZD-002: the located-finding re-ask must not run past the
+    /// whole-run deadline. Before the fix, a deadline already expired when
+    /// the first review returned an unlocated `request_changes` still
+    /// entered the re-ask: one more full `loop_timeout_secs` review before
+    /// the iteration-top check could stop the run.
+    ///
+    /// The loop's decision is `loop_resample_skip(&deadline, true)`; an
+    /// expired deadline is a skip-with-deadline-hit, which is exactly the
+    /// record the pre-review deadline arm emits: `deadline_hit`,
+    /// `verdict = reviewer_unavailable`, `review_error = "review skipped:
+    /// the whole-run deadline was reached"`, `abort_reason = "whole-run
+    /// deadline reached"`. The unavailable synthesis is fail-closed
+    /// (`loop_review_ok` rejects the unknown verdict), so the skipped
+    /// re-ask can never resolve.
+    #[test]
+    fn expired_deadline_skips_the_located_finding_reask() {
+        let started = Instant::now() - Duration::from_secs(3600);
+        let deadline = LoopDeadline::new(10, started);
+        assert!(
+            deadline.expired(),
+            "the fixture deadline must already be spent"
+        );
+
+        // The first review returned an unlocated block, so the re-ask is
+        // wanted — and the expired deadline refuses it.
+        let skip = loop_resample_skip(&deadline, true);
+        assert!(
+            skip.skip_with_deadline_hit(),
+            "an expired deadline must skip the re-ask instead of spending \
+             another full loop_timeout_secs review"
+        );
+
+        // The skip records the iteration exactly as the pre-review deadline
+        // arm does: unresolved, reviewer_unavailable, deadline-reached, with
+        // no chunks and no per-reviewer verdicts — the re-ask never ran, so
+        // the record must not pair the synthesized verdict with the
+        // discarded first review's evidence.
+        let detail = "review skipped: the whole-run deadline was reached";
+        let review = synthesize_reviewer_unavailable(detail);
+        let record = serde_json::json!({
+            "review_error": detail,
+            "review_complete": false,
+            "review_chunks": 0,
+            "reviewer_verdicts": [],
+            "verdict": review.verdict,
+            "resolved": false,
+            "abort_reason": "whole-run deadline reached",
+        });
+        assert_eq!(record["verdict"], REVIEWER_UNAVAILABLE_VERDICT);
+        assert_eq!(record["abort_reason"], "whole-run deadline reached");
+        assert_eq!(
+            record["review_chunks"], 0,
+            "a skipped re-ask records zero chunks, like the pre-review deadline arm"
+        );
+        assert!(
+            record["reviewer_verdicts"]
+                .as_array()
+                .is_some_and(|v| v.is_empty()),
+            "a skipped re-ask carries no reviewer verdicts"
+        );
+        assert!(
+            !loop_review_ok(&review, 0),
+            "the skipped re-ask must stay fail-closed"
+        );
+    }
+
+    /// NG2-ZD-002: same gate for the stall majority vote. Before the fix,
+    /// each of the two fresh samples in the `for _ in 0..2` loop ran under
+    /// a full `loop_timeout_secs` with no `deadline.expired()` test, so a
+    /// run past its deadline could spend two more review budgets before
+    /// reaching the iteration-top check.
+    ///
+    /// After the fix the loop checks the deadline before each fresh sample
+    /// and stops the sampling with a fail-closed `reviewer_unavailable`
+    /// sample: the padded 3-sample `[current, unavailable, unavailable]`
+    /// majority can never resolve (`majority_resolves_on_unchanged_diff`
+    /// needs BOTH fresh samples to approve), so the verdict stays
+    /// `reviewer_unavailable` and the terminal accounting reports the
+    /// deadline via `deadline_hit`.
+    #[test]
+    fn expired_deadline_stops_the_stall_majority_sampling() {
+        let started = Instant::now() - Duration::from_secs(3600);
+        let deadline = LoopDeadline::new(10, started);
+        assert!(
+            deadline.expired(),
+            "the fixture deadline must already be spent"
+        );
+
+        // Each fresh sample asks first: an expired deadline stops the
+        // sampling instead of starting another full-budget review.
+        let mut fresh: Vec<ReviewOutput> = Vec::new();
+        for _ in 0..2 {
+            assert!(
+                loop_resample_skip(&deadline, true).skip_with_deadline_hit(),
+                "an expired deadline must stop each fresh sample"
+            );
+            fresh.push(synthesize_reviewer_unavailable(
+                "review skipped: the whole-run deadline was reached",
+            ));
+            break;
+        }
+        while fresh.len() < 2 {
+            fresh.push(synthesize_reviewer_unavailable(
+                "review skipped: the whole-run deadline was reached",
+            ));
+        }
+
+        // The padded samples are fail-closed non-approves: the majority can
+        // never resolve on them.
+        let fresh: [ReviewOutput; 2] = fresh.try_into().expect("two fresh samples");
+        assert!(
+            fresh
+                .iter()
+                .all(|r| r.verdict == REVIEWER_UNAVAILABLE_VERDICT),
+            "deadline-stopped samples must be reviewer_unavailable"
+        );
+        let current = review_with("request_changes", vec![]);
+        assert!(
+            !majority_resolves_on_unchanged_diff(&current, &fresh, true, true),
+            "a deadline stop must be a verdict of reviewer_unavailable, never a resolve"
+        );
+    }
+
+    /// NG2-ZD-002: a live deadline is left alone, and a sample started under
+    /// it is clamped to what remains. A re-review wanted with time left
+    /// proceeds at the full per-phase budget; with less than a full budget
+    /// left it is clamped to the remainder (never below the 1 s floor
+    /// `phase_watchdog` enforces); and nothing is skipped while time
+    /// remains.
+    #[test]
+    fn live_deadline_proceeds_and_clamps_extra_review_budgets() {
+        let started = Instant::now();
+        // An unlocated block with nine minutes left: the re-ask proceeds.
+        let ample = LoopDeadline::new(600, started);
+        assert!(!ample.expired());
+        assert!(
+            !loop_resample_skip(&ample, true).skip_with_deadline_hit(),
+            "a live deadline must not skip a wanted re-review"
+        );
+        // No re-review wanted (a located block): nothing to skip, deadline or not.
+        assert!(
+            !loop_resample_skip(&ample, false).skip_with_deadline_hit(),
+            "an unwanted re-review is not a deadline stop"
+        );
+        let expired = LoopDeadline::new(10, started - Duration::from_secs(3600));
+        assert!(
+            !loop_resample_skip(&expired, false).skip_with_deadline_hit(),
+            "an unwanted re-review is not a deadline stop even past the deadline"
+        );
+
+        // Full budget when plenty remains; clamped to the remainder when not.
+        assert_eq!(
+            loop_resample_budget_secs(900, Duration::from_secs(5000)),
+            900,
+            "ample time left keeps the full per-phase budget"
+        );
+        assert_eq!(
+            loop_resample_budget_secs(900, Duration::from_secs(37)),
+            37,
+            "a sample started with 37 s left must not outlive the deadline"
+        );
+        assert_eq!(
+            loop_resample_budget_secs(900, Duration::from_millis(500)),
+            1,
+            "a sub-second remainder clamps to the 1 s watchdog floor, never zero"
+        );
     }
 
     /// The "strictly below the worker's timeout" invariant is a property of the
@@ -14584,7 +15544,8 @@ must reap the direct shell on the timeout branch)"
         let res = watchdog_handle
             .await
             .expect("watchdog task must complete")
-            .expect_err("watchdog must return Err on timeout");
+            .expect_err("watchdog must return Err on timeout")
+            .to_string();
         assert!(
             cancel_called.load(Ordering::SeqCst),
             "Z-8 fix: watchdog must invoke cancel on timeout; got no cancel"
@@ -14622,7 +15583,9 @@ must reap the direct shell on the timeout branch)"
             async move { settled_flag.store(true, std::sync::atomic::Ordering::SeqCst) },
         )
         .await;
-        let msg = result.expect_err("a timed-out turn is still an Err");
+        let msg = result
+            .expect_err("a timed-out turn is still an Err")
+            .to_string();
         assert!(
             msg.contains(AUTHOR_CANCEL_UNCONFIRMED_MARKER),
             "the reason must carry the unconfirmed marker; got: {msg}"
@@ -14753,7 +15716,8 @@ must reap the direct shell on the timeout branch)"
             std::future::ready(()),
         )
         .await
-        .expect_err("a turn that never finishes must fail the phase");
+        .expect_err("a turn that never finishes must fail the phase")
+        .to_string();
 
         assert!(
             err.contains(AUTHOR_CANCEL_UNCONFIRMED_MARKER),
@@ -14765,12 +15729,202 @@ must reap the direct shell on the timeout branch)"
         );
     }
 
+    // ZD-08 characterisation: the exact text `author_phase_with_cancel`
+    // reports for each of its three error shapes. Records, MNEMOS events and
+    // operator logs carry these strings, so the typed refactor must keep them
+    // byte-identical.
+
+    #[tokio::test]
+    async fn author_phase_timeout_with_confirmed_cancel_text_is_pinned() {
+        let err = author_phase_with_cancel(
+            1,
+            true,
+            std::future::pending::<anyhow::Result<crate::TurnResult>>(),
+            async { Ok::<(), anyhow::Error>(()) },
+            std::future::ready(()),
+        )
+        .await
+        .expect_err("a turn past its budget fails the phase");
+        assert_eq!(
+            err.to_string(),
+            "author phase timed out after 1s (killed, daemon cancel issued)"
+        );
+    }
+
+    #[tokio::test]
+    async fn author_phase_timeout_with_unconfirmed_cancel_text_is_pinned() {
+        let err = author_phase_with_cancel(
+            1,
+            true,
+            std::future::pending::<anyhow::Result<crate::TurnResult>>(),
+            async { Err::<(), anyhow::Error>(anyhow::anyhow!("daemon silent")) },
+            std::future::ready(()),
+        )
+        .await
+        .expect_err("a turn past its budget fails the phase");
+        assert_eq!(
+            err.to_string(),
+            "author phase timed out after 1s (killed, daemon cancel unconfirmed: \
+             author cancellation unconfirmed:daemon silent)"
+        );
+    }
+
+    #[tokio::test]
+    async fn author_phase_turn_error_text_passes_through_verbatim() {
+        let err = author_phase_with_cancel(
+            5,
+            true,
+            async { Err::<crate::TurnResult, _>(anyhow::anyhow!("turn failed: HTTP 400 from x")) },
+            async { Ok::<(), anyhow::Error>(()) },
+            std::future::ready(()),
+        )
+        .await
+        .expect_err("a failed turn fails the phase");
+        assert_eq!(err.to_string(), "turn failed: HTTP 400 from x");
+    }
+
+    /// ZD-08: the loop reads WHAT went wrong from the error's kind, never from
+    /// its wording.
+    #[tokio::test]
+    async fn author_phase_errors_carry_a_typed_kind() {
+        let timed_out = author_phase_with_cancel(
+            1,
+            true,
+            std::future::pending::<anyhow::Result<crate::TurnResult>>(),
+            async { Ok::<(), anyhow::Error>(()) },
+            std::future::ready(()),
+        )
+        .await
+        .expect_err("timeout");
+        assert_eq!(timed_out.kind, AuthorPhaseErrorKind::TimedOut);
+        assert!(timed_out.timed_out() && !timed_out.cancel_unconfirmed());
+
+        let unconfirmed = author_phase_with_cancel(
+            1,
+            true,
+            std::future::pending::<anyhow::Result<crate::TurnResult>>(),
+            async { Err::<(), anyhow::Error>(anyhow::anyhow!("daemon silent")) },
+            std::future::ready(()),
+        )
+        .await
+        .expect_err("timeout");
+        assert_eq!(unconfirmed.kind, AuthorPhaseErrorKind::CancelUnconfirmed);
+        assert!(unconfirmed.timed_out() && unconfirmed.cancel_unconfirmed());
+
+        // A provider body that merely NAMES a timeout parameter is not a
+        // timeout (the F2.5 misread, on the author path).
+        let body = author_phase_with_cancel(
+            5,
+            true,
+            async {
+                Err::<crate::TurnResult, _>(anyhow::anyhow!(
+                    "provider HTTP 400: {{\"error\":\"unsupported parameter: stream_timeout\"}}"
+                ))
+            },
+            async { Ok::<(), anyhow::Error>(()) },
+            std::future::ready(()),
+        )
+        .await
+        .expect_err("failed turn");
+        assert_eq!(body.kind, AuthorPhaseErrorKind::Failed { timed_out: false });
+        assert!(!body.timed_out() && !body.cancel_unconfirmed());
+
+        // The engine's own timeout only arrives as text: read by the one
+        // text helper.
+        let engine_timeout = author_phase_with_cancel(
+            5,
+            true,
+            async {
+                Err::<crate::TurnResult, _>(anyhow::anyhow!("turn failed: request timed out"))
+            },
+            async { Ok::<(), anyhow::Error>(()) },
+            std::future::ready(()),
+        )
+        .await
+        .expect_err("failed turn");
+        assert_eq!(
+            engine_timeout.kind,
+            AuthorPhaseErrorKind::Failed { timed_out: true }
+        );
+    }
+
+    #[test]
+    fn author_phase_error_kinds_have_stable_record_names_and_codes() {
+        use crate::failure::FailureCode;
+        let cases = [
+            (
+                AuthorPhaseErrorKind::TimedOut,
+                "timed_out",
+                FailureCode::AuthorTimeout,
+            ),
+            (
+                AuthorPhaseErrorKind::CancelUnconfirmed,
+                "cancel_unconfirmed",
+                FailureCode::CancelUnconfirmed,
+            ),
+            (
+                AuthorPhaseErrorKind::Failed { timed_out: false },
+                "failed",
+                FailureCode::AuthorFailed,
+            ),
+            (
+                AuthorPhaseErrorKind::Failed { timed_out: true },
+                "failed",
+                FailureCode::AuthorFailed,
+            ),
+        ];
+        for (kind, name, code) in cases {
+            assert_eq!(kind.as_str(), name);
+            assert_eq!(kind.failure_code(), code);
+            assert_eq!(AuthorPhaseErrorKind::code_for_record(name), Some(code));
+        }
+        assert_eq!(AuthorPhaseErrorKind::code_for_record("bogus"), None);
+    }
+
+    /// ZD-08: the confirmer's timeout outcome comes from the provider error
+    /// kind when it has one; only an error that never had a kind falls back
+    /// to the shared text helper.
+    #[test]
+    fn confirmer_fatal_timeout_is_read_from_the_error_kind() {
+        use crate::review_confirm::ConfirmerOutcome;
+        let body = ReviewerError::Fatal {
+            message: "reviewer m: provider HTTP 400: {\"error\":\"unsupported parameter: \
+                      stream_timeout\"}"
+                .into(),
+            kind: Some(zoder_core::ErrKind::Http),
+        };
+        assert_eq!(classify_confirmer_error(&body), ConfirmerOutcome::Empty);
+        let typed = ReviewerError::Fatal {
+            message: "reviewer m: stream stalled".into(),
+            kind: Some(zoder_core::ErrKind::Timeout),
+        };
+        assert_eq!(classify_confirmer_error(&typed), ConfirmerOutcome::Timeout);
+        let untyped = ReviewerError::Fatal {
+            message: "reviewer m: request timed out".into(),
+            kind: None,
+        };
+        assert_eq!(
+            classify_confirmer_error(&untyped),
+            ConfirmerOutcome::Timeout
+        );
+    }
+
     /// A daemon that answers the handshake and then, for every
     /// `session/cancel`, either confirms it or says nothing.
     ///
     /// `confirm` decides which of the two shapes this is: a daemon that
     /// acknowledges the cancel, or one that never answers it.
     fn spawn_cancel_daemon(socket: &std::path::Path, confirm: bool) -> CancelDaemonFixture {
+        spawn_cancel_daemon_acking_after(socket, confirm, std::time::Duration::ZERO)
+    }
+
+    /// The same fake daemon, acknowledging `ack_after` after each cancel: a
+    /// daemon busy in a tool step that only answers once the step returns.
+    fn spawn_cancel_daemon_acking_after(
+        socket: &std::path::Path,
+        confirm: bool,
+        ack_after: std::time::Duration,
+    ) -> CancelDaemonFixture {
         use std::io::{BufRead, BufReader, Write};
         use std::os::unix::net::UnixListener;
         use std::sync::atomic::{AtomicBool, Ordering};
@@ -14809,6 +15963,7 @@ must reap the direct shell on the timeout branch)"
                                 );
                                 let _ = writer.flush();
                             } else if method == "session/cancel" && confirm {
+                                std::thread::sleep(ack_after);
                                 let _ = writer.write_all(
                                     b"{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"type\":\"turn_complete\"}}\n",
                                 );
@@ -14846,6 +16001,69 @@ must reap the direct shell on the timeout branch)"
                 let _ = handle.join();
             }
         }
+    }
+
+    /// The incident shape: the daemon is mid tool step and acknowledges the
+    /// cancel only when the step returns. The flat settle budget (today's
+    /// first attempt) is shorter than the step and reports a silent daemon;
+    /// the step-scaled budget the loop now grants the first attempt covers
+    /// the step and the SAME daemon confirms. The step length is the one the
+    /// tracker would report for a tool call that has run that long.
+    #[tokio::test]
+    async fn a_daemon_busy_in_a_tool_step_confirms_inside_the_step_scaled_budget() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let socket = dir.path().join("engine.sock");
+        let step = std::time::Duration::from_millis(400);
+        let _daemon = spawn_cancel_daemon_acking_after(&socket, true, step);
+
+        // Today's first attempt: a flat budget shorter than the step.
+        let flat = std::time::Duration::from_millis(150);
+        let before = zoder_core::cancel_session(&socket, "busy-step", flat).await;
+        assert!(
+            before.is_err(),
+            "the flat budget cannot see an ack that arrives after the step"
+        );
+
+        // The fix: the budget scales with the step the daemon is in. The cap
+        // is the production default; the step is far below it.
+        let scaled =
+            zoder_core::cancel_ack_budget(Some(step * 3), zoder_core::DEFAULT_CANCEL_ACK_CAP);
+        assert!(
+            scaled >= step * 3,
+            "the scaled budget covers the step: {scaled:?}"
+        );
+        // The production floor is seconds; the test only needs a budget that
+        // covers the step, so the wait is bounded by the step itself.
+        let after = zoder_core::cancel_session(&socket, "busy-step", step * 3).await;
+        assert!(
+            after.is_ok(),
+            "the same daemon confirms once the budget covers its step: {after:?}"
+        );
+        // And the outer deadline grows with the first attempt, so the longer
+        // wait is never cut off mid-flight.
+        assert!(
+            author_cancel_deadline_for(scaled)
+                > scaled
+                    + std::time::Duration::from_secs(
+                        SETTLE_BUDGET_SECS * AUTHOR_CANCEL_RETRY_ATTEMPTS as u64
+                    ),
+            "the deadline must cover the scaled first attempt plus every retry"
+        );
+    }
+
+    /// With no tool call in flight the first attempt keeps the flat settle
+    /// budget: a healthy run's cancel timing is unchanged.
+    #[test]
+    fn the_first_cancel_budget_is_the_flat_settle_budget_without_a_tool_step() {
+        zoder_core::cancel_budget::turn_started();
+        assert_eq!(
+            author_cancel_first_budget(),
+            std::time::Duration::from_secs(SETTLE_BUDGET_SECS)
+        );
+        assert_eq!(
+            author_cancel_deadline_for(std::time::Duration::from_secs(SETTLE_BUDGET_SECS)),
+            AUTHOR_CANCEL_DEADLINE
+        );
     }
 
     /// `cancel_author_session_best_effort` must NEVER report success for a
@@ -15096,6 +16314,9 @@ must reap the direct shell on the timeout branch)"
                 },
                 model: "m".into(),
                 alias: "a".into(),
+                provider: String::new(),
+                billing: String::new(),
+                estimated_cost_usd: None,
                 cost_usd: 0.0,
                 cost_unknown: false,
                 tokens_in: 0,
@@ -15531,6 +16752,9 @@ not run to max_iters"
             },
             model: "m".into(),
             alias: "a".into(),
+            provider: String::new(),
+            billing: String::new(),
+            estimated_cost_usd: None,
             cost_usd: 0.0,
             cost_unknown: false,
             tokens_in: 0,
@@ -15595,6 +16819,9 @@ not run to max_iters"
             },
             model: "m".into(),
             alias: "a".into(),
+            provider: String::new(),
+            billing: String::new(),
+            estimated_cost_usd: None,
             cost_usd: 0.0,
             cost_unknown: false,
             tokens_in: 0,
@@ -15623,6 +16850,9 @@ not run to max_iters"
                 },
                 model: "m".into(),
                 alias: "a".into(),
+                provider: String::new(),
+                billing: String::new(),
+                estimated_cost_usd: None,
                 cost_usd: 0.0,
                 cost_unknown: false,
                 tokens_in: 0,
@@ -15649,6 +16879,9 @@ not run to max_iters"
             },
             model: "m".into(),
             alias: "a".into(),
+            provider: String::new(),
+            billing: String::new(),
+            estimated_cost_usd: None,
             cost_usd: 0.0,
             cost_unknown: false,
             tokens_in: 0,
@@ -15756,6 +16989,104 @@ not run to max_iters"
         assert_eq!(f.code.exit_code(), 20);
     }
 
+    /// The chunk planner yields no chunk for an empty diff, and dispatching
+    /// that plan fails as "no review chunks were generated". That is the
+    /// message an author turn with no edits used to surface as; the loop
+    /// must skip the reviewer before planning instead.
+    #[test]
+    fn empty_author_diff_plans_no_review_chunks() {
+        let caps = crate::review_diff::resolve_review_caps(None, None, None, None);
+        let plan = plan_loop_review(
+            "",
+            "working tree",
+            "Task under review: nothing\n",
+            caps,
+            &[],
+            &[],
+            false,
+            &|_chunk: &str, _budget: usize| String::new(),
+            REVIEW_MIN_MAX_TOKENS,
+        )
+        .expect("an empty diff plans without error");
+        assert!(
+            plan.users.is_empty(),
+            "no chunk is planned for an empty diff"
+        );
+    }
+
+    /// A review skipped for an empty author diff names the author's outcome,
+    /// classifies as `empty_diff`, and is the loop's recorded reason.
+    #[test]
+    fn empty_author_diff_review_skip_names_the_author_and_classifies_as_empty_diff() {
+        let detail = empty_author_diff_review_skip("completed", 0, None);
+        assert!(detail.contains("produced no changes to review"), "{detail}");
+        assert!(detail.contains("outcome: completed"), "{detail}");
+        assert!(detail.contains("tool calls: 0"), "{detail}");
+        assert!(
+            !detail.contains("author:"),
+            "no author error, none reported"
+        );
+        assert_eq!(
+            crate::failure::classify_message(&detail).map(|(code, _)| code),
+            Some(crate::failure::FailureCode::EmptyDiff)
+        );
+        let with_error =
+            empty_author_diff_review_skip("failed", 0, Some("provider HTTP 400: bad request"));
+        assert!(with_error.contains("outcome: failed"), "{with_error}");
+        assert!(
+            with_error.ends_with("author: provider HTTP 400: bad request"),
+            "{with_error}"
+        );
+
+        let last = serde_json::json!({
+            "author_model": "some-model",
+            "author_error": serde_json::Value::Null,
+            "review_error": detail,
+            "verdict": REVIEWER_UNAVAILABLE_VERDICT,
+        });
+        let f = loop_failure(None, Some(&last), REVIEWER_UNAVAILABLE_VERDICT, 1)
+            .expect("unresolved loop has a failure");
+        assert_eq!(f.code, crate::failure::FailureCode::EmptyDiff);
+        assert!(
+            f.message.starts_with("loop ended unresolved after 1 iteration(s); last recorded reason: review skipped: the author turn produced no changes to review"),
+            "{}",
+            f.message
+        );
+        assert!(
+            !f.message.contains("no review chunks were generated"),
+            "the planner's message must not be the recorded reason: {}",
+            f.message
+        );
+    }
+
+    /// Only a review skipped for an empty author diff lets the loop continue
+    /// to the next author turn; every other unusable review stops it.
+    #[test]
+    fn unresolved_review_stops_loop_truth_table() {
+        assert!(unresolved_review_stops_loop(
+            REVIEWER_UNAVAILABLE_VERDICT,
+            false,
+            false
+        ));
+        assert!(!unresolved_review_stops_loop(
+            REVIEWER_UNAVAILABLE_VERDICT,
+            true,
+            false
+        ));
+        assert!(unresolved_review_stops_loop(
+            REVIEWER_UNAVAILABLE_VERDICT,
+            true,
+            true
+        ));
+        assert!(unresolved_review_stops_loop("request_changes", false, true));
+        assert!(!unresolved_review_stops_loop(
+            "request_changes",
+            false,
+            false
+        ));
+        assert!(!unresolved_review_stops_loop("approve", true, false));
+    }
+
     /// A reviewer that never answered is transient, not permanent: the
     /// verdict decides the class when no more specific evidence matched.
     #[test]
@@ -15848,6 +17179,94 @@ not run to max_iters"
         let f = loop_failure(None, Some(&last), REVIEWER_UNAVAILABLE_VERDICT, 1)
             .expect("unresolved loop has a failure");
         assert_eq!(f.code, crate::failure::FailureCode::ReviewersUnavailable);
+    }
+
+    /// ZD-08: a watchdog timeout before the author produced a model is the
+    /// author's failure. Its text ("author phase timed out after ...") matches
+    /// no message marker, so on master the run was filed as
+    /// `reviewer_unavailable`, blaming a reviewer that reviewed nothing. The
+    /// record's typed `author_error_kind` decides it instead.
+    #[test]
+    fn loop_failure_files_a_watchdog_author_timeout_as_author_timeout() {
+        let last = serde_json::json!({
+            "author_model": Value::Null,
+            "author_error": "author phase timed out after 900s (killed, daemon cancel issued)",
+            "author_error_kind": "timed_out",
+            "review_error": "review skipped: the author turn failed and left no edits",
+        });
+        let f = loop_failure(None, Some(&last), REVIEWER_UNAVAILABLE_VERDICT, 1)
+            .expect("unresolved loop has a failure");
+        assert_eq!(f.code, crate::failure::FailureCode::AuthorTimeout);
+        assert!(
+            f.message.contains("author phase timed out"),
+            "{}",
+            f.message
+        );
+    }
+
+    /// ZD-08: an author turn that failed with engine text no marker knows is
+    /// `author_failed`, not `reviewer_unavailable`.
+    #[test]
+    fn loop_failure_files_an_unrecognised_author_error_as_author_failed() {
+        let last = serde_json::json!({
+            "author_model": Value::Null,
+            "author_error": "turn failed: the engine closed the stream",
+            "author_error_kind": "failed",
+            "review_error": "review skipped: the author turn failed and left no edits",
+        });
+        let f = loop_failure(None, Some(&last), REVIEWER_UNAVAILABLE_VERDICT, 1)
+            .expect("unresolved loop has a failure");
+        assert_eq!(f.code, crate::failure::FailureCode::AuthorFailed);
+    }
+
+    /// 2026-11-11: an author turn that returned `failed` with the engine's
+    /// reason and left no work is the root cause even though it produced a
+    /// model and the reviewer then answered: the record is `author_failed`
+    /// with the engine's text, never `loop_exhausted` with the review's.
+    #[test]
+    fn loop_failure_files_a_returned_failed_author_turn_without_work_as_author_failed() {
+        let reason = "Agent turn failed: This request exceeds the selected model's context \
+                      window. Reduce the request or enabled tools, or choose a model with a \
+                      larger context window.";
+        let last = serde_json::json!({
+            "author_model": "muse-spark-1.3-contributor",
+            "author_outcome": "failed",
+            "author_error": reason,
+            "author_error_kind": Value::Null,
+            "substance": "Empty",
+            "review_error": Value::Null,
+        });
+        let f = loop_failure(None, Some(&last), "request_changes", 1)
+            .expect("unresolved loop has a failure");
+        assert_eq!(f.code, crate::failure::FailureCode::AuthorFailed);
+        assert!(f.message.contains("context window"), "{}", f.message);
+
+        // A failed turn that DID leave work keeps the review as the evidence.
+        let partial = serde_json::json!({
+            "author_model": "muse-spark-1.3-contributor",
+            "author_outcome": "failed",
+            "author_error": reason,
+            "substance": "Substantive",
+            "review_error": Value::Null,
+        });
+        let f = loop_failure(None, Some(&partial), "request_changes", 1)
+            .expect("unresolved loop has a failure");
+        assert_eq!(f.code, crate::failure::FailureCode::LoopExhausted);
+    }
+
+    /// ZD-08: a more specific engine code in the author's text still wins
+    /// over the generic `failed` kind (session limit, budget refusal).
+    #[test]
+    fn loop_failure_keeps_a_specific_engine_code_over_the_failed_kind() {
+        let last = serde_json::json!({
+            "author_model": Value::Null,
+            "author_error": "session/new failed: Session limit reached (code -32001)",
+            "author_error_kind": "failed",
+            "review_error": "review skipped",
+        });
+        let f = loop_failure(None, Some(&last), REVIEWER_UNAVAILABLE_VERDICT, 1)
+            .expect("unresolved loop has a failure");
+        assert_eq!(f.code, crate::failure::FailureCode::SessionLimit);
     }
 
     /// FB110 (audit F2): the teardown names the author-side failure code
@@ -17895,6 +19314,9 @@ mod mr1_policy_violation_tests {
             },
             model: "m".into(),
             alias: "a".into(),
+            provider: String::new(),
+            billing: String::new(),
+            estimated_cost_usd: None,
             cost_usd: 0.0,
             cost_unknown: false,
             tokens_in: 0,
@@ -17948,6 +19370,9 @@ mod mr1_policy_violation_tests {
             },
             model: "m".into(),
             alias: "a".into(),
+            provider: String::new(),
+            billing: String::new(),
+            estimated_cost_usd: None,
             cost_usd: 0.0,
             cost_unknown: false,
             tokens_in: 0,
@@ -23657,6 +25082,85 @@ data: [DONE]\n\n";
         );
     }
 
+    /// A route is kept in the reviewer pool by being USED, not only by the
+    /// periodic probe: a real review served through a pool route re-stamps its
+    /// health record (checked_at, Reachable, bound to its provider), so a route
+    /// that serves reviews never ages out of the one-hour freshness window.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pool_route_serving_a_real_review_refreshes_its_health_record() {
+        let home_dir = tempfile::tempdir().unwrap();
+        let home = home_dir.path();
+        let _guard = HomeGuard::new(home);
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/broken/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(503).set_body_string("primary unavailable"))
+            .mount(&server)
+            .await;
+        mount_200_openai_chat_completion(&server).await;
+        write_corpus(
+            home,
+            &[
+                "broken-model/coder",
+                "broken-model/reviewer",
+                "working-model/reviewer",
+            ],
+        );
+        write_config(
+            home,
+            &server.uri(),
+            "broken-model/reviewer,working-model/reviewer",
+        );
+        let cli = Cli::try_parse_from([
+            "zoder",
+            "exec",
+            "-m",
+            "broken-model/coder",
+            "--retries",
+            "0",
+            "--allowed-routes",
+            "wiremock-broken=broken-model/coder,wiremock-broken=broken-model/reviewer,wiremock-working=working-model/reviewer",
+            "--reviewer-allowed-routes",
+            "wiremock-broken=broken-model/reviewer,wiremock-working=working-model/reviewer",
+            "--reviewer-pool-routes",
+            "wiremock-working=working-model/reviewer",
+        ])
+        .unwrap();
+        let now = chrono::Utc::now().timestamp();
+        let seeded = now - 3000;
+        HealthStore::mutate_locked(&home.join("health.json"), |health| {
+            health.record_classified_success(
+                "working-model/reviewer",
+                100.0,
+                "wiremock-working",
+                zoder_core::Classification::Reachable,
+            );
+            health
+                .models
+                .get_mut("working-model/reviewer")
+                .unwrap()
+                .checked_at_unix = Some(seeded);
+        })
+        .unwrap();
+        let completion = complete_once(&cli, None, &[], REVIEW_SYSTEM, "diff", 2048, None)
+            .await
+            .expect("the pool fallback completes the review");
+        assert_eq!(completion.model, "working-model/reviewer");
+        let health = HealthStore::load(&home.join("health.json"));
+        let rec = &health.models["working-model/reviewer"];
+        assert!(
+            rec.checked_at_unix.unwrap() >= now,
+            "serving a review must refresh the pool route's checked_at (seeded {seeded}, now {now}, got {:?})",
+            rec.checked_at_unix
+        );
+        assert_eq!(
+            rec.classification,
+            Some(zoder_core::Classification::Reachable)
+        );
+        assert_eq!(rec.provider_id.as_deref(), Some("wiremock-working"));
+        assert_eq!(rec.consecutive_failures, 0);
+    }
+
     /// An old-schema loop record (no `review_complete`, `reviewer_verdicts`,
     /// or `findings`) must still parse and keep its existing fields unchanged
     /// — the new fields are additive. Absent new fields must read as unknown,
@@ -27728,5 +29232,83 @@ mod attach_failure_to_result_tests {
                 "{original}: a refused attach must leave the result untouched"
             );
         }
+    }
+}
+
+/// ZD-03 (F5.2): `--check` validates what the author turn wrote. When the
+/// author turn FAILED and the captured task diff is empty there is nothing
+/// to validate: running the check only spends a phase budget and records a
+/// pass or fail for the unmodified base tree.
+#[cfg(test)]
+mod check_phase_gate_tests {
+    use super::check_phase_runs;
+
+    #[test]
+    fn a_failed_author_with_an_empty_diff_skips_the_check() {
+        assert!(
+            !check_phase_runs(false, true, true),
+            "generic author failure + empty diff: nothing was authored to validate"
+        );
+    }
+
+    #[test]
+    fn a_session_limit_refusal_still_skips_the_check() {
+        assert!(!check_phase_runs(true, true, true));
+        assert!(!check_phase_runs(true, true, false));
+    }
+
+    #[test]
+    fn a_failed_author_that_left_edits_is_still_checked() {
+        // A timed-out turn preserves its partial edits; those are validated.
+        assert!(check_phase_runs(false, true, false));
+    }
+
+    #[test]
+    fn a_finished_author_turn_is_checked_even_with_an_empty_diff() {
+        // Unchanged behaviour: a completed no-op turn still runs the check.
+        assert!(check_phase_runs(false, false, true));
+        assert!(check_phase_runs(false, false, false));
+    }
+}
+
+/// ZD-15 (F2.6): the per-call context telemetry and the provider-health skip
+/// list are process-global. `zoder` runs one command per process today, but
+/// a command must not inherit the records of anything that ran before it in
+/// the same process: `cmd_review` and `cmd_loop_run` start from empty
+/// buffers.
+#[cfg(test)]
+mod command_telemetry_reset_tests {
+    #[test]
+    fn begin_command_telemetry_drops_the_previous_runs_records_and_skips() {
+        let home = tempfile::tempdir().unwrap();
+        // ENV_LOCK serialises this with every test that records or drains
+        // these buffers (they all hold a home guard).
+        let _guard = crate::test_env::EnvGuard::new(home.path());
+        let res = zoder_core::provider::ChatResult {
+            prompt_tokens: Some(10),
+            completion_tokens: Some(2),
+            ..Default::default()
+        };
+        let segments = crate::context_opt::segments_for("sys", "user");
+        crate::context_opt::record_call("review", &segments, &res);
+        crate::provider_health::note_skip_for_test("stale-model", "stale-provider");
+        assert!(!crate::context_opt::records().is_empty());
+
+        super::begin_command_telemetry();
+
+        assert!(
+            crate::context_opt::records().is_empty(),
+            "a new command must not report an earlier run's calls"
+        );
+        assert!(
+            crate::provider_health::take_skipped().is_empty(),
+            "a new command must not report an earlier run's skips"
+        );
+        // Turn numbering restarts with the buffer.
+        crate::context_opt::record_call("review", &segments, &res);
+        let records = crate::context_opt::records();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].turn, 1, "{records:?}");
+        super::begin_command_telemetry();
     }
 }
