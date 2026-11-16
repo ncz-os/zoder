@@ -160,3 +160,33 @@ not certify `r2`: `r2` does not contain the reviewed code.
   Re-applying them is out of scope for a record-only continuation; they must
   be brought over by cherry-picking `eda3b204`, `e7e252ba` and `1f2cbca0`
   onto a branch that should carry them.
+
+## Landing re-verification (2026-11-15, head 0f66ddb9)
+
+Collector re-verified this branch against current `origin/master`
+`9a03e8ca` (merge-base `608332f4`, 153 commits behind). `git cherry
+origin/master HEAD` shows all four r2 commits with `+` (none in master,
+none superseded/duplicated); the three FB121 source commits
+(`eda3b204`, `e7e252ba`, `1f2cbca0`) remain outside both master and r2,
+as this record states. Merged `origin/master` into the branch
+(`0f66ddb9`, clean, no conflicts) to bring it current; the
+`origin/master...HEAD` delta is unchanged (2 files, docs/json only).
+
+Full workspace suite after the merge (toolchain 1.96.1, run in chunks
+to fit host limits): 2656 passed / 0 failed (1407 non-zoder-cli suites
++ 1249 zoder-cli suites, including `failure_contract_golden` 11/11 on
+re-run; one transient `provider_timeout_zero_of_n_is_stable` failure
+under parallel load passed in isolation and in the dedicated zoder-cli
+run). Before the merge the same suite on the pre-merge tree showed
+1051 passed / 0 failed in the partial run that completed before the
+host tool timeout; no new failures were introduced by this branch
+(it touches no Rust code). `cargo fmt --check` reports one pre-existing
+diff in `crates/zoder-mcp-server/src/lib.rs:129` from master, untouched
+by this branch; no Rust file is touched here so fmt/clippy have no new
+findings to check.
+
+Structured non-author review of the merged head:
+`zoder review --base origin/master --model tydeus-reviewer --json` —
+reviewers[].model `tydeus-reviewer`, verdict **approve**, 0 findings,
+complete. (The default cerberus-reviewer panel timed out twice on this
+host and is recorded as unverified, not as a verdict.)
