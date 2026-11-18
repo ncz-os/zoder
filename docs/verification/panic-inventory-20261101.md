@@ -10,7 +10,9 @@ Date: 2026-11-01 · Task: FB88 · Repo: zoder @ master `5efb4033` · Author: Jas
 > unchanged. See "Base re-anchor" at the end for the old→new line map and what was
 > re-read.
 
-Report only — no production code changed. Deliverable = this document.
+Originally report-only (no production code changed). The five RISKY rows
+(rows 1-5) were subsequently fixed on the branch that closed this inventory;
+the table above records the FIX class for each.
 
 ## Scope and method
 
@@ -52,7 +54,7 @@ exactly one class:
 
 | class | hits |
 |---|---|
-| RISKY | 5 |
+| RISKY | 0 (all 5 fixed) |
 | UNKNOWN | 0 |
 | SAFE (incl. 15 scanner FPs in comments/strings) | 165 |
 | TEST (mis-scoped, excluded) | 33 |
@@ -72,11 +74,11 @@ All file:line relative to the workspace root at master `5efb4033` (re-anchored f
 
 | # | location | kind | class | why it was picked |
 |---|---|---|---|---|
-| 1 | crates/acp-client/src/lib.rs:4882 | expect | RISKY | `dummy_reader()` calls `UnixStream::pair().expect("unix stream pair")`; under fd exhaustion process start or transport teardown panics instead of reporting. |
-| 2 | crates/acp-client/src/lib.rs:4888 | expect | RISKY | Same pattern in the symmetric `dummy_writer()`. |
-| 3 | crates/zoder-cli/src/agentic.rs:5738 | index | RISKY | `ordered[outcome.idx] = Some(outcome.outcome)` — unchecked write into the plan-slot vector; a chunk/plan bookkeeping drift panics the review loop. |
-| 4 | crates/zoder-cli/src/agentic.rs:4159 | unreachable | RISKY | `ReviewScope::Auto => unreachable!()` completes a scope match; a new scope arm routed here aborts `zoder --review`. |
-| 5 | crates/zoder-mcp-server/src/lib.rs:645 | unreachable | RISKY | `_ => unreachable!()` on SOP method dispatch; adding an SOP method without a value builder here panics servers in the field. |
+| 1 | crates/acp-client/src/lib.rs:4882 | expect | FIXED | ~~`dummy_reader()` called `UnixStream::pair().expect("unix stream pair")`~~ — fixed: `dummy_reader()` now returns the inert `TransportReader::Inert` variant, which allocates no descriptors and is constructed infallibly. If polled, it reports EOF (0 bytes read). |
+| 2 | crates/acp-client/src/lib.rs:4888 | expect | FIXED | ~~Same pattern in the symmetric `dummy_writer()`~~ — fixed: `dummy_writer()` now returns `TransportWriter::Inert`; polls return `BrokenPipe` errors for write/flush and a clean no-op for shutdown. |
+| 3 | crates/zoder-cli/src/agentic.rs:5738 | index | FIXED | ~~`ordered[outcome.idx] = Some(outcome.outcome)` unchecked write~~ — fixed: extracted into `build_ordered_chunk_outcomes()`, which validates each index with `get_mut` (out-of-range / duplicate / missing slot → `Err`, failing closed as an incomplete review; never an approval). |
+| 4 | crates/zoder-cli/src/agentic.rs:4159 | unreachable | FIXED | ~~`ReviewScope::Auto => unreachable!()`~~ — fixed: `Auto` is resolved to a narrowed `ConcreteScope` (`WorkingTree` \| `Branch`) before the match; the match is exhaustive over the concrete scopes with no unreachable arm. |
+| 5 | crates/zoder-mcp-server/src/lib.rs:645 | unreachable | FIXED | ~~`_ => unreachable!()` on SOP method dispatch~~ — fixed: an unhandled SOP method now returns a JSON-RPC `-32601` error response (`unhandled SOP method: {name}`) and the server keeps serving. |
 | 6 | crates/zoder-core/src/engine_rpc_impl.rs:474 | unwrap | TEST | `lease_dir_for(socket).unwrap()` is inside `#[cfg(test)] fn write_test_lease` (line 467) — test-only, never compiled into the shipped binary. |
 | 7 | crates/zoder-core/src/engine_rpc_impl.rs:484 | unwrap | TEST | `write_lease_file(...).unwrap()` is in the same `#[cfg(test)]` helper; production `acquire` propagates the `Result`. |
 | 8 | crates/zoder-core/src/finops.rs:175 | index | SAFE | `for i in 0..n` with `n = xs.len()`, and the lone caller builds `xs` and `daily` from the same `window_days` (522 vs 538), so `ys.len() == xs.len() == n` by construction. |
