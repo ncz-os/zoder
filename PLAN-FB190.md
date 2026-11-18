@@ -40,13 +40,14 @@ only where provably wrong, in their own commit.
   overlay unknown key = ignored+recorded (naming file + "unknown field") and
   surfaced by `validate()`, doc→code table (mirror of
   scripts/test_config_reference.py), code→doc table (every key pinned by this
-  task appears in the doc table), all 6 shipped profiles parse +
-  standalone/fleet identity assertions.
+  task appears in the doc table), standalone + fleet profiles parse with
+  identity assertions; enterprise/ibm/microsoft/oracle verbatim drop-ins
+  fail loud via the contribution gate (never silently active).
 - `crates/zoder-cli/tests/config_precedence_20261105.rs`: real binary,
   isolated ZODER_HOME: review --dry-run caps CLI>file>default;
   route_defaults via `-m` marker; exec --dry-run `-m`>primary_model>auto;
-  config.json unknown key reporting via `config --validate`.
-- No new deps. Env-mutating core tests share one static Mutex with restore
+  config.json unknown key reporting via `config --validate`. No new deps.
+- Env-mutating core tests share one static Mutex with restore
   guards (edition-2024 `set_var` is unsafe; same pattern as FB180).
 
 ## Risks / fallbacks

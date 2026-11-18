@@ -11,9 +11,13 @@
 //!   composed in the binary-private `effective_request_timeout_s_for_model`
 //!   and is already pinned by the in-repo unit tests in
 //!   `zoder-cli/src/main.rs` (`cli_request_timeout_flag_wins_over_a_per_model_value`,
-//!   `per_model_request_timeout_wins_over_global_config`, …); this file pins
-//!   every tier below it through public API and the suite runs those unit
-//!   tests too (see the FB190 summary entry).
+//!   `per_model_request_timeout_wins_over_global_config`,
+//!   `absent_per_model_request_timeout_falls_back_to_global_then_env_then_default`,
+//!   …); this file pins the public-API tiers (models entry, engine profile,
+//!   env parse, built-in default) and the suite runs those unit tests too
+//!   (see the FB190 summary entry). The tier-4 composition itself
+//!   (global key > `ZODER_TIMEOUT_S` > 120) lives in the binary-private
+//!   `effective_request_timeout_s_for_model` and is pinned there, not here.
 //! * prompt `master` (bool): `ZODER_PROMPT_MASTER` > config key > false.
 //! * `primary_model` (String): overlay default-claimer > overlay
 //!   alphabetical-last > base file > absent (None).
@@ -144,6 +148,8 @@ fn prompt_master_env_beats_file() {
         (false, Some("1"), true),
         (true, Some("0"), false),
         (false, Some("0"), false),
+        (true, Some("bogus"), true),
+        (false, Some("bogus"), false),
         (true, None, true),
         (false, None, false),
     ] {
@@ -219,6 +225,22 @@ fn primary_model_absent_without_any_pin() {
     assert_eq!(cfg.primary_model, None);
 }
 
+#[test]
+fn primary_model_overlay_beats_base_file_value() {
+    // Base config.json pins m-base; an overlay pins m-overlay: the overlay
+    // wins (apply_overlays_filtered unconditionally overwrites primary_model).
+    let cfg = load_with(
+        |v| {
+            v["primary_model"] = serde_json::json!("m-base");
+        },
+        &[(
+            "config.oo.toml",
+            "[profile]\nprimary_model = \"m-overlay\"\n[model_families]\n\"zzz/*\" = \"zzz\"\n",
+        )],
+    );
+    assert_eq!(cfg.primary_model.as_deref(), Some("m-overlay"));
+}
+
 // ---------------------------------------------------------------------------
 // deployment mode (enum): file > standalone default
 // ---------------------------------------------------------------------------
@@ -255,6 +277,14 @@ fn review_toml_wins_over_overlay_review() {
         &[("config.rr.toml", "[review]\nmax_diff_bytes = 111\n")],
     );
     assert_eq!(overlay_only.review.max_diff_bytes, Some(111));
+    // Overlay [review] beats a base config.json [review] value.
+    let overlay_over_base = load_with(
+        |v| {
+            v["review"] = serde_json::json!({"max_diff_bytes": 333});
+        },
+        &[("config.rr.toml", "[review]\nmax_diff_bytes = 111\n")],
+    );
+    assert_eq!(overlay_over_base.review.max_diff_bytes, Some(111));
 }
 
 // ---------------------------------------------------------------------------
