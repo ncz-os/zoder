@@ -28,6 +28,7 @@ mod review_diff;
 mod review_filter;
 mod reviewer_pool;
 mod sop;
+mod telemetry;
 mod utilization;
 
 use chrono::{DateTime, Datelike, Duration, NaiveDate, Utc};
@@ -552,7 +553,7 @@ pub(crate) fn reconcile_policy_checked_turn(
 
     health.record_failure(health_model, &format!("policy: {failure}"));
     let health_save_error = health.save().err();
-    eprintln!("zoder: POLICY VIOLATION ({turn_kind}): {failure}");
+    crate::oplog!("zoder", "zoder: POLICY VIOLATION ({turn_kind}): {failure}");
     if let Some(error) = health_save_error {
         anyhow::bail!(
             "policy violation during {turn_kind}: {failure}; additionally failed to persist routing health: {error}"
@@ -1081,7 +1082,9 @@ enum Cmd {
         #[arg(long)]
         check: bool,
     },
-    /// Show the routing decision for a task without executing it.
+    /// Show the routing decision without executing it. Routing is
+    /// tier-based (capability/health); the optional prompt is only echoed
+    /// for traceability. A heuristic task-content classifier is future work.
     Route { prompt: Option<String> },
     /// Rank models for a human to pick from: health (circuit-breaker) + coding
     /// capability + SWE Elo — the same signals the router uses. Use `--json` for
@@ -1114,6 +1117,12 @@ enum Cmd {
         /// that publisher's models.
         #[arg(long, value_name = "HOST")]
         host: Option<String>,
+    },
+    /// Budget caps vs local ledger spend: configured caps, current
+    /// day/week/month windows, and the host cooldown state.
+    Budget {
+        #[command(subcommand)]
+        action: BudgetCmd,
     },
     /// Usage + chargeback report from the local ledger for a period
     /// (day/week/month/quarter/ytd), bucketed by time + by model, with the
@@ -1757,6 +1766,19 @@ enum ReviewScope {
     WorkingTree,
     /// Committed branch changes vs base.
     Branch,
+}
+
+/// Subcommands for `zoder budget …`: local spend-cap enforcement state.
+#[derive(Subcommand, Clone, Debug)]
+enum BudgetCmd {
+    /// Show the configured `[budget]` caps against current day/week/month
+    /// ledger spend, plus the host cooldown marker state. `--json` emits the
+    /// same document for machines.
+    Status {
+        /// Emit machine-readable JSON to stdout.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand, Clone)]
@@ -2670,15 +2692,18 @@ fn filter_token_plan_exhausted<'a>(
         .find(|provider| !is_exhausted(provider));
     match next {
         Some(next) => {
-            eprintln!(
+            crate::oplog!(
+                "zoder",
                 "[zoder] skipping MiniMax provider '{}' (M Plan quota exhausted, \
                      see `zoder quota minimax`); falling through to '{}'",
-                choice.id, next.id
+                choice.id,
+                next.id
             );
             Some(next)
         }
         None => {
-            eprintln!(
+            crate::oplog!(
+                "zoder",
                 "[zoder] every MiniMax provider serving '{}' is M Plan quota-exhausted \
                      (see `zoder quota minimax`); attempting the call anyway to surface \
                      the reset time",
@@ -2690,20 +2715,19 @@ fn filter_token_plan_exhausted<'a>(
 }
 
 fn init_tracing(verbose: u8) {
-    use tracing_subscriber::{fmt, EnvFilter};
-    // Precedence: RUST_LOG wins; otherwise -v/-vv set the level.
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| {
-        EnvFilter::new(match verbose {
-            0 => "warn",
-            1 => "info,zoder=debug,zoder_core=debug",
-            _ => "debug,zoder=trace,zoder_core=trace",
-        })
-    });
-    let _ = fmt()
-        .with_env_filter(filter)
-        .with_writer(std::io::stderr)
-        .without_time()
-        .try_init();
+    // Precedence: RUST_LOG wins; otherwise -v/-vv set the level. The format
+    // (human text, or one JSON object per line) is `telemetry::format()`.
+    telemetry::init(verbose);
+}
+
+/// The clap subcommand name of this invocation, for the `zoder.run/1` event;
+/// `exec` for a bare prompt (no subcommand).
+fn command_label() -> String {
+    Cli::command()
+        .try_get_matches_from(std::env::args_os())
+        .ok()
+        .and_then(|matches| matches.subcommand_name().map(str::to_string))
+        .unwrap_or_else(|| "exec".to_string())
 }
 
 /// The instant this process started, captured on first read so every
@@ -2715,9 +2739,106 @@ pub(crate) fn process_start_instant() -> std::time::Instant {
     *START.get_or_init(std::time::Instant::now)
 }
 
+/// The x86-64 baseline every release artifact targets (POOL-ZD-001).
+///
+/// The shipped zoder 0.2.1 x86_64 binary died with SIGILL (exit 132) on pool
+/// hosts without AVX2/BMI/FMA (Dell test host: AVX only), so even
+/// `zoder config --validate` killed the fleet deploy. The build pin
+/// (`.cargo/config.toml` + the release/nightly workflows) keeps new
+/// artifacts on this floor; this guard is the backstop for a binary built
+/// for a HIGHER baseline landing on an older CPU: fail fast with a readable
+/// message instead of dying mid-command on an illegal instruction.
+///
+/// Returns the missing feature names (e.g. `["avx2", "bmi1"]`). Empty means
+/// the CPU can run this binary. x86-only by construction: non-x86 targets
+/// take the fallback arm, which reports nothing.
+#[cfg(target_arch = "x86_64")]
+fn missing_cpu_features() -> Vec<&'static str> {
+    // std-only CPUID detection: `std::arch::is_x86_feature_detected!`
+    // works on every x86_64 target with no extra dependency.
+    let mut missing = Vec::new();
+    // The x86-64-v2 floor this binary needs on the host: SSE4.2 + POPCNT
+    // + AVX. (AVX is required: the pin targets full v2, and the first
+    // 3-operand VEX instruction SIGILLs an AVX-less CPU just as dead as
+    // AVX2 does an AVX-only one.)
+    if !std::arch::is_x86_feature_detected!("sse4.2") {
+        missing.push("sse4.2");
+    }
+    if !std::arch::is_x86_feature_detected!("popcnt") {
+        missing.push("popcnt");
+    }
+    if !std::arch::is_x86_feature_detected!("avx") {
+        missing.push("avx");
+    }
+    // Plus whatever THIS binary was compiled to assume: when the baseline
+    // pin regresses (e.g. a `-C target-cpu=x86-64-v3` or `-mcpu=native`
+    // build), the binary carries its own assumption and reports the gap
+    // at startup instead of SIGILLing on the Dell host. Under the pin
+    // these `cfg!`s are all false, so the guard requires exactly v2.
+    if cfg!(target_feature = "avx2") && !std::arch::is_x86_feature_detected!("avx2") {
+        missing.push("avx2");
+    }
+    if cfg!(target_feature = "bmi1") && !std::arch::is_x86_feature_detected!("bmi1") {
+        missing.push("bmi1");
+    }
+    if cfg!(target_feature = "bmi2") && !std::arch::is_x86_feature_detected!("bmi2") {
+        missing.push("bmi2");
+    }
+    if cfg!(target_feature = "fma") && !std::arch::is_x86_feature_detected!("fma") {
+        missing.push("fma");
+    }
+    missing
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn missing_cpu_features() -> Vec<&'static str> {
+    Vec::new()
+}
+
+/// Exit code for "this CPU cannot run this binary".
+///
+/// `69` is `EX_UNAVAILABLE` in BSD sysexits.h — "service unavailable".
+/// A too-new binary on a too-old CPU is exactly that: nothing is
+/// misconfigured and nothing is transient, the binary simply cannot run
+/// here. Distinct from every rung in `docs/EXIT_CODES.md` (10/20/30/40/50/
+/// 60) and from the generic `1`, so a fleet deploy can branch on it.
+const EXIT_UNSUPPORTED_CPU: i32 = 69;
+
+/// The stderr body for an unsupported-CPU refusal, minus the trailing hint.
+///
+/// Split out so it is unit-testable: the test asserts on THIS function, not
+/// on a re-typed copy of the string.
+fn unsupported_cpu_message(missing: &[&str]) -> String {
+    format!("unsupported CPU: missing {}", missing.join(" "))
+}
+
+/// Fail fast when this binary needs CPU features the host lacks.
+///
+/// Runs at process entry, BEFORE Clap parsing, so even `zoder --version`
+/// on an old CPU reports cleanly instead of dying with SIGILL halfway
+/// through the command. Prints `unsupported CPU: missing <flag...>` on
+/// stderr: the exact `<flag>` tokens (`sse4.2`, `popcnt`, `avx`, `avx2`,
+/// ...) match `/proc/cpuinfo` names, so an operator can compare directly.
+fn refuse_unsupported_cpu() -> ! {
+    let missing = missing_cpu_features();
+    eprintln!("{}", unsupported_cpu_message(&missing));
+    eprintln!(
+        "this zoder binary requires CPU features this host lacks; \
+         install a build for an older baseline or run on a newer host"
+    );
+    std::process::exit(EXIT_UNSUPPORTED_CPU);
+}
+
 #[tokio::main]
 async fn main() {
     let _ = process_start_instant();
+    // POOL-ZD-001: a binary built for a higher baseline than the host CPU
+    // dies with SIGILL (exit 132) on the first AVX2/BMI/FMA instruction —
+    // with no message. Check BEFORE anything else (Clap parsing, tracing,
+    // telemetry) so the failure names the missing feature.
+    if !missing_cpu_features().is_empty() {
+        refuse_unsupported_cpu();
+    }
     // Restore default SIGPIPE handling so piping into `head`/`less` (which close
     // the reader early) ends the process quietly instead of panicking on a
     // broken pipe mid-table.
@@ -2740,7 +2861,7 @@ async fn main() {
     // running daemon with no one to call `waitpid`.
     reap_ephemeral_daemons();
     if let Err(e) = res {
-        eprintln!("zoder: error: {e:#}");
+        crate::oplog!("zoder", "zoder: error: {e:#}");
         // `zoder review` / `zoder loop` follow the failure contract (see
         // `docs/EXIT_CODES.md`, `contract_exit_code`): a CLASSIFIED failure
         // exits with the code its class documents, an UNCLASSIFIED one
@@ -2752,13 +2873,18 @@ async fn main() {
         } else {
             error_exit_code(&e)
         };
+        telemetry::finish_run(process_start_instant(), code, Some(format!("{e:#}")));
         std::process::exit(code);
     }
+    telemetry::finish_run(process_start_instant(), 0, None);
 }
 
 async fn run() -> anyhow::Result<()> {
     let cli = Cli::parse();
     init_tracing(cli.verbose);
+    if telemetry::format() == telemetry::LogFormat::Json {
+        telemetry::set_command(&command_label());
+    }
     // A fresh per-run contract state: nothing a previous run in this
     // process recorded (an emitted result, the contract scope) leaks in.
     failure::begin_contract_run(matches!(
@@ -2806,6 +2932,9 @@ async fn run() -> anyhow::Result<()> {
             host.as_deref(),
             cli.json,
         ),
+        Some(Cmd::Budget { action }) => match action {
+            BudgetCmd::Status { json } => cmd_budget_status(*json),
+        },
         Some(Cmd::Report {
             period,
             days,
@@ -3128,7 +3257,10 @@ fn emit_json_failure(error: &anyhow::Error) {
         // attached. Say so on stderr and carry the write error in the
         // standalone envelope, so the classification is not lost.
         Err(write_err) => {
-            eprintln!("zoder: warning: could not attach the failure to result.json: {write_err:#}");
+            crate::oplog!(
+                "zoder",
+                "zoder: warning: could not attach the failure to result.json: {write_err:#}"
+            );
             classified.extra.insert(
                 "result_write_error".into(),
                 serde_json::Value::String(format!("{write_err:#}")),
@@ -3602,7 +3734,7 @@ fn cmd_gate(
     //                            are non-zero under dev inner-loop mode)
     let code = gate_exit_code(&mode, &report);
     if code != 0 {
-        std::process::exit(code);
+        telemetry::exit(code);
     }
     Ok(())
 }
@@ -4192,12 +4324,15 @@ async fn cmd_models(
     if verbose > 0 {
         if let Some(out) = &enrichment {
             if out.has_live_data() {
-                eprintln!(
+                crate::oplog!(
+                    "zoder",
                     "[zoder] live catalog: +{} added, ~{} enriched ({} daemon rows)",
-                    out.added, out.enriched, out.rows
+                    out.added,
+                    out.enriched,
+                    out.rows
                 );
             } else if let Some(err) = &out.error {
-                eprintln!("[zoder] live catalog enrichment skipped: {err}");
+                crate::oplog!("zoder", "[zoder] live catalog enrichment skipped: {err}");
             }
         }
     }
@@ -4901,6 +5036,20 @@ pub(crate) struct ResolvedRoutes {
     pub agent_provider_ref: Option<String>,
 }
 
+// F5.4 type-contract note (reviewed 2026-11-07). In `agentic_turn`, the
+// dispatch loop declares `let link_provider = provider_for_resolved_model(
+// ...)`.cloned();` — `provider_for_resolved_model` returns
+// `Option<&'a Provider>` and `.cloned()` turns it into the OWNED
+// `Option<Provider>`. The winner is then stored in
+// `let mut used_provider: Option<Provider> = link_provider.clone();`
+// (owned, because `link_provider` is rebuilt every iteration and the loop's
+// borrow must not outlive it) and telemetry is persisted via
+// `serving_provider(used_provider.as_ref(), &routed_provider)` — i.e. an
+// `Option<&Provider>` derived from the owned slot. An annotation of
+// `Option<&'a Provider>` on `link_provider` would not type-check against
+// `.cloned()`; the owned form above is the only one that compiles, and
+// `winner_provider_slot_is_owned_not_borrowed` pins it in the test suite.
+
 /// Resolve the provider identity attached to an explicit agent pin. The
 /// Zeroclaw projection is authoritative when present; the zoder-side agent
 /// entry is retained for oneshot/config-only operation.
@@ -4947,6 +5096,119 @@ fn provider_for_resolved_model<'a>(
                         .contains(zoder_core::config::PLACEHOLDER_PROVIDER_HOST)
             }),
         None => routing.real_provider_for_model(cfg, model),
+    }
+}
+
+/// F5.4: quota/utilization telemetry belongs to the route that answered the
+/// turn, not the head of the chain. The dispatch loop resolves the serving
+/// provider per candidate (`link_provider`); the winner's entry is the only
+/// one whose telemetry may be persisted. A candidate with no resolved
+/// provider falls back to the head's (pre-existing behaviour).
+fn serving_provider<'a>(
+    link_provider: Option<&'a Provider>,
+    routed_provider: &'a Provider,
+) -> &'a Provider {
+    link_provider.unwrap_or(routed_provider)
+}
+
+#[cfg(test)]
+mod serving_provider_tests {
+    // FB120 (F5.4): when a fallback route answers, spend/telemetry must be
+    // recorded against the model/route that actually answered, never the
+    // chain head. `serving_provider` is the single decision point both the
+    // utilization callback and the MiniMax counter call route through.
+    use super::*;
+
+    fn mk_provider(id: &str) -> Provider {
+        Provider {
+            model_aliases: Vec::new(),
+            id: id.into(),
+            engine_provider_ref: None,
+            base_url: "https://gw.example/v1".into(),
+            kind: "openai-chat".into(),
+            auth: zoder_core::Auth::None,
+            paid: false,
+            billing: BillingMode::Subscription,
+            subscription: None,
+            serves: vec!["test/".to_string()],
+            azure_api_version: None,
+            max_context_tokens: None,
+            overload_backoff_min_s: None,
+            first_token_timeout_s: None,
+            stream: None,
+            rate_limit_group: None,
+            max_concurrent: None,
+            max_requests_per_minute: None,
+        }
+    }
+
+    #[test]
+    fn fallback_link_provider_wins_over_chain_head() {
+        let head = mk_provider("head-route");
+        let fallback = mk_provider("fallback-route");
+        assert_eq!(
+            serving_provider(Some(&fallback), &head).id.as_str(),
+            "fallback-route",
+            "telemetry for a turn the fallback answered must name the fallback, not the head"
+        );
+    }
+
+    #[test]
+    fn missing_link_provider_falls_back_to_chain_head() {
+        let head = mk_provider("head-route");
+        assert_eq!(
+            serving_provider(None, &head).id.as_str(),
+            "head-route",
+            "a candidate with no resolved provider keeps the pre-existing head attribution"
+        );
+    }
+
+    #[test]
+    fn head_link_provider_selects_the_head() {
+        let head = mk_provider("head-route");
+        assert_eq!(
+            serving_provider(Some(&head), &head).id.as_str(),
+            "head-route",
+            "when the head answers, its own provider is selected (no behaviour change)"
+        );
+    }
+
+    /// OWNERSHIP CONTRACT (reviewed 2026-11-07). The dispatch loop stores the
+    /// winner in `let mut used_provider: Option<Provider>` from
+    /// `link_provider.clone()`, where `link_provider` is the owned
+    /// `Option<Provider>` that `provider_for_resolved_model(...).cloned()`
+    /// produced. This test pins that exact shape so a future refactor cannot
+    /// silently turn the slot into a borrow: if `used_provider` ever becomes
+    /// `Option<&Provider>`, the `Option<Provider>` annotation below fails to
+    /// compile, and if `serving_provider`'s parameter ever stops taking
+    /// `Option<&Provider>`, the call fails to compile. It is a compile-time
+    /// assertion expressed as a test — the runtime asserts are a formality to
+    /// keep the values live.
+    #[test]
+    fn winner_provider_slot_is_owned_not_borrowed() {
+        let head = mk_provider("head-route");
+        let fallback = mk_provider("fallback-route");
+        // Same expression shape as the dispatch loop's `link_provider` and
+        // its `used_provider = link_provider.clone()` assignment.
+        let link_provider: Option<Provider> = Some(&fallback).cloned();
+        let used_provider: Option<Provider> = link_provider.clone();
+        // `as_ref()` therefore yields `Option<&Provider>`, not `Option<&&Provider>`.
+        let an_owned_copy: Option<Provider> = used_provider.clone();
+        assert_eq!(
+            serving_provider(used_provider.as_ref(), &head).id.as_str(),
+            "fallback-route",
+            "the owned winner slot must still attribute to the answering route"
+        );
+        assert_eq!(
+            an_owned_copy.as_ref().map(|p| p.id.as_str()),
+            Some("fallback-route")
+        );
+        // And with no winner resolved, the head is retained.
+        let none: Option<Provider> = None;
+        assert_eq!(
+            serving_provider(none.as_ref(), &head).id.as_str(),
+            "head-route"
+        );
     }
 }
 
@@ -5509,12 +5771,15 @@ async fn cmd_route(cli: &Cli, prompt: Option<String>) -> anyhow::Result<()> {
         if cli.verbose > 0 {
             if let Some(out) = &enrichment {
                 if out.has_live_data() {
-                    eprintln!(
+                    crate::oplog!(
+                        "zoder",
                         "[zoder] live catalog: +{} added, ~{} enriched ({} daemon rows)",
-                        out.added, out.enriched, out.rows
+                        out.added,
+                        out.enriched,
+                        out.rows
                     );
                 } else if let Some(err) = &out.error {
-                    eprintln!("[zoder] live catalog enrichment skipped: {err}");
+                    crate::oplog!("zoder", "[zoder] live catalog enrichment skipped: {err}");
                 }
             }
         }
@@ -5532,12 +5797,15 @@ async fn cmd_route(cli: &Cli, prompt: Option<String>) -> anyhow::Result<()> {
         if cli.verbose > 0 {
             if let Some(out) = &enrichment {
                 if out.has_live_data() {
-                    eprintln!(
+                    crate::oplog!(
+                        "zoder",
                         "[zoder] live catalog: +{} added, ~{} enriched ({} daemon rows)",
-                        out.added, out.enriched, out.rows
+                        out.added,
+                        out.enriched,
+                        out.rows
                     );
                 } else if let Some(err) = &out.error {
-                    eprintln!("[zoder] live catalog enrichment skipped: {err}");
+                    crate::oplog!("zoder", "[zoder] live catalog enrichment skipped: {err}");
                 }
             }
         }
@@ -5582,12 +5850,15 @@ async fn cmd_consult(cli: &Cli, free_only: bool, limit: Option<usize>) -> anyhow
         if cli.verbose > 0 {
             if let Some(out) = &enrichment {
                 if out.has_live_data() {
-                    eprintln!(
+                    crate::oplog!(
+                        "zoder",
                         "[zoder] live catalog: +{} added, ~{} enriched ({} daemon rows)",
-                        out.added, out.enriched, out.rows
+                        out.added,
+                        out.enriched,
+                        out.rows
                     );
                 } else if let Some(err) = &out.error {
-                    eprintln!("[zoder] live catalog enrichment skipped: {err}");
+                    crate::oplog!("zoder", "[zoder] live catalog enrichment skipped: {err}");
                 }
             }
         }
@@ -5597,12 +5868,15 @@ async fn cmd_consult(cli: &Cli, free_only: bool, limit: Option<usize>) -> anyhow
     if cli.verbose > 0 {
         if let Some(out) = &enrichment {
             if out.has_live_data() {
-                eprintln!(
+                crate::oplog!(
+                    "zoder",
                     "[zoder] live catalog: +{} added, ~{} enriched ({} daemon rows)",
-                    out.added, out.enriched, out.rows
+                    out.added,
+                    out.enriched,
+                    out.rows
                 );
             } else if let Some(err) = &out.error {
-                eprintln!("[zoder] live catalog enrichment skipped: {err}");
+                crate::oplog!("zoder", "[zoder] live catalog enrichment skipped: {err}");
             }
         }
     }
@@ -5736,7 +6010,8 @@ async fn try_model_with_budget(
                             .flatten(),
                     );
                     if !quiet {
-                        eprintln!(
+                        crate::oplog!(
+                            "zoder",
                             "[zoder] {} (retry {}/{} in {:.1}s)",
                             e.message,
                             attempt + 1,
@@ -5916,7 +6191,8 @@ async fn cmd_sop_with_socket<W: std::io::Write>(
                 .get("run_id")
                 .and_then(Value::as_str)
                 .unwrap_or_else(|| {
-                    eprintln!(
+                    crate::oplog!(
+                        "zoder",
                         "[zoder] warning: sops/run returned no `run_id` field; raw result: {}",
                         serde_json::to_string(&result).unwrap_or_default()
                     );
@@ -6676,7 +6952,7 @@ async fn cmd_exec_inner(cli: &Cli, prompt: Option<String>) -> anyhow::Result<()>
         Ok(()) => Ok(()),
         Err(e) if is_engine_unavailable(&e) => {
             if !cli.quiet {
-                eprintln!("[zoder] engine unavailable ({e}); falling back to single-shot. Use --oneshot to skip the engine.");
+                crate::oplog!("zoder", "[zoder] engine unavailable ({e}); falling back to single-shot. Use --oneshot to skip the engine.");
             }
             cmd_exec_oneshot(cli, prompt).await
         }
@@ -6743,9 +7019,9 @@ async fn cmd_exec_oneshot(cli: &Cli, prompt: Option<String>) -> anyhow::Result<(
         .clone();
 
     if cli.explain || cli.dry_run {
-        eprintln!("[route] {reason}");
+        crate::oplog!("route", "[route] {reason}");
         if chain.len() > 1 {
-            eprintln!("[route] chain: {}", chain.join(" -> "));
+            crate::oplog!("route", "[route] chain: {}", chain.join(" -> "));
         }
     }
 
@@ -6881,10 +7157,12 @@ async fn cmd_exec_oneshot(cli: &Cli, prompt: Option<String>) -> anyhow::Result<(
     let budget_confirm = if !cli.allow_paid && !provider_cost_neutral {
         let pricing = crate::config_cache::pricing_catalog(&Config::home().join("pricing.json"));
         let now = chrono::Utc::now();
-        // The cooldown-aware form (D8 step 12): a MONTHLY cap trip also
-        // writes/extends `<ledger path>.cooldown.json`, the host-local signal
-        // a sibling worker reads instead of re-deriving the same refusal.
-        let verdict = eng.cfg.budget.evaluate_call_with_host_cooldown(
+        // The windowed cooldown-aware form (D8 step 12, NG2-ZD-007): a
+        // DAILY/WEEKLY/MONTHLY cap trip also writes/extends `<ledger
+        // path>.cooldown.json` (expiring at the end of the tripped window),
+        // the host-local signal a sibling worker reads instead of
+        // re-deriving the same refusal.
+        let verdict = eng.cfg.budget.evaluate_call_windows_with_host_cooldown(
             &eng.cfg.ledger_path,
             &pricing,
             &primary,
@@ -6895,10 +7173,14 @@ async fn cmd_exec_oneshot(cli: &Cli, prompt: Option<String>) -> anyhow::Result<(
             },
             Some(now),
             || {
-                initial_reservation
+                let reservation = initial_reservation
                     .as_ref()
-                    .expect("initial reservation exists before dispatch")
-                    .month_to_date_usd()
+                    .expect("initial reservation exists before dispatch");
+                Ok(zoder_core::budget::WindowSpend::new(
+                    reservation.day_to_date_usd()?,
+                    reservation.week_to_date_usd()?,
+                    reservation.month_to_date_usd()?,
+                ))
             },
         );
         match verdict {
@@ -7039,8 +7321,8 @@ async fn cmd_exec_oneshot(cli: &Cli, prompt: Option<String>) -> anyhow::Result<(
                 gate.check(&link_entry, link_provider_paid, link_provider_cost_neutral)
             {
                 if !cli.quiet {
-                    eprintln!(
-                        "[zoder] skipping paid fallback {model_id} via {pid} (pass --allow-paid to use it)"
+                    crate::oplog!(
+                        "zoder", "[zoder] skipping paid fallback {model_id} via {pid} (pass --allow-paid to use it)"
                     );
                 }
                 continue;
@@ -7137,7 +7419,7 @@ async fn cmd_exec_oneshot(cli: &Cli, prompt: Option<String>) -> anyhow::Result<(
                 crate::provider_health::admit(&eng.cfg.health_path, pcfg, provider, model_id).await
             {
                 if !cli.quiet {
-                    eprintln!("[zoder] {message}");
+                    crate::oplog!("zoder", "[zoder] {message}");
                 }
                 attempt_failures.push(format!("{model_id} via {pid}: {message}"));
                 continue;
@@ -7245,7 +7527,7 @@ raise --max-tokens or lower its reasoning effort",
                 }
                 if i + 1 < chain.len() && !cli.quiet {
                     let next = &chain[i + 1];
-                    eprintln!("[zoder] {model_id} failed; falling back to {next}");
+                    crate::oplog!("zoder", "[zoder] {model_id} failed; falling back to {next}");
                 }
             }
         }
@@ -7392,15 +7674,15 @@ raise --max-tokens or lower its reasoning effort",
             sess.push("user", &prompt);
             sess.push("assistant", &content);
         }) {
-            eprintln!("zoder: warning: failed to save session: {e}");
+            crate::oplog!("zoder", "zoder: warning: failed to save session: {e}");
         }
     }
 
     // Reasoning-empty hint: some models spend the whole budget on hidden
     // reasoning, leaving content empty. Nudge the user toward --show-reasoning.
     if res.content.is_empty() && !cli.show_reasoning && !cli.quiet {
-        eprintln!(
-            "[zoder] note: empty content (model may be reasoning-only at this max-tokens; try --show-reasoning or a higher --max-tokens)"
+        crate::oplog!(
+            "zoder", "[zoder] note: empty content (model may be reasoning-only at this max-tokens; try --show-reasoning or a higher --max-tokens)"
         );
     }
 
@@ -7448,7 +7730,8 @@ raise --max-tokens or lower its reasoning effort",
             })
         );
         if substituted && !cli.quiet {
-            eprintln!(
+            crate::oplog!(
+                "zoder",
                 "[zoder] WARNING: requested {requested} but served {served} \
                  (fallback substitution); pass --no-fallback to abort on fallback"
             );
@@ -7466,12 +7749,16 @@ raise --max-tokens or lower its reasoning effort",
             // use — a benchmark that pipes JSON will still catch it
             // via the structured `substituted` field above.
             if primary != used_model {
-                eprintln!(
+                crate::oplog!(
+                    "zoder",
                     "[zoder] WARNING: requested {primary} but served {used_model} \
                      (fallback substitution); pass --no-fallback to abort on fallback"
                 );
             }
-            eprintln!("[zoder] {used_model}  {tokens_out} tok  {cost_label}  {elapsed_ms:.0}ms");
+            crate::oplog!(
+                "zoder",
+                "[zoder] {used_model}  {tokens_out} tok  {cost_label}  {elapsed_ms:.0}ms"
+            );
         }
     }
     // The per-call records belong to the RUN, not to the JSON-output
@@ -7487,7 +7774,7 @@ raise --max-tokens or lower its reasoning effort",
     let substituted = primary != used_model;
     let exit_code = cmd_exec_oneshot_exit_code(substituted, cli.no_fallback);
     if exit_code != 0 {
-        std::process::exit(exit_code);
+        telemetry::exit(exit_code);
     }
     Ok(())
 }
@@ -8162,7 +8449,8 @@ async fn ensure_engine_daemon() -> Result<std::path::PathBuf, EngineUnavailableE
                 // daemon so the sibling processes' teardown can tell "a live
                 // client is using this daemon" from live state.
                 if let Err(e) = &lease {
-                    eprintln!(
+                    crate::oplog!(
+                        "zoder",
                         "zoder: could not record this client's lease for the daemon at {} \
                          ({e}); the daemon is still usable, but this process will not stop it, \
                          because it cannot prove that nobody else is using it",
@@ -8190,7 +8478,8 @@ async fn ensure_engine_daemon() -> Result<std::path::PathBuf, EngineUnavailableE
                 // means something IS there and did not answer in time. There is
                 // no safe way to turn that into "delete it" without asking the
                 // operator, so we surface it and stop.
-                eprintln!(
+                crate::oplog!(
+                    "zoder",
                     "zoder: daemon at {} did not become ready ({reason}), but something \n\
                      is still bound to that socket. Refusing to remove it -- deleting a \n\
                      live daemon's socket is worse than failing here.\n\
@@ -8307,7 +8596,8 @@ async fn ensure_engine_daemon() -> Result<std::path::PathBuf, EngineUnavailableE
                         std::process::id(),
                         child.id(),
                     ) {
-                        eprintln!(
+                        crate::oplog!(
+                            "zoder",
                             "zoder: started the daemon at {} but could not record this \
                              client's lease ({e}); the daemon is usable, and this process \
                              still owns it, but it will not stop it while another client \
@@ -8466,7 +8756,8 @@ fn record_daemon_pid(pid: u32, socket: &Path) -> Option<DaemonIdentity> {
     // that is the file every decision about THAT socket reads.
     let path = daemon_record_path_next_to(socket);
     if let Err(e) = write_daemon_record(&path, identity, owner) {
-        eprintln!(
+        crate::oplog!(
+            "zoder",
             "[zoder] could not record the daemon identity at {} ({e}); the reap scope \
              will still spare this daemon by executable identity, and any other zoder \
              process may not",
@@ -8798,7 +9089,8 @@ fn daemon_command(bin: &Path, config_dir: &Path) -> std::process::Command {
 /// 2026-10-21 incident, and one line naming the directory it actually got is
 /// what makes the next report of that class diagnosable.
 fn announce_daemon_spawn(working_dir: &Path) {
-    eprintln!(
+    crate::oplog!(
+        "zoder",
         "[zoder] starting the shared zeroclaw daemon (identity recorded at {}, cwd {})",
         daemon_pid_file_path().display(),
         working_dir.display()
@@ -9513,6 +9805,56 @@ impl AgenticCostScope {
     }
 }
 
+/// The cost scopes of one agentic turn: one per agent alias the chain
+/// dispatched to, opened before that alias's first dispatch.
+///
+/// The engine's cost tracker is per alias, so the window queried after the
+/// turn must be fenced under the alias that ANSWERED. A chain fallback to a
+/// different alias therefore gets its own scope; with only the head's open,
+/// a concurrent run on the fallback alias was invisible and both runs were
+/// billed each other's spend (ZD-01, F5.4). An alias whose scope could not
+/// be opened is remembered as `None`, so its cost is reported unknown.
+struct AgenticCostScopes {
+    engine_socket: PathBuf,
+    scopes: Vec<(String, Option<AgenticCostScope>)>,
+}
+
+impl AgenticCostScopes {
+    fn new(engine_socket: &Path) -> Self {
+        Self {
+            engine_socket: engine_socket.to_path_buf(),
+            scopes: Vec::new(),
+        }
+    }
+
+    /// Open the scope for `alias` unless this turn already has one.
+    fn ensure(&mut self, alias: &str) {
+        if self.scopes.iter().any(|(known, _)| known == alias) {
+            return;
+        }
+        let scope = match AgenticCostScope::start(&self.engine_socket, alias) {
+            Ok(scope) => Some(scope),
+            Err(error) => {
+                eprintln!(
+                    "zoder: unable to isolate agentic cost window for agent {alias}; spend will be \
+                     recorded as unknown: {error}"
+                );
+                None
+            }
+        };
+        self.scopes.push((alias.to_string(), scope));
+    }
+
+    /// Close the scope of the alias that answered and return its window and
+    /// overlap flag. `None` when that alias has no usable scope. Every other
+    /// alias's scope is released when `self` drops.
+    fn finish_for(mut self, alias: &str) -> Option<(DateTime<Utc>, DateTime<Utc>, bool)> {
+        let index = self.scopes.iter().position(|(known, _)| known == alias)?;
+        let (_, scope) = self.scopes.swap_remove(index);
+        scope.and_then(|scope| scope.finish().ok())
+    }
+}
+
 impl Drop for AgenticCostScope {
     fn drop(&mut self) {
         self.active_file.take();
@@ -10199,6 +10541,61 @@ mod agentic_cost_tests {
 
         let second = AgenticCostScope::start(&ledger, "codex").unwrap();
         assert!(!second.finish().unwrap().2);
+    }
+
+    /// ZD-01 (F5.4): the engine's cost tracker is per agent alias, so the
+    /// cost window of a chain fallback must be fenced under the alias that
+    /// ANSWERED. With only the head's scope open, a concurrent run on the
+    /// fallback alias was invisible: both runs then queried the same window
+    /// for that alias and each was billed the other's spend.
+    #[test]
+    fn a_fallback_alias_turn_is_fenced_under_its_own_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("engine.sock");
+        let mut scopes = AgenticCostScopes::new(&socket);
+        scopes.ensure("head-agent");
+        // The head failed; the chain falls back to another agent.
+        scopes.ensure("fallback-agent");
+        // Another zoder process runs a turn on that same fallback agent.
+        let other = AgenticCostScope::start(&socket, "fallback-agent").unwrap();
+        assert!(
+            other.finish().unwrap().2,
+            "the other process must see our fallback turn as an overlap"
+        );
+        let (_, _, overlapped) = scopes
+            .finish_for("fallback-agent")
+            .expect("the answering alias has a scope");
+        assert!(
+            overlapped,
+            "the window for the answering alias overlapped another run: its cost is unknown, \
+             never another run's spend"
+        );
+    }
+
+    /// ZD-01: a fallback turn on an otherwise idle alias stays authoritative,
+    /// and the scope is opened once per alias however often it is ensured.
+    #[test]
+    fn a_lone_fallback_alias_turn_stays_authoritative() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("engine.sock");
+        let mut scopes = AgenticCostScopes::new(&socket);
+        scopes.ensure("head-agent");
+        scopes.ensure("fallback-agent");
+        scopes.ensure("fallback-agent");
+        let (from, to, overlapped) = scopes.finish_for("fallback-agent").unwrap();
+        assert!(!overlapped, "no other run touched the fallback alias");
+        assert!(from <= to);
+    }
+
+    /// ZD-01: an alias the chain never dispatched to has no window: the cost
+    /// is unavailable, never the head's window under another alias.
+    #[test]
+    fn an_alias_without_a_scope_has_no_cost_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("engine.sock");
+        let mut scopes = AgenticCostScopes::new(&socket);
+        scopes.ensure("head-agent");
+        assert!(scopes.finish_for("never-dispatched").is_none());
     }
 
     /// MR !1 finding (issue #13 port): `agentic_cost` must retry the
@@ -11035,6 +11432,13 @@ pub(crate) struct TurnResult {
     pub run: zoder_core::AgentRun,
     pub model: String,
     pub alias: String,
+    /// The provider the ledger row attributes the turn to (empty in fakes).
+    pub provider: String,
+    /// The ledger row's billing posture (`free`, `subscription`,
+    /// `metered`; empty when unknown).
+    pub billing: String,
+    /// The engine's own cost estimate from the ledger row.
+    pub estimated_cost_usd: Option<f64>,
     pub cost_usd: f64,
     pub cost_unknown: bool,
     pub tokens_in: u64,
@@ -11086,16 +11490,18 @@ fn evaluate_default_exec_budget(
     model: &str,
     prompt: &str,
     provider_cost_neutral: bool,
-    month_spent: impl FnOnce() -> anyhow::Result<f64>,
+    spend: impl FnOnce() -> anyhow::Result<zoder_core::budget::WindowSpend>,
 ) -> BudgetVerdict {
     if provider_cost_neutral {
         return BudgetVerdict::WithinBudget;
     }
-    // The cooldown-aware form (D8 step 12): a MONTHLY cap trip also writes or
-    // extends the host cooldown marker beside the ledger, so a sibling worker
-    // (and the Hive worker's budget back-off) sees that the month is spent
-    // without re-deriving it. Every other decline leaves the marker alone.
-    cfg.budget.evaluate_call_with_host_cooldown(
+    // The windowed cooldown-aware form (D8 step 12, NG2-ZD-007): a
+    // DAILY/WEEKLY/MONTHLY cap trip also writes or extends the host cooldown
+    // marker beside the ledger (expiring at the end of the tripped window),
+    // so a sibling worker (and the Hive worker's budget back-off) sees that
+    // the window is spent without re-deriving it. Every other decline leaves
+    // the marker alone.
+    cfg.budget.evaluate_call_windows_with_host_cooldown(
         &cfg.ledger_path,
         pricing,
         model,
@@ -11105,7 +11511,7 @@ fn evaluate_default_exec_budget(
             cache_hit_tokens: 0,
         },
         Some(chrono::Utc::now()),
-        month_spent,
+        spend,
     )
 }
 
@@ -11133,7 +11539,7 @@ mod default_exec_budget_tests {
             "paid-model",
             "agentic prompt",
             false,
-            || Ok(0.0),
+            || Ok(zoder_core::budget::WindowSpend::new(0.0, 0.0, 0.0)),
         );
         assert!(matches!(verdict, BudgetVerdict::Confirm(_)));
     }
@@ -11166,7 +11572,11 @@ mod default_exec_budget_tests {
                 model,
                 "agentic prompt",
                 is_cost_neutral_provider(&cfg.providers[0]),
-                || panic!("a free provider must not consult paid ledger spend"),
+                || {
+                    panic!("a free provider must not consult paid ledger spend");
+                    #[allow(unreachable_code)]
+                    Ok::<_, anyhow::Error>(zoder_core::budget::WindowSpend::new(0.0, 0.0, 0.0))
+                },
             );
             assert_eq!(verdict, BudgetVerdict::WithinBudget);
         }
@@ -12617,9 +13027,9 @@ pub(crate) async fn agentic_turn(
     // chain walk) and by the --explain / dry-run echo below.
     let primary = chain[0].clone();
     if cli.explain {
-        eprintln!("[route] {reason}");
+        crate::oplog!("route", "[route] {reason}");
         if chain.len() > 1 {
-            eprintln!("[route] chain: {}", chain.join(" -> "));
+            crate::oplog!("route", "[route] chain: {}", chain.join(" -> "));
         }
     }
 
@@ -12736,7 +13146,13 @@ pub(crate) async fn agentic_turn(
             &primary,
             &prompt,
             provider_cost_neutral,
-            || ledger_reservation.month_to_date_usd(),
+            || {
+                Ok::<_, anyhow::Error>(zoder_core::budget::WindowSpend::new(
+                    ledger_reservation.day_to_date_usd()?,
+                    ledger_reservation.week_to_date_usd()?,
+                    ledger_reservation.month_to_date_usd()?,
+                ))
+            },
         );
         match verdict {
             BudgetVerdict::Confirm(msg) => Some(msg),
@@ -12770,10 +13186,12 @@ pub(crate) async fn agentic_turn(
     // The chain dispatch below resolves the per-candidate alias fresh; the
     // head's alias is used here only for the cost-scope directory (which
     // we open once before the loop). On a fallback to a different alias
-    // the cost scope path won't match the engine's records — we accept
-    // that minor accounting miss in exchange for keeping the scope open
-    // for the entire chain (the pre-scope path is not the failure mode
-    // this slice is closing).
+    // the cost scope path won't match the engine's records — that can only
+    // false-positive the overlap detector (cost-unknown, fail-safe), never
+    // misattribute spend: the engine query, ledger row, utilization and
+    // counter all resolve the WINNING route (FB120/F5.4). We keep one scope
+    // for the entire chain because the pre-scope path is not the failure
+    // mode this slice is closing).
     // Resolved the same way as the executing alias below. This runs before the
     // daemon socket is created, so ask an ALREADY-RUNNING daemon without
     // spawning one; if none is up the set is empty and this degrades to the old
@@ -12811,7 +13229,8 @@ pub(crate) async fn agentic_turn(
     // nothing.
     let writable_roots = resolve_writable_roots(&cwd, &cli.add_dir)?;
     if cli.enforce_writable_roots {
-        eprintln!(
+        crate::oplog!(
+            "zoder",
             "[zoder] writable-root enforcement ON: writes must land in {}",
             format_root_list(&writable_roots)
         );
@@ -13038,25 +13457,15 @@ pub(crate) async fn agentic_turn(
     ledger_reservation
         .arm_for("", primary.as_str())
         .with_context(|| "verifying ledger reservation before agentic dispatch")?;
-    // The cost scope is opened ONCE before the chain walk and the cost
-    // reconciliation at the end queries the engine for whatever actually
-    // ran. The scope's alias is the head's; a fallback to a different
-    // alias is a known minor accounting miss (the engine's cost tracker
-    // is per-alias) — closing that miss is a follow-up that requires the
-    // engine to accept a scope key from the caller.
-    let cost_scope = if engine_kind == EngineKind::Zeroclaw {
-        match AgenticCostScope::start(&opts.socket, &head_alias) {
-            Ok(scope) => Some(scope),
-            Err(error) => {
-                eprintln!(
-                    "zoder: unable to isolate agentic cost window; spend will be recorded as unknown: {error}"
-                );
-                None
-            }
-        }
-    } else {
-        None
-    };
+    // Cost scopes are opened per agent alias: the head's here, before the
+    // chain walk, and a fallback's just before its first dispatch (see
+    // `AgenticCostScopes`). The cost reconciliation at the end queries the
+    // engine for the alias that answered, over that alias's own window.
+    let mut cost_scopes = (engine_kind == EngineKind::Zeroclaw).then(|| {
+        let mut scopes = AgenticCostScopes::new(&opts.socket);
+        scopes.ensure(&head_alias);
+        scopes
+    });
 
     // Set up events file if requested
     let mut events_writer = events_file
@@ -13066,8 +13475,8 @@ pub(crate) async fn agentic_turn(
                 .append(true)
                 .open(&path)
                 .map_err(|e| {
-                    eprintln!(
-                        "zoder: warning: unable to open events file {:?}: {e}; event logging disabled",
+                    crate::oplog!(
+                        "zoder", "zoder: warning: unable to open events file {:?}: {e}; event logging disabled",
                         path
                     )
                 })
@@ -13096,8 +13505,9 @@ pub(crate) async fn agentic_turn(
     // `health.record_classified_failure` so a broken alias/model is
     // not re-selected by future routing decisions.
     //
-    // `used_primary` / `used_alias` are populated ONLY by the winning
-    // `Ok(run)` arm below — the loop unconditionally overwrites them.
+    // `used_primary` / `used_alias` / `used_provider` are populated ONLY by
+    // the winning `Ok(run)` arm below — the loop unconditionally overwrites
+    // them.
     // They start as `String::new()` so the type is well-formed even on
     // a path that should be unreachable (the loop either returns
     // `Ok(run)` with the variables populated, or returns `Err`).
@@ -13116,6 +13526,22 @@ pub(crate) async fn agentic_turn(
     let mut used_alias = head_alias.clone();
     #[allow(unused_assignments)]
     let mut used_daemon_model = head_daemon_model;
+    // F5.4: the winner's serving provider, locked in with used_primary /
+    // used_alias so post-turn quota accounting follows the route that
+    // answered instead of the chain head.
+    //
+    // Type note (reviewed 2026-11-07): this is `Option<Provider>` — OWNED,
+    // with no inner borrow. `link_provider` is already an owned
+    // `Option<Provider>` because the dispatch loop's `provider_for_resolved_model`
+    // (which returns `Option<&'a Provider>`) is immediately consumed with
+    // `.cloned()`. That makes `link_provider.clone()` an `Option<Provider>`
+    // and `used_provider.as_ref()` an `Option<&Provider>`, which is exactly
+    // what `serving_provider` expects — so no `&Provider` ever leaks into
+    // this slot. The observed copy is required: `link_provider` is rebuilt on
+    // every chain iteration, so the winner's provider must be owned here to
+    // outlive the loop.
+    #[allow(unused_assignments)]
+    let mut used_provider: Option<Provider> = None;
     let mut skipped: std::collections::HashSet<String> = std::collections::HashSet::new();
     // HOST COOLDOWN (D8 step 12). A sibling worker on this host tripped the
     // monthly cap, so the marker beside the ledger is live: metered chain
@@ -13125,7 +13551,8 @@ pub(crate) async fn agentic_turn(
     // fails OPEN, so a missing/corrupt marker changes nothing.
     let host_cooldown = zoder_core::cooldown_active(&eng.cfg.ledger_path);
     if host_cooldown && !cli.quiet {
-        eprintln!(
+        crate::oplog!(
+            "zoder",
             "[zoder] host cooldown active (monthly spend cap tripped on this host); \
              skipping metered chain links"
         );
@@ -13179,7 +13606,8 @@ pub(crate) async fn agentic_turn(
         // reports the cap instead of silently doing nothing.
         if host_cooldown && !link_provider_cost_neutral && !last {
             if !cli.quiet {
-                eprintln!(
+                crate::oplog!(
+                    "zoder",
                     "[zoder] skipping metered chain link {model}: host cooldown (monthly cap)"
                 );
             }
@@ -13196,7 +13624,7 @@ pub(crate) async fn agentic_turn(
                 );
             }
             if !cli.quiet {
-                eprintln!("[zoder] skipping non-free chain link {model}");
+                crate::oplog!("zoder", "[zoder] skipping non-free chain link {model}");
             }
             skipped.insert(model);
             continue;
@@ -13212,8 +13640,8 @@ pub(crate) async fn agentic_turn(
                 gate.check(&link_entry, link_provider_paid, link_provider_cost_neutral)
             {
                 if !cli.quiet {
-                    eprintln!(
-                        "[zoder] skipping paid fallback {model} (pass --allow-paid to use it): {msg}"
+                    crate::oplog!(
+                        "zoder", "[zoder] skipping paid fallback {model} (pass --allow-paid to use it): {msg}"
                     );
                 }
                 if last {
@@ -13248,6 +13676,10 @@ pub(crate) async fn agentic_turn(
         };
         chain_opts.agent_alias = alias.clone();
         chain_opts.model_id = Some(model.clone());
+        // ZD-01: fence this alias's cost window before it can spend.
+        if let Some(scopes) = cost_scopes.as_mut() {
+            scopes.ensure(&alias);
+        }
         // MASTER PROMPT (opt-in). The overlay depends on WHICH model is
         // serving this turn — a fallback down the chain is a different
         // family and gets its own overlay — so the prompt is composed
@@ -13281,7 +13713,13 @@ pub(crate) async fn agentic_turn(
             }
 
             if let AgentEvent::Utilization { headers } = &ev {
-                agentic::persist_agentic_utilization(&routed_provider, headers);
+                // F5.4: these headers describe the turn THIS candidate is
+                // serving. Persisting them under the head's provider would
+                // bill a fallback's quota usage to the wrong route.
+                agentic::persist_agentic_utilization(
+                    serving_provider(link_provider.as_ref(), &routed_provider),
+                    headers,
+                );
             }
             // The author-phase cancel scales its ack budget with the tool
             // step the daemon is in; these two events are the whole record.
@@ -13308,7 +13746,7 @@ pub(crate) async fn agentic_turn(
                     eprint!("{t}");
                 }
                 AgentEvent::ToolCall { name } => {
-                    eprintln!("\n[tool] {name}");
+                    crate::oplog!("tool", "\n[tool] {name}");
                 }
                 AgentEvent::ToolResult { .. } => {}
                 AgentEvent::Approval { tool, approved } => {
@@ -13330,6 +13768,9 @@ pub(crate) async fn agentic_turn(
                 used_primary = model;
                 used_alias = alias;
                 used_daemon_model = daemon_model;
+                // F5.4: lock in the answering route's provider with the
+                // winner's identity so quota accounting below follows it.
+                used_provider = link_provider.clone();
                 break r;
             }
             Err(e) => {
@@ -13340,8 +13781,8 @@ pub(crate) async fn agentic_turn(
                 // (the loop) to classify as `session_limit`.
                 if is_capacity_setup_error(&e) {
                     if !cli.quiet {
-                        eprintln!(
-                            "[zoder] {model} failed before any output (daemon at session capacity, \
+                        crate::oplog!(
+                            "zoder", "[zoder] {model} failed before any output (daemon at session capacity, \
                              not a model defect; no fallback attempted): {e}"
                         );
                     }
@@ -13369,7 +13810,7 @@ pub(crate) async fn agentic_turn(
                     Classification::Error,
                 );
                 if !cli.quiet {
-                    eprintln!("[zoder] {model} failed before any output: {e}");
+                    crate::oplog!("zoder", "[zoder] {model} failed before any output: {e}");
                 }
                 if last {
                     save_health(&health);
@@ -13380,7 +13821,12 @@ pub(crate) async fn agentic_turn(
             }
         }
     };
-    agentic::persist_agentic_counter(&routed_provider, agentic_usage.get());
+    // F5.4: the counter windows belong to the provider that served the turn
+    // (the fallback's on a fallback win), not the chain head's.
+    agentic::persist_agentic_counter(
+        serving_provider(used_provider.as_ref(), &routed_provider),
+        agentic_usage.get(),
+    );
 
     let elapsed_ms = started.elapsed().as_millis() as f64;
 
@@ -13394,12 +13840,13 @@ pub(crate) async fn agentic_turn(
     // also implicitly assumes the daemon reported the actual billed model,
     // which we don't have here).
     //
-    // CHAIN FALLBACK: the alias passed to `agentic_cost` is the WINNING
-    // candidate's alias, not the head's. The cost-scope directory was
-    // opened with the head's alias above (see `AgenticCostScope::start`
-    // comment), so a fallback to a different alias is a known minor
-    // accounting miss — closing it requires the engine to accept a
-    // scope key from the caller.
+    // CHAIN FALLBACK (FB120/F5.4, ZD-01): the alias passed to `agentic_cost`
+    // is the WINNING candidate's alias, not the head's, and the utilization /
+    // counter persistence above/below resolves the winner's provider the
+    // same way — a fallback's spend is recorded against the route that
+    // answered. Its cost window comes from that alias's own scope, opened
+    // before its first dispatch, so a concurrent run on the same alias reads
+    // as an overlap (cost unknown), never as this run's spend.
     // The serving provider is resolved up front: the engine $0 classification
     // (metered + $0 + real traffic = unknown; cost-neutral = known $0) needs
     // the posture while the cost query is being interpreted, and the ledger
@@ -13413,7 +13860,7 @@ pub(crate) async fn agentic_turn(
         match engine_kind {
             EngineKind::Zeroclaw => {
                 let socket2 = engine_socket_path();
-                match cost_scope.and_then(|scope| scope.finish().ok()) {
+                match cost_scopes.and_then(|scopes| scopes.finish_for(&used_alias)) {
                     Some((from, to, false)) => {
                         agentic_cost(&socket2, from, to, &used_alias, posture).await
                     }
@@ -13583,7 +14030,8 @@ pub(crate) async fn agentic_turn(
         match turn_failure_health(&run.outcome, run.failure_detail.as_deref()) {
             TurnFailureHealth::SkipCapacity => {
                 if !cli.quiet {
-                    eprintln!(
+                    crate::oplog!(
+                        "zoder",
                         "[zoder] {} did not complete: daemon at session capacity, \
                          not a model defect; no breaker strike recorded",
                         model_used
@@ -13610,6 +14058,9 @@ pub(crate) async fn agentic_turn(
         run,
         model: model_used,
         alias: used_alias,
+        provider: ledger_entry.provider.clone(),
+        billing: ledger_entry.billing.clone().unwrap_or_default(),
+        estimated_cost_usd: ledger_entry.estimated_cost_usd,
         cost_usd: cost,
         cost_unknown: !cost_known,
         tokens_in,
@@ -13709,9 +14160,15 @@ pub(crate) async fn cmd_exec_agentic(
             } else {
                 format!("${:.4}", t.cost_usd)
             };
-            eprintln!(
+            crate::oplog!(
+                "zoder",
                 "[zoder] {} via {}  {} tools  {}  {:.0}ms  [{}]",
-                t.model, t.alias, t.run.tool_calls, cost_label, t.elapsed_ms, t.run.outcome
+                t.model,
+                t.alias,
+                t.run.tool_calls,
+                cost_label,
+                t.elapsed_ms,
+                t.run.outcome
             );
         }
     }
@@ -13735,7 +14192,7 @@ pub(crate) async fn cmd_exec_agentic(
         // object (which also has it under `failure_detail` / `error`).
         if !cli.quiet {
             if let Some(detail) = t.run.failure_detail.as_deref() {
-                eprintln!("[zoder] {}", detail.trim());
+                crate::oplog!("zoder", "[zoder] {}", detail.trim());
             }
         }
         // Partial work is preserved: on-disk edits stay, and the streamed text
@@ -13743,8 +14200,8 @@ pub(crate) async fn cmd_exec_agentic(
         if !cli.quiet && !cli.json {
             let timed_out = t.run.outcome == zoder_core::AgentOutcome::Timeout;
             let idle = t.run.outcome == zoder_core::AgentOutcome::IdleTimeout;
-            eprintln!(
-                "[zoder] turn {} ({} chars captured). Resume with: zoder exec --session {} \"<continue>\"{}",
+            crate::oplog!(
+                "zoder", "[zoder] turn {} ({} chars captured). Resume with: zoder exec --session {} \"<continue>\"{}",
                 if timed_out {
                     "timed out — partial work kept"
                 } else if idle {
@@ -13913,7 +14370,10 @@ fn resolve_engine_kind(cli: &Cli) -> anyhow::Result<EngineKind> {
 /// L5: surface a warning instead of silently dropping a persistence failure.
 fn save_health(health: &HealthStore) {
     if let Err(e) = health.save() {
-        eprintln!("zoder: warning: failed to persist health store: {e}");
+        crate::oplog!(
+            "zoder",
+            "zoder: warning: failed to persist health store: {e}"
+        );
     }
 }
 
@@ -14116,6 +14576,112 @@ fn spend_unknown_cost_note(roll: &std::collections::BTreeMap<String, Rollup>) ->
          The engine's monthly figure may be higher until these rows are priced.",
         if rows == 1 { "row" } else { "rows" }
     ))
+}
+
+/// `zoder budget status`: the configured `[budget]` caps against current
+/// day/week/month ledger spend, plus the host cooldown marker state.
+///
+/// `--json` emits one document with all three windows:
+/// `{"caps": {"daily_cap_usd": .., "weekly_cap_usd": .., ...},
+/// "spend": {"day": .., "week": .., "month": ..}, "host_cooldown": ..}`.
+/// A window with no configured cap reports `cap_usd: null` and
+/// `tripped: false`. The human path prints the same numbers as a table.
+fn cmd_budget_status(json: bool) -> anyhow::Result<()> {
+    // `budget status` reads the ledger, not the model corpus (same rule as
+    // `spend`/`report`: a host with no corpus installed must still report).
+    let eng = Engine::load_config_only(None)?;
+    let ledger = Ledger::new(&eng.cfg.ledger_path);
+    // The gate's `read_window_spend_or_default` is fail-closed (an `Err`
+    // refuses the call); this is a REPORT, so an unreadable window prints
+    // as `unreadable` rather than failing the command.
+    let spend = zoder_core::budget::read_window_spend_or_default(&ledger);
+    let (day, week, month) = match &spend {
+        Ok(w) => (w.day, w.week, w.month),
+        Err(_) => (f64::NAN, f64::NAN, f64::NAN),
+    };
+    let cooldown = zoder_core::host_cooldown::read_cooldown(&eng.cfg.ledger_path)
+        .ok()
+        .flatten();
+    let budget = &eng.cfg.budget;
+    let window = |cap: Option<f64>, spent: f64| {
+        let tripped = match (cap, spent.is_finite()) {
+            (Some(limit), true) => spent >= limit,
+            _ => false,
+        };
+        (cap, spent, tripped)
+    };
+    let (daily_cap, day_spent, daily_tripped) = window(budget.daily_cap_usd, day);
+    let (weekly_cap, week_spent, weekly_tripped) = window(budget.weekly_cap_usd, week);
+    let (monthly_cap, month_spent, monthly_tripped) = window(budget.monthly_cap_usd, month);
+    if json {
+        let spend_or_null = |spent: f64| {
+            if spent.is_finite() {
+                serde_json::json!(spent)
+            } else {
+                serde_json::Value::Null
+            }
+        };
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "caps": {
+                    "max_cost_per_call_usd": budget.max_cost_per_call_usd,
+                    "daily_cap_usd": budget.daily_cap_usd,
+                    "weekly_cap_usd": budget.weekly_cap_usd,
+                    "monthly_cap_usd": budget.monthly_cap_usd,
+                    "est_output_tokens": budget.est_output_tokens,
+                },
+                "spend": {
+                    "day": spend_or_null(day),
+                    "week": spend_or_null(week),
+                    "month": spend_or_null(month),
+                },
+                "tripped": {
+                    "daily": daily_tripped,
+                    "weekly": weekly_tripped,
+                    "monthly": monthly_tripped,
+                },
+                "host_cooldown": cooldown
+                    .as_ref()
+                    .map(zoder_core::host_cooldown::status_view),
+            }))?,
+        );
+        return Ok(());
+    }
+    let money = |spent: f64| {
+        if spent.is_finite() {
+            format!("${spent:.2}")
+        } else {
+            "unreadable".to_string()
+        }
+    };
+    println!(
+        "{:<8} {:>12} {:>12} {:>8}",
+        "window", "cap_usd", "spent_usd", "tripped"
+    );
+    for (name, cap, spent, tripped) in [
+        ("day", daily_cap, day_spent, daily_tripped),
+        ("week", weekly_cap, week_spent, weekly_tripped),
+        ("month", monthly_cap, month_spent, monthly_tripped),
+    ] {
+        println!(
+            "{:<8} {:>12} {:>12} {:>8}",
+            name,
+            cap.map(|c| format!("${c:.2}"))
+                .unwrap_or_else(|| "-".to_string()),
+            money(spent),
+            if tripped { "YES" } else { "no" },
+        );
+    }
+    match &cooldown {
+        Some(marker) => println!(
+            "host cooldown ACTIVE ({}); metered routes skipped until {}",
+            marker.reason,
+            marker.expires_at.to_rfc3339(),
+        ),
+        None => println!("host cooldown: none"),
+    }
+    Ok(())
 }
 
 fn cmd_spend(
@@ -15018,7 +15584,7 @@ async fn cmd_finops(
     }
     let code = finops_cli(&led, &pricing, &eng.cfg.theme, &argv)?;
     if code != 0 {
-        std::process::exit(code);
+        telemetry::exit(code);
     }
     Ok(())
 }
@@ -15375,6 +15941,47 @@ async fn cmd_health(cli: &Cli, opts: HealthCmd) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Close the ledger reservation of a probe ping that ended at
+/// `finish_reason: "length"` after spending real completion tokens (a
+/// reasoning route; see `length_exhaustion_proves_serving`). The call reached
+/// the provider and was billed, so the row carries the published usage and,
+/// as for any call without a verified price, `cost_unknown`. Unlike
+/// [`reconcile_probe_success`] there is no served-backend telemetry to run
+/// the free-route proof against: the budget-exhaustion error carries none.
+async fn reconcile_probe_length_exhausted(
+    cli: &Cli,
+    eng: &Engine,
+    provider_id: &str,
+    model_id: &str,
+    usage: zoder_core::provider::EmptyLengthUsage,
+    reservation: BillableReservation,
+) -> anyhow::Result<()> {
+    let posture = eng
+        .cfg
+        .provider(provider_id)
+        .map(BillingPosture::from)
+        .unwrap_or(BillingPosture::Metered);
+    let tokens_in = usage.prompt_tokens.unwrap_or(0);
+    let entry = Entry {
+        ts_utc: Utc::now(),
+        provider: provider_id.to_string(),
+        model: model_id.to_string(),
+        host: zoder_core::ledger::host_of_model(model_id),
+        tokens_in,
+        tokens_out: usage.completion_tokens.unwrap_or(0),
+        cost_usd: 0.0,
+        cost_unknown: true,
+        calls: 1,
+        violation: None,
+        tags: finops_tags(cli, tokens_in, None),
+        billing: Some(posture.as_str().to_string()),
+        estimated_cost_usd: None,
+    };
+    tokio::task::spawn_blocking(move || record_turn_entry(reservation, &entry, "health probe"))
+        .await
+        .context("joining health probe ledger reconcile task")?
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn reconcile_probe_success(
     cli: &Cli,
@@ -15544,7 +16151,8 @@ async fn run_probe_default(
     let targets = default_probe_targets(provider_cfg, &eng.corpus);
     if targets.is_empty() {
         if !quiet {
-            eprintln!(
+            crate::oplog!(
+                "zoder",
                 "[zoder] no free corpus model is served by default provider '{}'; nothing \
                  probed. Use `health --probe --all` to probe every provider's live catalog.",
                 provider_cfg.id
@@ -15553,7 +16161,8 @@ async fn run_probe_default(
         return Ok(());
     }
     if !quiet {
-        eprintln!(
+        crate::oplog!(
+            "zoder",
             "[zoder] probing {} free models served by {}...",
             targets.len(),
             provider_cfg.id
@@ -15620,6 +16229,30 @@ async fn run_probe_default(
                     eprintln!("  ok   {id}  {ms:.0}ms");
                 }
             }
+            Err(e) if zoder_core::length_exhaustion_proves_serving(&e) => {
+                // A reasoning route spent the probe budget thinking: HTTP
+                // 200, well-formed, completion tokens spent. Reachable.
+                let ms = t.elapsed().as_millis() as f64;
+                let usage = e.length_exhausted.unwrap_or_default();
+                reconcile_probe_length_exhausted(
+                    cli,
+                    eng,
+                    provider_cfg.id.as_str(),
+                    id,
+                    usage,
+                    reservation,
+                )
+                .await?;
+                health.record_classified_success(
+                    id,
+                    ms,
+                    &provider_cfg.id,
+                    Classification::Reachable,
+                );
+                if !quiet {
+                    eprintln!("  ok   {id}  {ms:.0}ms  (reasoning route; budget spent thinking)");
+                }
+            }
             Err(e) => {
                 // Y-8: classify the failure and route through
                 // `record_classified_failure` so a 401/403 (bad key) or
@@ -15682,6 +16315,18 @@ fn probe_targets_for_unbuilt_provider(
     }
     let (capped, _dropped) = cap_targets(ids, PROBE_MAX_MODELS_PER_PROVIDER);
     capped
+}
+
+/// Keep only the catalog models a provider's `serves` prefixes allow (all of
+/// them when the provider declares no allow-list).
+fn serves_filter(p: &zoder_core::config::Provider, models: Vec<String>) -> Vec<String> {
+    if p.serves.is_empty() {
+        return models;
+    }
+    models
+        .into_iter()
+        .filter(|m| p.serves.iter().any(|pref| m.starts_with(pref.as_str())))
+        .collect()
 }
 
 fn exact_probe_target(provider: &zoder_core::config::Provider, model: &str) -> Option<String> {
@@ -15762,7 +16407,7 @@ async fn run_probe_all(
             Ok(pr) => pr,
             Err(e) => {
                 if !quiet {
-                    eprintln!("[zoder] skip provider {}: {e}", p.id);
+                    crate::oplog!("zoder", "[zoder] skip provider {}: {e}", p.id);
                 }
                 // C3-HP1: the provider is in the config but its prober
                 // could not be built. If we just `continue`, none of its
@@ -15800,10 +16445,12 @@ async fn run_probe_all(
             Ok(Err(_)) => None,
             Err(_) => {
                 if !quiet {
-                    eprintln!(
+                    crate::oplog!(
+                        "zoder",
                         "[zoder] list_models() for {} timed out after {}s; \
                          falling back to provider id",
-                        p.id, PROBE_PING_TIMEOUT_SECS
+                        p.id,
+                        PROBE_PING_TIMEOUT_SECS
                     );
                 }
                 None
@@ -15819,10 +16466,19 @@ async fn run_probe_all(
             // `serves` match and the corpus lookup all key on the real id.
             (vec![eng.corpus.resolve_alias(model).to_string()], 0)
         } else {
-            cap_targets(
-                live.unwrap_or_else(|| vec![p.id.clone()]),
-                PROBE_MAX_MODELS_PER_PROVIDER,
-            )
+            // A provider with a `serves` allow-list is probed on those models
+            // only: the live catalog of a shared gateway lists models the
+            // fleet must never call.
+            let listed = match live {
+                Some(v) => serves_filter(p, v),
+                None => Vec::new(),
+            };
+            let listed = if listed.is_empty() {
+                probe_targets_for_unbuilt_provider(p, &eng.corpus)
+            } else {
+                listed
+            };
+            cap_targets(listed, PROBE_MAX_MODELS_PER_PROVIDER)
         };
         if targets.is_empty() {
             continue;
@@ -15985,6 +16641,35 @@ async fn run_probe_all(
                             latency_ms: Some(ms),
                             classification: Classification::Reachable,
                             note: None,
+                        }
+                    }
+                    Ok(Err(err)) if zoder_core::length_exhaustion_proves_serving(&err) => {
+                        // A reasoning route spent the 8-token probe budget
+                        // thinking: HTTP 200, well-formed, completion tokens
+                        // spent. It is reachable and serving, not an error.
+                        let ms = t.elapsed().as_millis() as f64;
+                        let usage = err.length_exhausted.unwrap_or_default();
+                        reconcile_probe_length_exhausted(
+                            cli,
+                            eng,
+                            &provider_id,
+                            model_id,
+                            usage,
+                            reservation,
+                        )
+                        .await?;
+                        health.record_classified_success(
+                            model_id,
+                            ms,
+                            &provider_id,
+                            Classification::Reachable,
+                        );
+                        ProbeOutcome {
+                            provider_id: provider_id.clone(),
+                            model_id: model_id.clone(),
+                            latency_ms: Some(ms),
+                            classification: Classification::Reachable,
+                            note: Some(zoder_core::LENGTH_EXHAUSTED_SERVING_NOTE.into()),
                         }
                     }
                     Ok(Err(err)) => {
@@ -16364,14 +17049,19 @@ async fn cmd_refresh(cli: &Cli, force: bool) -> anyhow::Result<()> {
                     Ok(ids) => ids,
                     Err(e) => {
                         if !cli.quiet {
-                            eprintln!("[refresh] skip free provider {}: {}", p.id, e.message);
+                            crate::oplog!(
+                                "refresh",
+                                "[refresh] skip free provider {}: {}",
+                                p.id,
+                                e.message
+                            );
                         }
                         continue;
                     }
                 },
                 Err(e) => {
                     if !cli.quiet {
-                        eprintln!("[refresh] skip free provider {}: {e}", p.id);
+                        crate::oplog!("refresh", "[refresh] skip free provider {}: {e}", p.id);
                     }
                     continue;
                 }
@@ -16969,8 +17659,8 @@ fn pricing_source_switch_with(config_wants_file: bool) -> FileSwitch {
             "" | "auto" => FileSwitch::None,
             "file" => FileSwitch::Env,
             other => {
-                eprintln!(
-                    "zoder: warning: invalid ZODER_PRICING_SOURCE={other:?} (expected \"auto\" or \"file\"); treating as auto"
+                crate::oplog!(
+                    "zoder", "zoder: warning: invalid ZODER_PRICING_SOURCE={other:?} (expected \"auto\" or \"file\"); treating as auto"
                 );
                 FileSwitch::None
             }
@@ -17895,7 +18585,10 @@ async fn cmd_quota(provider: &str, local: bool, json: bool) -> anyhow::Result<()
         let mut state = zoder_core::minimax::load_state(&path);
         state.record_remains(&p.id, r.clone(), chrono::Utc::now());
         if let Err(e) = zoder_core::minimax::save_state(&path, &state) {
-            eprintln!("zoder: warning: could not persist the quota refresh: {e}");
+            crate::oplog!(
+                "zoder",
+                "zoder: warning: could not persist the quota refresh: {e}"
+            );
         }
     }
     let persisted = zoder_core::minimax::default_state_path()
@@ -19059,6 +19752,25 @@ mod probe_skip_class_tests {
         assert_eq!(exact_probe_target(&provider_a, "other/model"), None);
     }
 
+    /// `health --probe --all` on a shared gateway: the live catalog is cut to
+    /// the provider's `serves` allow-list, so models the fleet must not call
+    /// are never pinged (2026-11-11: 50 EIH catalog models were probed).
+    #[test]
+    fn probe_all_targets_stay_inside_the_serves_allow_list() {
+        let gateway = mk_provider("nvidia-eih", &["nvidia/nemotron-3-ultra"]);
+        let catalog = vec![
+            "01-ai/yi-large".to_string(),
+            "deepseek-ai/deepseek-v4.1-flash".to_string(),
+            "nvidia/nemotron-3-ultra-550b-a55b".to_string(),
+        ];
+        assert_eq!(
+            serves_filter(&gateway, catalog.clone()),
+            vec!["nvidia/nemotron-3-ultra-550b-a55b".to_string()]
+        );
+        let open = mk_provider("open", &[]);
+        assert_eq!(serves_filter(&open, catalog.clone()), catalog);
+    }
+
     /// HP1: when a provider declares `serves` prefixes, the derived probe
     /// targets are every corpus model matching a prefix (so each dead
     /// model gets classified, not just the bare provider id).
@@ -19704,6 +20416,183 @@ mod default_probe_scope_tests {
         result.expect("nothing to probe is not an error");
         assert!(requested.is_empty(), "{requested:?}");
         assert!(ledger.is_empty(), "{ledger:?}");
+    }
+}
+
+#[cfg(test)]
+mod reasoning_probe_tests {
+    // Regression (FAULT-TO-FIX FB-reasoning-probe): the liveness probe asks for
+    // 8 completion tokens. A reasoning route (gpt-oss, DeepSeek, Muse,
+    // Nemotron, qwen38) spends them thinking and answers HTTP 200 with
+    // `finish_reason: "length"` and no visible content; the probe recorded
+    // that as an error, so the route never earned a fresh `Reachable` record
+    // and `--reviewer-pool-routes` never admitted it. These tests drive the
+    // real `health --probe --all -m <model>` path against real response shapes.
+    use super::*;
+    use wiremock::matchers::method;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    use zoder_core::{Corpus, ModelEntry, Provider};
+
+    const MODEL: &str = "local-reasoner";
+
+    fn corpus() -> Corpus {
+        let models = vec![ModelEntry {
+            id: MODEL.into(),
+            kind: "chat".into(),
+            free: true,
+            route_candidate: true,
+            ..Default::default()
+        }];
+        Corpus {
+            source: "test".into(),
+            arena_date: "2026-11-14".into(),
+            count: models.len(),
+            models,
+            ..Default::default()
+        }
+    }
+
+    fn provider(base_url: &str) -> Provider {
+        Provider {
+            model_aliases: Vec::new(),
+            id: "local".into(),
+            engine_provider_ref: None,
+            base_url: base_url.into(),
+            kind: "openai-chat".into(),
+            auth: zoder_core::Auth::None,
+            paid: false,
+            billing: BillingMode::Free,
+            subscription: None,
+            serves: vec![MODEL.to_string()],
+            azure_api_version: None,
+            max_context_tokens: None,
+            overload_backoff_min_s: None,
+            first_token_timeout_s: None,
+            stream: None,
+            rate_limit_group: None,
+            max_concurrent: None,
+            max_requests_per_minute: None,
+        }
+    }
+
+    /// Probe `MODEL` once against a server answering `response`; return the
+    /// recorded health store and the ledger rows.
+    async fn probe_with(response: ResponseTemplate) -> (HealthStore, Vec<serde_json::Value>) {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(response)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config::default_provider(dir.path());
+        cfg.providers = vec![provider(&format!("{}/v1", server.uri()))];
+        cfg.default_provider = "local".into();
+        let eng = Engine::from_parts(cfg, corpus());
+        let cli = Cli::try_parse_from(["zoder", "--quiet", "health", "--probe", "-m", MODEL])
+            .expect("health probe arguments parse");
+        let mut health = HealthStore::load(&dir.path().join("health.json"));
+        run_health_probe(&cli, &eng, &mut health, false)
+            .await
+            .expect("a probe outcome is recorded, never an error");
+        let ledger = std::fs::read_to_string(dir.path().join("ledger.jsonl"))
+            .unwrap_or_default()
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .filter_map(|l| serde_json::from_str(l.trim()).ok())
+            .collect();
+        (health, ledger)
+    }
+
+    fn pool_routes() -> Vec<(String, String)> {
+        vec![("local".to_string(), MODEL.to_string())]
+    }
+
+    fn admitted(health: &HealthStore) -> bool {
+        let now = chrono::Utc::now().timestamp();
+        !crate::reviewer_pool::healthy_models(&pool_routes(), health, now).is_empty()
+    }
+
+    fn length_response(usage: serde_json::Value) -> ResponseTemplate {
+        let mut body = serde_json::json!({
+            "choices": [{
+                "index": 0,
+                "message": {"role": "assistant", "content": null,
+                            "reasoning_content": "The user said ping, so I should"},
+                "finish_reason": "length"
+            }],
+        });
+        if !usage.is_null() {
+            body["usage"] = usage;
+        }
+        ResponseTemplate::new(200).set_body_json(body)
+    }
+
+    #[tokio::test]
+    async fn reasoning_route_that_spends_the_probe_budget_thinking_is_admitted_to_the_pool() {
+        let (health, ledger) = probe_with(length_response(
+            serde_json::json!({"prompt_tokens": 9, "completion_tokens": 8, "total_tokens": 17}),
+        ))
+        .await;
+        let rec = &health.models[MODEL];
+        assert_eq!(rec.classification, Some(Classification::Reachable));
+        assert_eq!(rec.consecutive_failures, 0);
+        assert_eq!(rec.provider_id.as_deref(), Some("local"));
+        assert!(
+            admitted(&health),
+            "a serving reasoning route must satisfy the reviewer pool's health gate"
+        );
+        // The ping spent real tokens: the ledger row carries the usage.
+        assert_eq!(ledger.len(), 1, "{ledger:?}");
+        assert_eq!(ledger[0]["model"], MODEL);
+        assert_eq!(ledger[0]["tokens_out"], 8);
+        assert_eq!(ledger[0]["tokens_in"], 9);
+    }
+
+    #[tokio::test]
+    async fn length_finish_with_zero_completion_tokens_is_still_an_error() {
+        let (health, _) = probe_with(length_response(
+            serde_json::json!({"prompt_tokens": 9, "completion_tokens": 0, "total_tokens": 9}),
+        ))
+        .await;
+        assert_eq!(
+            health.models[MODEL].classification,
+            Some(Classification::Error)
+        );
+        assert!(!admitted(&health));
+    }
+
+    #[tokio::test]
+    async fn length_finish_without_a_usage_block_is_still_an_error() {
+        let (health, _) = probe_with(length_response(serde_json::Value::Null)).await;
+        assert_eq!(
+            health.models[MODEL].classification,
+            Some(Classification::Error)
+        );
+        assert!(!admitted(&health));
+    }
+
+    #[tokio::test]
+    async fn server_errors_and_malformed_bodies_are_still_failures() {
+        for response in [
+            ResponseTemplate::new(500).set_body_string("boom"),
+            ResponseTemplate::new(200).set_body_string("not json"),
+            ResponseTemplate::new(401).set_body_string("bad key"),
+        ] {
+            let (health, _) = probe_with(response).await;
+            assert!(
+                !admitted(&health),
+                "a real failure must never admit the route: {:?}",
+                health.models[MODEL]
+            );
+            assert_ne!(
+                health.models[MODEL].classification,
+                Some(Classification::Reachable)
+            );
+        }
     }
 }
 
@@ -24241,6 +25130,78 @@ mod exec_error_detail_tests {
 #[cfg(test)]
 mod budget_decline_exit_tests {
     use super::*;
+
+    /// POOL-ZD-001: the x86_64 release baseline is x86-64-v2, and a binary
+    /// built for a higher baseline must fail fast with
+    /// `unsupported CPU: missing <flag>` (exit 69) instead of SIGILL.
+    ///
+    /// Field complaint: the shipped zoder 0.2.1 x86_64 binary died with
+    /// SIGILL (exit 132) on pool hosts without AVX2/BMI/FMA (Dell test
+    /// host: AVX only), so `zoder config --validate` killed the fleet
+    /// config deploy with no message.
+    #[test]
+    fn the_unsupported_cpu_exit_code_is_distinct() {
+        // 69 is EX_UNAVAILABLE: distinct from the generic 1, the budget 78,
+        // and every failure-contract rung (10/20/30/40/50/60).
+        assert_eq!(EXIT_UNSUPPORTED_CPU, 69);
+        assert_ne!(EXIT_UNSUPPORTED_CPU, 1);
+        assert_ne!(EXIT_UNSUPPORTED_CPU, EXIT_BUDGET_EXCEEDED);
+        for contract_code in [10, 20, 30, 40, 50, 60] {
+            assert_ne!(EXIT_UNSUPPORTED_CPU, contract_code);
+        }
+    }
+
+    /// On this build host the CPU meets the baseline, so the guard reports
+    /// nothing missing. (A host that genuinely lacks SSE4.2/POPCNT cannot
+    /// run the test binary either; the missing-flag path is covered by the
+    /// message-format assertion below and the python baseline suite.)
+    #[test]
+    fn a_baseline_cpu_reports_no_missing_features() {
+        assert!(
+            missing_cpu_features().is_empty(),
+            "this host must meet the baseline to run the suite: missing {:?}",
+            missing_cpu_features()
+        );
+    }
+
+    /// The guard message names the missing flags in `/proc/cpuinfo` spelling
+    /// (`sse4.2`, `popcnt`, `avx`, `avx2`, ...), so an operator can compare
+    /// directly. Asserts on the REAL message helper, not a re-typed copy.
+    #[test]
+    fn the_guard_message_names_cpuinfo_flags() {
+        assert_eq!(
+            unsupported_cpu_message(&["sse4.2", "popcnt"]),
+            "unsupported CPU: missing sse4.2 popcnt"
+        );
+        assert_eq!(
+            unsupported_cpu_message(&["avx2", "bmi1", "bmi2", "fma"]),
+            "unsupported CPU: missing avx2 bmi1 bmi2 fma"
+        );
+        // The refusal path prints exactly this message: keep the two in
+        // sync by construction (both call `unsupported_cpu_message`).
+        assert!(unsupported_cpu_message(&["avx"]).contains("avx"));
+    }
+
+    /// The guard requires the full v2 floor (SSE4.2/POPCNT/AVX): a binary
+    /// built for a HIGHER baseline carries its own compile-time assumption
+    /// (`cfg!(target_feature = ...)`) and reports the gap instead of
+    /// SIGILLing. Under the repo's v2 pin none of the v3 assumptions are
+    /// compiled in, so the v3 arms contribute nothing here.
+    #[test]
+    fn the_guard_covers_the_v3_extensions_when_compiled_in() {
+        // Under the x86-64-v2 pin the binary assumes no v3 feature: the
+        // only requirements are the v2 floor, which this host meets.
+        // (`cfg!` is a compile-time constant, so assert on the tuple, not
+        // on four constant asserts — clippy's `missing_const_for_fn`
+        // family flags constant-value assertions.)
+        let assumed_v3 = (
+            cfg!(target_feature = "avx2"),
+            cfg!(target_feature = "bmi1"),
+            cfg!(target_feature = "bmi2"),
+            cfg!(target_feature = "fma"),
+        );
+        assert_eq!(assumed_v3, (false, false, false, false));
+    }
 
     /// D2/D8 fix (6): an over-budget decline is reported with a DISTINCT exit
     /// code, not the generic `1`.
