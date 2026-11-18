@@ -9,11 +9,14 @@
 //! * something bound but unresponsive is never unlinked (`PossiblyAlive`);
 //! * an entry that changed identity between probe and removal is never
 //!   unlinked, which is what makes concurrent cleanups safe;
-//! * two concurrent readers of the shared ledger file cannot corrupt each
-//!   other's view: every read is a whole, parseable snapshot or a structured
-//!   error, never a torn one;
-//! * a permission-denied path and an over-long path produce the documented
-//!   structured outcome rather than a panic.
+//! * four concurrent readers of the shared ledger file cannot corrupt each
+//!   other's view and no write is lost: every `entries_readonly` call is a
+//!   whole, parseable snapshot or a structured error (the strict reader
+//!   fails closed on a torn trailing line rather than skipping it), never
+//!   a panic, a hang, or more rows than were written;
+//! * a permission-denied path and an over-long path produce the structured
+//!   `PossiblyAlive` outcome with a non-empty reason rather than a panic
+//!   (the over-long limit itself is undocumented; see PLAN-FB178).
 //!
 //! Sockets live in temp dirs under this clone only. No production code is
 //! changed and FB172's cancel matrix is out of scope.
@@ -222,16 +225,19 @@ async fn concurrent_readers_of_the_shared_ledger_see_whole_snapshots() {
         handles.push(std::thread::spawn(move || {
             while !done.load(Ordering::SeqCst) {
                 match led.entries_readonly() {
-                    // A snapshot must be whole: the only line that may be
-                    // skipped is a partial trailing write, never an interior one.
+                    // A snapshot must be whole: the strict reader fails
+                    // closed (Err) on a torn trailing line rather than
+                    // skipping it, so a racing append surfaces as a
+                    // structured error, never as extra rows.
                     Ok(entries) => {
                         if entries.len() > writes {
                             torn.fetch_add(1, Ordering::SeqCst);
                         }
                     }
                     // A structured error is allowed (the reader may race a
-                    // compaction); a panic is not, and neither is a hang —
-                    // this loop is bounded by the writer finishing.
+                    // concurrent append and see a torn trailing line); a
+                    // panic is not, and neither is a hang — this loop is
+                    // bounded by the writer finishing.
                     Err(_) => {}
                 }
                 reads.fetch_add(1, Ordering::SeqCst);
@@ -304,7 +310,7 @@ async fn a_permission_denied_path_is_reported_not_panicked() {
 }
 
 #[tokio::test]
-async fn an_over_long_socket_path_gives_the_documented_error() {
+async fn an_over_long_socket_path_gives_a_structured_error() {
     let scratch = Scratch::new("long");
     // Comfortably past sun_path on Linux (108) and macOS (104).
     let socket = scratch.path(&"n".repeat(200));
@@ -327,7 +333,7 @@ async fn an_over_long_socket_path_gives_the_documented_error() {
 }
 
 #[test]
-fn a_socket_file_written_by_a_crash_is_not_parsed_as_a_ledger_row() {
+fn a_ledger_file_with_a_crash_torn_tail_is_read_tolerantly() {
     let scratch = Scratch::new("torn");
     let path = scratch.path("ledger.jsonl");
     let led = Ledger::new(&path);
