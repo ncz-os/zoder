@@ -101,10 +101,17 @@ async fn a_dead_socket_is_removed_and_the_path_stays_usable() {
     // Bind and drop: the entry stays on disk, the listener is gone. This is
     // exactly the state a crashed daemon leaves behind.
     drop(bind(&socket).await);
-    assert!(socket_identity(&socket).is_some(), "fixture: entry must remain");
+    assert!(
+        socket_identity(&socket).is_some(),
+        "fixture: entry must remain"
+    );
 
     let outcome = cleanup_stale_socket_if_dead(&socket).await;
-    assert_eq!(outcome, StaleSocketOutcome::Removed, "dead entry must be replaced");
+    assert_eq!(
+        outcome,
+        StaleSocketOutcome::Removed,
+        "dead entry must be replaced"
+    );
     assert!(!socket.exists(), "a removed socket entry must be gone");
 
     // Replaced, not merely deleted: the respawn must be able to bind the same
@@ -130,7 +137,11 @@ async fn a_bound_but_unresponsive_daemon_is_never_unlinked() {
         }
         other => panic!("unresponsive listener must stay: got {other:?}"),
     }
-    assert_eq!(socket_identity(&socket), Some(before), "identity must not change");
+    assert_eq!(
+        socket_identity(&socket),
+        Some(before),
+        "identity must not change"
+    );
     assert!(socket.exists());
     drop(listener);
 }
@@ -148,11 +159,18 @@ async fn an_entry_that_changed_identity_is_never_unlinked() {
         !remove_stale_socket(&socket, Some((current.0, current.1.wrapping_add(1)))),
         "a changed entry must never be unlinked"
     );
-    assert_eq!(socket_identity(&socket), Some(current), "the live entry must survive");
+    assert_eq!(
+        socket_identity(&socket),
+        Some(current),
+        "the live entry must survive"
+    );
 
     // And with the true identity it does remove, so the guard above is not
     // vacuous: it is the identity comparison that saved the socket.
-    assert!(remove_stale_socket(&socket, Some(current)), "matching identity removes");
+    assert!(
+        remove_stale_socket(&socket, Some(current)),
+        "matching identity removes"
+    );
     drop(listener);
 }
 
@@ -226,10 +244,21 @@ async fn concurrent_readers_of_the_shared_ledger_see_whole_snapshots() {
         handle.join().expect("reader thread must not panic");
     }
 
-    assert_eq!(torn.load(Ordering::SeqCst), 0, "a reader saw more rows than were written");
-    assert!(reads.load(Ordering::SeqCst) > 0, "no reader made progress at all");
+    assert_eq!(
+        torn.load(Ordering::SeqCst),
+        0,
+        "a reader saw more rows than were written"
+    );
+    assert!(
+        reads.load(Ordering::SeqCst) > 0,
+        "no reader made progress at all"
+    );
     let final_entries = led.entries_readonly().expect("final read");
-    assert_eq!(final_entries.len(), writes, "no write may be lost to a racing reader");
+    assert_eq!(
+        final_entries.len(),
+        writes,
+        "no write may be lost to a racing reader"
+    );
 }
 
 #[tokio::test]
@@ -255,7 +284,10 @@ async fn a_permission_denied_path_is_reported_not_panicked() {
     let readiness = zoder_core::probe_ready(&socket, Duration::from_secs(1)).await;
     match readiness {
         DaemonReadiness::PossiblyAlive { ref reason } => {
-            assert!(!reason.is_empty(), "the reason must be structured and non-empty");
+            assert!(
+                !reason.is_empty(),
+                "the reason must be structured and non-empty"
+            );
         }
         other => panic!("permission denial must not read as stale: got {other:?}"),
     }
@@ -263,7 +295,10 @@ async fn a_permission_denied_path_is_reported_not_panicked() {
     // because nothing could be established.
     let outcome = cleanup_stale_socket_if_dead(&socket).await;
     assert!(
-        matches!(outcome, StaleSocketOutcome::NotRemoved | StaleSocketOutcome::PossiblyAlive { .. }),
+        matches!(
+            outcome,
+            StaleSocketOutcome::NotRemoved | StaleSocketOutcome::PossiblyAlive { .. }
+        ),
         "permission denial must not remove anything: got {outcome:?}"
     );
 }
@@ -277,7 +312,10 @@ async fn an_over_long_socket_path_gives_the_documented_error() {
     let readiness = zoder_core::probe_ready(&socket, Duration::from_secs(1)).await;
     match readiness {
         DaemonReadiness::PossiblyAlive { ref reason } => {
-            assert!(!reason.is_empty(), "the over-long path must be explained, not swallowed");
+            assert!(
+                !reason.is_empty(),
+                "the over-long path must be explained, not swallowed"
+            );
         }
         other => panic!("an over-long path must not read as stale: got {other:?}"),
     }
@@ -302,9 +340,14 @@ fn a_socket_file_written_by_a_crash_is_not_parsed_as_a_ledger_row() {
         .append(true)
         .open(&path)
         .expect("open");
-    file.write_all(br#"{"ts_utc":"2026-11-04T12:00:0"#).expect("partial write");
+    file.write_all(br#"{"ts_utc":"2026-11-04T12:00:0"#)
+        .expect("partial write");
     file.flush().expect("flush");
 
     let entries = led.entries().expect("tolerant read");
-    assert_eq!(entries.len(), 1, "the partial line must be skipped, not fatal");
+    assert_eq!(
+        entries.len(),
+        1,
+        "the partial line must be skipped, not fatal"
+    );
 }
