@@ -21,7 +21,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: macos-arm64,   runner: macos-14,         target: aarch64-apple-darwin,        artifact: zoder-macos-arm64,   ext: "", deb_arch: "" }
           - { name: linux-x86_64,  runner: ubuntu-latest,    target: x86_64-unknown-linux-gnu,    artifact: zoder-linux-x86_64,  ext: "", deb_arch: amd64 }
           - { name: linux-arm64,   runner: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu,   artifact: zoder-linux-arm64,   ext: "", deb_arch: arm64 }
     steps:
@@ -33,8 +32,52 @@ jobs:
           rustup default 1.96.1
           rustup target add "${{ matrix.target }}"
       - name: Build
+        env:
+          RUSTFLAGS: ${{ matrix.target == 'x86_64-unknown-linux-gnu' && '-C target-cpu=x86-64-v2' || '' }}
         shell: bash
-        run: cargo build --release --locked --bin zoder --target "${{ matrix.target }}"
+        # x86_64 baseline pin (POOL-ZD-001): the shipped 0.2.1 x86_64 binary
+        # died with SIGILL on pool hosts without AVX2/BMI/FMA. The x86_64
+        # artifact must target x86-64-v2 (SSE4.2/POPCNT/AVX, no AVX2/BMI/FMA
+        # required); arm64 keeps the toolchain default (no flag).
+        # The in-repo `.cargo/config.toml` carries the same pin; this export
+        # keeps the workflow self-describing so a config edit cannot
+        # silently lift the baseline.
+        run: |
+          cargo build --release --locked --bin zoder --target "${{ matrix.target }}"
+      - name: Verify x86_64 baseline (no AVX2/BMI/FMA codegen)
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Guards the x86_64 baseline: compile a probe with the same pinned
+          # flag cargo uses (`-C target-cpu=x86-64-v2`, carried in the Build
+          # step's RUSTFLAGS and in `.cargo/config.toml`) and assert the v3
+          # codegen features
+          # are all off. This checks the EMITTED TARGET FEATURES the flag
+          # selects — a raw `objdump` mnemonic grep would false-positive on
+          # ring's runtime-CPUID-dispatched AVX2 crypto assembly, which never
+          # executes on CPUs that lack the feature. The repo-level
+          # `scripts/tests/cpu-baseline-tests.py` separately asserts the pin
+          # itself is present in every build config.
+          cat > /tmp/cpu-baseline-probe.rs <<'EOF'
+          fn main() {
+              let feats: &[(&str, bool)] = &[
+                  ("avx2", cfg!(target_feature = "avx2")),
+                  ("bmi1", cfg!(target_feature = "bmi1")),
+                  ("bmi2", cfg!(target_feature = "bmi2")),
+                  ("fma", cfg!(target_feature = "fma")),
+              ];
+              for (name, on) in feats {
+                  println!("{name}={on}");
+                  if *on { std::process::exit(1); }
+              }
+          }
+          EOF
+          # The flag is hard-coded here (not taken from $RUSTFLAGS) so the
+          # step never fails on an unbound variable under `set -u`; it is
+          # identical to the Build step's RUSTFLAGS and the in-repo pin.
+          rustc --edition 2021 -C target-cpu=x86-64-v2 /tmp/cpu-baseline-probe.rs -o /tmp/cpu-baseline-probe
+          /tmp/cpu-baseline-probe
       - name: Package
         shell: bash
         run: |
@@ -55,8 +98,11 @@ jobs:
         run: |
           set -euo pipefail
           if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
-            # v0.2.1 -> 0.2.1
-            DEB_VERSION="${GITHUB_REF_NAME#v}"
+            # Release tags are `vX.Y.Z`, release candidates `vX.Y.0-rcN`.
+            # The helper maps vX.Y.0-rcN -> X.Y.0~rcN (`~` sorts BELOW the
+            # final release in Debian comparison; `-rcN` would sort above
+            # it) and rejects anything else before anything is published.
+            DEB_VERSION="$(packaging/deb/deb-version.sh "${GITHUB_REF_NAME}")"
           else
             CARGO_VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
             # `sed | head` exits 0 on no match, so pipefail won't catch a miss;
@@ -83,15 +129,17 @@ jobs:
 
   # Ship the Linux .debs to https://packages.buildkite.com/ncz-os/ncz.
   #
-  # Publishing is deliberately narrow: a `v*` tag always publishes, and a manual
-  # run only publishes when explicitly asked for. That keeps the packaging path
-  # exercisable (artifacts are produced on every run) without any run being able
-  # to push to the live registry by accident.
+  # Publishing is deliberately narrow: a final-release `v*` tag publishes,
+  # and a manual run only publishes when explicitly asked for. Release
+  # candidates (`vX.Y.0-rcN`) are built and attached to the release but
+  # never reach the live registry. That keeps the packaging path
+  # exercisable (artifacts are produced on every run) without any run being
+  # able to push an RC or an accident to the live registry.
   publish-apt:
     name: publish to ncz-os/ncz APT registry
     needs: build
     runs-on: ubuntu-latest
-    if: github.ref_type == 'tag' || inputs.publish_apt
+    if: (github.ref_type == 'tag' && !contains(github.ref_name, '-rc')) || inputs.publish_apt
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
 

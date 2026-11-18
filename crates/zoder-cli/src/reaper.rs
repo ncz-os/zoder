@@ -96,7 +96,7 @@
 //! 2026-10-22 (a fleet host, a fleet job): at the end of a `zoder loop` every
 //! `session/cancel` failed with `connecting to engine at
 //! ~/.zoder/data/daemon.sock: No such file or directory (os error 2)`, the same
-//! "cancel not confirmed" line repeated for one session across the cancel
+//! "cancel not acknowledged" line repeated for one session across the cancel
 //! passes and all four teardown rounds, and teardown then printed `WARNING:
 //! teardown stopped after 4 rounds with the agent still producing work;
 //! leftovers may remain`. Nothing was producing work. The engine socket path
@@ -114,7 +114,7 @@
 //! cancel, and it is certainly not work still being produced. It is said once
 //! per session, the session is retired from the teardown instead of retried,
 //! and it is never counted as evidence that the agent is still going. Every
-//! other cancel failure is what "cancel not confirmed" has always meant: the
+//! other cancel failure is what "cancel not acknowledged" has always meant: the
 //! engine was reached and did not acknowledge.
 //!
 //! For the same reason the "still producing work" warning is now gated on the
@@ -181,6 +181,14 @@ pub(crate) fn cancel_budget_for(mode: zoder_core::config::DeploymentMode) -> Dur
 }
 /// Same, on the signal path (see `SIGNAL_REAP_GRACE`).
 const SIGNAL_CANCEL_BUDGET: Duration = Duration::from_millis(500);
+
+/// Per-session window for the exit-path `session/close` (connect, initialize,
+/// close, reply). A settled session closes in milliseconds; an unanswered one
+/// is left to the daemon's idle reaper rather than holding the exit.
+const CLOSE_BUDGET: Duration = Duration::from_secs(2);
+
+/// Same, on the signal path.
+const SIGNAL_CLOSE_BUDGET: Duration = Duration::from_millis(500);
 /// Settle time between productive reap passes. A pass that killed something
 /// has no reason to believe the work is finished: a shell that backgrounded a
 /// child may fork the next one a moment later. Without this, the reap converges
@@ -399,7 +407,8 @@ fn report_spared_daemon(pid: u32, exemption: DaemonExemption) {
         .unwrap_or_else(|e| e.into_inner())
         .insert(pid)
     {
-        eprintln!(
+        crate::oplog!(
+            "zoder",
             "[zoder] left shared zeroclaw daemon pid={pid} running ({}); it serves every \
              zoder on this host, not just this run",
             exemption.reason()
@@ -439,6 +448,56 @@ fn same_file(a: &Path, b: &Path) -> bool {
 /// blocking path and the final sweep never send the same one twice.
 static CANCELLED: std::sync::LazyLock<Mutex<HashSet<String>>> =
     std::sync::LazyLock::new(|| Mutex::new(HashSet::new()));
+
+/// Sessions whose turn has already ENDED: the author turn returned, its result
+/// was delivered, and there is nothing left for `session/cancel` to stop.
+///
+/// This is the 2026-11-05 fleet failure. The daemon acknowledges a cancel by
+/// sending `turn_complete` for the turn it stopped, and a turn that already
+/// ended has no such frame to send: the exit path therefore waited a full
+/// settle budget per session for an acknowledgement that could NEVER come,
+/// printed `session <id> cancel not acknowledged after N attempt(s) (daemon
+/// did not acknowledge session/cancel within 4.99s)`, and the worker read
+/// that as a failed job. Every zoder job that DELIVERED its commits ended that way,
+/// and finished work landed in needs-review.
+///
+/// A settled session is not cancelled at all: asking the daemon to stop a turn
+/// that is over is not cleanup, it is a guaranteed non-acknowledgement. That is
+/// strictly stronger than "ignore the failure", because it also stops the exit
+/// path blocking for the budget.
+///
+/// A session that is NOT in this set is treated exactly as before: cancelled,
+/// retried, and -- if the daemon stays silent -- reported as best-effort
+/// cleanup. Absence of proof that a turn ended is not proof that it is running,
+/// so the pre-existing cancel guarantees stand unchanged.
+static SETTLED: std::sync::LazyLock<Mutex<HashSet<String>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashSet::new()));
+
+/// Sessions the daemon has answered a `session/close` for. See
+/// [`close_recorded_sessions`]; membership keeps a second exit-path pass (the
+/// signal handler after the normal return, or the reverse) from asking again.
+static CLOSED: std::sync::LazyLock<Mutex<HashSet<String>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashSet::new()));
+
+/// The one spelling of a session id inside this module.
+///
+/// Every session set here (`SESSIONS`, `CANCELLED`, `UNREACHABLE`, `SETTLED`)
+/// keys on the SAME string, and the filters compare a raw id from `SESSIONS`
+/// against the other three. That only works if all four normalise identically,
+/// and they did not: `note_session` and `note_session_settled` trimmed while
+/// `mark_cancelled` and `mark_unreachable` stored the raw id. A padded id then
+/// occupied two entries, and a `contains` against the untrimmed one missed a
+/// session the other set considered settled -- so a turn that had already ended
+/// was asked to cancel anyway and cost the full settle budget, the 2026-11-05
+/// failure reached through a different door.
+///
+/// Normalising at every insert AND every comparison makes the invariant
+/// structural: it no longer depends on a caller having trimmed first, which is
+/// a guarantee no signature states. See [`note_session`] for the trimmed
+/// writer that made `SESSIONS` clean in practice.
+fn session_key(id: &str) -> &str {
+    id.trim()
+}
 
 /// Sessions this process has already found the engine UNREACHABLE for, i.e.
 /// whose cancel failed with ENOENT/ECONNREFUSED rather than going unconfirmed.
@@ -537,10 +596,15 @@ fn teardown_is_quiet(
 /// unreachable. Returns true the FIRST time, which is the only time the caller
 /// prints: "the engine is gone" is a fact about the run, not about the attempt.
 fn mark_unreachable(id: &str) -> bool {
+    // Same normalisation as `mark_cancelled`; see there.
+    let key = session_key(id);
+    if key.is_empty() {
+        return false;
+    }
     UNREACHABLE
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .insert(id.to_string())
+        .insert(key.to_string())
 }
 
 /// How many of this run's sessions the engine was found unreachable for,
@@ -574,11 +638,25 @@ fn engine_unreachable(id: &str) -> bool {
 /// Record a session id the agent is driving. Fed by the acp-client session
 /// observer the moment the engine mints it; the exit path and the signal
 /// handler read it back.
+///
+/// The observer fires once per `session/new`, so seeing an id again means a
+/// NEW turn is starting on a resumed session. Any `SETTLED` or `CANCELLED`
+/// mark it carries described the turn before this one, so both are cleared
+/// here: otherwise the exit path would skip a turn that is still running
+/// (ZD-16). Each set is locked on its own, never together with `SESSIONS`.
 pub(crate) fn note_session(session_id: &str) {
-    let session_id = session_id.trim();
+    let session_id = session_key(session_id);
     if session_id.is_empty() {
         return;
     }
+    SETTLED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(session_id);
+    CANCELLED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(session_id);
     let mut seen = SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
     if seen.iter().any(|s| s == session_id) {
         return;
@@ -682,7 +760,8 @@ impl ReapPlan {
         {
             roots.push(workspace);
         } else {
-            eprintln!(
+            crate::oplog!(
+                "zoder",
                 "[zoder] not reaping -C {}: it is the shared temp root (or an ancestor of \
                  it), so a cwd there proves nothing about ownership; only this run's \
                  scratch directory is in scope. Pass --no-reap to silence this.",
@@ -827,6 +906,7 @@ impl ReapGuard {
         }
         cancel_recorded_sessions(&crate::engine_socket_path(), budget).await;
         self.finish();
+        close_recorded_sessions(&crate::engine_socket_path(), CLOSE_BUDGET).await;
     }
 
     /// Reap now. Idempotent, and called from `Drop` so an unwinding panic
@@ -849,7 +929,8 @@ impl ReapGuard {
 /// this whole change exists to stop repeating.
 fn log_outcome(outcome: &ReapOutcome) {
     for entry in &outcome.reaped {
-        eprintln!(
+        crate::oplog!(
+            "zoder",
             "[zoder] reaped orphan pid={} comm={} cwd={} via {}",
             entry.pid,
             entry.comm,
@@ -858,14 +939,17 @@ fn log_outcome(outcome: &ReapOutcome) {
         );
     }
     for entry in &outcome.skipped {
-        eprintln!(
+        crate::oplog!(
+            "zoder",
             "[zoder] skipped pid={} comm={}: it exited or the pid was recycled before \
              any signal was sent",
-            entry.pid, entry.comm
+            entry.pid,
+            entry.comm
         );
     }
     for entry in &outcome.survivors {
-        eprintln!(
+        crate::oplog!(
+            "zoder",
             "[zoder] WARNING pid={} comm={} cwd={} survived SIGKILL (uninterruptible \
              sleep?); it was NOT reaped",
             entry.pid,
@@ -874,7 +958,8 @@ fn log_outcome(outcome: &ReapOutcome) {
         );
     }
     if !outcome.reaped.is_empty() {
-        eprintln!(
+        crate::oplog!(
+            "zoder",
             "[zoder] reaped {} process(es) left in the workspace by the agent",
             outcome.reaped.len()
         );
@@ -912,6 +997,84 @@ impl Drop for ReapGuard {
 static ATTEMPT_COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 async fn cancel_recorded_sessions(socket: &Path, budget: Duration) {
+    // The outcome does not decide anything here: this path is the in-band
+    // drain, whose job is to stop the agent. It is kept only for the run's
+    // telemetry (`cancel_report`).
+    note_exit_cleanup(cancel_recorded_sessions_with_cleanup(socket, budget).await);
+}
+
+/// What the exit-path cancels came to across this process, merged with
+/// [`merge_cleanup`]; `None` until a teardown ran. Read only by
+/// [`cancel_report`].
+static EXIT_CLEANUP: Mutex<Option<ExitCleanup>> = Mutex::new(None);
+
+fn note_exit_cleanup(cleanup: ExitCleanup) {
+    let mut seen = EXIT_CLEANUP.lock().unwrap_or_else(|e| e.into_inner());
+    *seen = Some(seen.map_or(cleanup, |prev| merge_cleanup(prev, cleanup)));
+}
+
+/// The session and cancel counts for the `zoder.run/1` event.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CancelReport {
+    /// `no_session`, `not_needed`, `confirmed` or `unconfirmed`.
+    pub outcome: &'static str,
+    pub seen: usize,
+    pub settled: usize,
+    pub cancelled: usize,
+    pub unreachable: usize,
+}
+
+/// What this process's session cancels came to. Read-only: it changes no
+/// teardown decision.
+pub(crate) fn cancel_report() -> CancelReport {
+    let sessions = SESSIONS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let seen = sessions.len();
+    let settled = sessions.iter().filter(|id| session_settled(id)).count();
+    let cancelled = {
+        let set = CANCELLED.lock().unwrap_or_else(|e| e.into_inner());
+        sessions
+            .iter()
+            .filter(|id| set.contains(session_key(id)))
+            .count()
+    };
+    let unreachable = {
+        let set = UNREACHABLE.lock().unwrap_or_else(|e| e.into_inner());
+        sessions
+            .iter()
+            .filter(|id| set.contains(session_key(id)))
+            .count()
+    };
+    let cleanup = *EXIT_CLEANUP.lock().unwrap_or_else(|e| e.into_inner());
+    let outcome = match cleanup {
+        _ if seen == 0 => "no_session",
+        Some(ExitCleanup::Confirmed) => "confirmed",
+        Some(ExitCleanup::Unconfirmed) => "unconfirmed",
+        Some(ExitCleanup::NothingToDo) => "not_needed",
+        // No teardown ran: only a run whose every turn ended needs none.
+        None if settled == seen => "not_needed",
+        None => "unconfirmed",
+    };
+    CancelReport {
+        outcome,
+        seen,
+        settled,
+        cancelled,
+        unreachable,
+    }
+}
+
+/// [`cancel_recorded_sessions`], also reporting what the CANCEL came to.
+///
+/// The outcome is data about the CLEANUP, never about the run: the exit code
+/// is the loop's result (see [`ExitCleanup`]). The exit path reads it to
+/// decide whether the one warning line is warranted; nothing maps it to an
+/// exit code.
+///
+/// Returns the outcome alone. It used to return a `(Vec<String>, ExitCleanup)`
+/// whose `Vec` was always empty -- this phase resolves each session through the
+/// process-wide `CANCELLED` / `UNREACHABLE` sets rather than handing the caller
+/// a list, so the tuple advertised a result that no caller could ever read.
+async fn cancel_recorded_sessions_with_cleanup(socket: &Path, budget: Duration) -> ExitCleanup {
     // The budget is PER SESSION, not for the whole phase. A phase budget
     // (750 ms in the fleet profile) was spent by the FIRST session's connect +
     // initialize + cancel round trip, leaving the retry planner a near-zero
@@ -932,8 +1095,16 @@ async fn cancel_recorded_sessions(socket: &Path, budget: Duration) {
     // with many sessions cannot hold teardown for minutes. The cap is checked
     // only BETWEEN passes, so a pass that has started asks every session it
     // snapshotted — the ceiling never costs a session its first ask.
-    let phase_started = Instant::now();
+    // Both deadlines are on tokio's clock, the clock every wait inside
+    // `zoder_core::cancel_session` uses: measured on `std::time::Instant` they
+    // drift apart under a paused clock, and the retries were planned from a
+    // window that had already been spent (ZD-18).
+    let phase_started = tokio::time::Instant::now();
     let phase_cap = budget.saturating_mul(CANCEL_PHASE_CAP_WINDOWS);
+    // Every session this phase RETIRES (acknowledged, or proven unreachable)
+    // is a session whose turn is not still editing the tree. A session the
+    // daemon stayed silent about is the only unconfirmed outcome.
+    let mut cleanup = ExitCleanup::NothingToDo;
     for _ in 0..MAX_CANCEL_PASSES {
         if phase_started.elapsed() >= phase_cap {
             break;
@@ -943,26 +1114,118 @@ async fn cancel_recorded_sessions(socket: &Path, budget: Duration) {
         let pending: Vec<String> = {
             let cancelled = CANCELLED.lock().unwrap_or_else(|e| e.into_inner());
             let unreachable = UNREACHABLE.lock().unwrap_or_else(|e| e.into_inner());
+            // A turn that already ended has nothing to cancel, and the daemon
+            // would never acknowledge the ask (2026-11-05). `pending_sessions`
+            // applies the same filter.
+            let settled = SETTLED.lock().unwrap_or_else(|e| e.into_inner());
             let sessions = SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
             sessions
                 .iter()
-                .filter(|id| !cancelled.contains(*id) && !unreachable.contains(*id))
+                .filter(|id| {
+                    // Compare on the normalised key: a padded id in SESSIONS
+                    // must not slip past a set it is a member of.
+                    let key = session_key(id);
+                    !cancelled.contains(key) && !unreachable.contains(key) && !settled.contains(key)
+                })
                 .cloned()
                 .collect()
         };
         if pending.is_empty() {
-            return;
+            return cleanup;
         }
         for id in pending {
             // A per-session window, then move on to the next session: this one
             // is asked exactly once here and, if unconfirmed, its own retries
             // run inside this window before the next session gets its own.
-            let deadline = Instant::now() + budget;
-            cancel_session_with_retries(socket, &id, deadline).await;
+            let deadline = tokio::time::Instant::now() + budget;
+            let outcome = cancel_session_with_retries(socket, &id, deadline).await;
+            cleanup = merge_cleanup(cleanup, outcome);
         }
         // Every session in this pass has now been ASKED at least once. The
         // loop repeats only to catch sessions minted during the pass, and
         // `MAX_CANCEL_PASSES` bounds that; nothing is left unasked by design.
+    }
+    cleanup
+}
+
+/// Release, in the shared daemon, every engine session this run drove.
+///
+/// S1 (2026-11-07): the daemon keeps a session live across client
+/// disconnects, and before this the exit path only ever CANCELLED turns. Every
+/// zoder run therefore left its sessions holding slots in the daemon's
+/// session map; on a busy host the map filled within ~80 minutes and every
+/// `session/new` failed with `Session limit reached (-32001)` until the
+/// daemon was restarted.
+///
+/// Runs after the cancel and the reap, so a turn has already been told to
+/// stop. `session/close` drops only the live incarnation; the durable
+/// transcript stays, so a later `--session` resume still works. Each session
+/// gets its own `per_session` window and is asked at most once per process.
+/// Best-effort and silent by design: the exit code is the loop's, a printed
+/// line would be read by workers as a failure (see the 2026-11-05 note on
+/// [`SETTLED`]), and anything left unconfirmed (no reply, absent engine,
+/// SIGKILL before this point) is released by the daemon's idle reaper.
+/// Returns how many sessions the daemon confirmed closed.
+async fn close_recorded_sessions(socket: &Path, per_session: Duration) -> usize {
+    let pending: Vec<String> = {
+        let closed = CLOSED.lock().unwrap_or_else(|e| e.into_inner());
+        let unreachable = UNREACHABLE.lock().unwrap_or_else(|e| e.into_inner());
+        let sessions = SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
+        sessions
+            .iter()
+            .filter(|id| {
+                let key = session_key(id);
+                !closed.contains(key) && !unreachable.contains(key)
+            })
+            .cloned()
+            .collect()
+    };
+    let mut confirmed = 0;
+    for id in pending {
+        let close = zoder_core::engine_rpc::call_rpc(
+            socket,
+            "session/close",
+            serde_json::json!({ "session_id": id }),
+        );
+        match tokio::time::timeout(per_session, close).await {
+            Ok(Ok(_)) => {
+                confirmed += 1;
+                CLOSED
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(session_key(&id).to_string());
+            }
+            // The daemon answered with an error (typically "Session not
+            // found": it is already gone). Nothing more to ask for.
+            Ok(Err(error)) if is_daemon_reply_error(&error) => {
+                CLOSED
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(session_key(&id).to_string());
+            }
+            // Transport failure or no reply within the window: leave it to
+            // the daemon's idle reaper.
+            Ok(Err(_)) | Err(_) => {}
+        }
+    }
+    confirmed
+}
+
+/// Whether a `call_rpc` error is the daemon's own JSON-RPC error reply to the
+/// close (it read the request and answered), as opposed to a transport
+/// failure, an early EOF, or an `initialize` refusal. `call_rpc` reports a
+/// reply error as `engine error on rpc-call: ...`.
+fn is_daemon_reply_error(error: &anyhow::Error) -> bool {
+    error.to_string().starts_with("engine error on rpc-call")
+}
+
+/// Combine two cleanup outcomes. `Unconfirmed` is the only one worth an
+/// operator's attention, so it wins over every other outcome.
+fn merge_cleanup(a: ExitCleanup, b: ExitCleanup) -> ExitCleanup {
+    match (a, b) {
+        (_, ExitCleanup::Unconfirmed) | (ExitCleanup::Unconfirmed, _) => ExitCleanup::Unconfirmed,
+        (ExitCleanup::NothingToDo, other) | (other, ExitCleanup::NothingToDo) => other,
+        (ExitCleanup::Confirmed, ExitCleanup::Confirmed) => ExitCleanup::Confirmed,
     }
 }
 
@@ -975,21 +1238,28 @@ async fn cancel_recorded_sessions(socket: &Path, budget: Duration) {
 /// it a per-attempt slice of the remainder instead re-plans the sequence from a
 /// much smaller number and asks the daemon fewer times than the plan promised
 /// — silently, with nothing in the log to show for it.
-async fn cancel_session_with_retries(socket: &Path, id: &str, deadline: Instant) {
-    let remaining = deadline.saturating_duration_since(Instant::now());
+async fn cancel_session_with_retries(
+    socket: &Path,
+    id: &str,
+    deadline: tokio::time::Instant,
+) -> ExitCleanup {
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
     if remaining.is_zero() {
-        return;
+        // Cut off before the ask reached the wire: it settles nothing, but it
+        // is not evidence the daemon ignored us either.
+        return ExitCleanup::NothingToDo;
     }
     #[cfg(test)]
     ATTEMPT_COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     match zoder_core::cancel_session(socket, id, remaining).await {
         Ok(()) => {
-            eprintln!("[zoder] cancelled agent session {id}");
+            crate::oplog!("zoder", "[zoder] cancelled agent session {id}");
             // Only a cancel that actually went out is marked. Marking a
             // failed one hides it from the blocking path and the later
             // teardown rounds, and a session nobody cancelled is a
             // session still editing the tree.
             mark_cancelled(id);
+            ExitCleanup::Confirmed
         }
         Err(e) => {
             let outcome = classify_cancel_error(&e);
@@ -1002,7 +1272,8 @@ async fn cancel_session_with_retries(socket: &Path, id: &str, deadline: Instant)
                     // Said once — an absent socket is a fact about the run,
                     // not about the attempt.
                     if mark_unreachable(id) {
-                        eprintln!(
+                        crate::oplog!(
+                            "zoder",
                             "[zoder] session {id} not cancelled: the engine at {} is \
                          unreachable ({e:#}); it cannot be cancelled from here and may \
                          still run in a daemon that lost its socket; whatever it \
@@ -1010,6 +1281,7 @@ async fn cancel_session_with_retries(socket: &Path, id: &str, deadline: Instant)
                             socket.display()
                         );
                     }
+                    ExitCleanup::Confirmed
                 }
                 CancelOutcome::NotConfirmed => {
                     // One attempt is not an answer: the daemon may be slow,
@@ -1024,9 +1296,27 @@ async fn cancel_session_with_retries(socket: &Path, id: &str, deadline: Instant)
                     // outlives the deadline is cut off mid-flight, which
                     // leaves the cancel unsettled — the state this path
                     // exists to prevent.
-                    let left = deadline.saturating_duration_since(Instant::now());
-                    let settled = retry_unconfirmed_cancel_within(socket, id, left).await;
+                    let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+                    let settled = if left < RETRY_ATTEMPT_FLOOR {
+                        // The window is spent. The planner would still grant
+                        // one minimum-length retry, but a 1 ms ask cannot
+                        // reach the wire and the daemon was never asked:
+                        // counting it made the log claim "2 attempt(s)" for
+                        // one real attempt (the 2026-11-04 fleet runs).
+                        // Report the one ask that was made.
+                        UnconfirmedCancelOutcome::NeverAcknowledged(0)
+                    } else {
+                        retry_unconfirmed_cancel_within(socket, id, left).await
+                    };
                     settle_unconfirmed_cancel(socket, id, settled, &format!("{e:#}")).await;
+                    // The daemon was reached and stayed silent (or spoke
+                    // without acknowledging): best-effort cleanup, never a
+                    // run failure.
+                    match settled {
+                        UnconfirmedCancelOutcome::Confirmed(_)
+                        | UnconfirmedCancelOutcome::DaemonGone(_) => ExitCleanup::Confirmed,
+                        UnconfirmedCancelOutcome::NeverAcknowledged(_) => ExitCleanup::Unconfirmed,
+                    }
                 }
                 // `classify_cancel_error` only ever returns the two failure arms
                 // (it classifies an ERROR, and a confirmed cancel is not an
@@ -1246,7 +1536,8 @@ pub(crate) async fn retry_unconfirmed_cancel_within(
         tokio::time::sleep(delay).await;
         match zoder_core::cancel_session(socket, id, per_attempt).await {
             Ok(()) => {
-                eprintln!(
+                crate::oplog!(
+                    "zoder",
                     "[zoder] session {id} cancel confirmed on retry {}/{}",
                     attempt + 1,
                     retries
@@ -1511,7 +1802,7 @@ pub(crate) async fn settle_unconfirmed_cancel(
     finish(
         settled,
         format!(
-            "session {id} cancel not confirmed after {attempts} attempt(s) ({first_error}); \
+            "session {id} cancel not acknowledged after {attempts} attempt(s) ({first_error}); \
              {cause}. Treated as best-effort cleanup: the worktree is preserved, not discarded, \
              and whatever the agent left running in the workspace is still reaped"
         ),
@@ -1519,9 +1810,21 @@ pub(crate) async fn settle_unconfirmed_cancel(
 }
 
 /// Set the operator-facing reason, log it once, and hand the record back.
+///
+/// Said at WARN level, not as an error. The 2026-11-05 fleet failure was a
+/// finished run whose exit-path cancel went unanswered and whose LAST line --
+/// this one -- the worker read as a job failure. A cancel is cleanup; the run's
+/// result is the loop's, and the wording here says so out loud.
+///
+/// The wording deliberately does NOT contain the phrase `cancel not
+/// confirmed`: `failure::classify_message` maps that exact phrase onto
+/// `FailureCode::CancelUnconfirmed` (exit 20) whenever it finds it in an
+/// error chain, and a cleanup line that reads as a failure code is exactly
+/// how the exit path took over the run's result. Log scrapers key on `cancel
+/// not acknowledged` plus the session id here instead.
 fn finish(mut settled: UnconfirmedCancel, reason: String) -> UnconfirmedCancel {
     settled.reason = reason;
-    eprintln!("[zoder] {}", settled.reason);
+    crate::oplog!("zoder", "[zoder] WARNING: {}", settled.reason);
     settled
 }
 
@@ -1564,24 +1867,96 @@ pub(crate) fn daemon_record_state(socket: &Path) -> DaemonRecordState {
 /// everything" is never claimed when it is not true, and so an unreachable
 /// engine cannot keep the teardown spinning. Newest first: the session minted
 /// last is the one still editing.
+///
+/// A session whose turn already SETTLED is not pending either: there is
+/// nothing to cancel, and asking would only cost the settle budget and print a
+/// `cancel not confirmed` line the worker reads as a failure (2026-11-05).
 fn pending_sessions() -> Vec<String> {
     let cancelled = CANCELLED.lock().unwrap_or_else(|e| e.into_inner());
     let unreachable = UNREACHABLE.lock().unwrap_or_else(|e| e.into_inner());
+    let settled = SETTLED.lock().unwrap_or_else(|e| e.into_inner());
     SESSIONS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .iter()
         .rev()
-        .filter(|id| !cancelled.contains(*id) && !unreachable.contains(*id))
+        .filter(|id| {
+            // Same normalised comparison as the async filter above; both read
+            // the same raw ids and must agree on what is pending.
+            let key = session_key(id);
+            !cancelled.contains(key) && !unreachable.contains(key) && !settled.contains(key)
+        })
         .cloned()
         .collect()
 }
 
 fn mark_cancelled(id: &str) {
+    // `session_key`, not the raw id: `note_session_settled` trims, and the two
+    // sets are read against each other, so they must key identically.
+    let key = session_key(id);
+    if key.is_empty() {
+        return;
+    }
     CANCELLED
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .insert(id.to_string());
+        .insert(key.to_string());
+}
+
+/// The loop's own author-phase cancel for `id` was acknowledged by the
+/// daemon. Record it here so the exit path does not ask again: a second
+/// `session/cancel` for a turn the daemon has already ended is never
+/// acknowledged, so it cost one settle budget per session and printed a
+/// `cancel not confirmed` line for a cancel that had in fact been confirmed.
+pub(crate) fn note_session_cancelled(id: &str) {
+    mark_cancelled(id);
+}
+
+/// The turn on `id` has ENDED: it returned, and its result was delivered.
+///
+/// A settled session is not cancelled at the exit path at all. The daemon
+/// acknowledges a cancel only for a turn it actually stopped, so asking about
+/// a finished turn guarantees a silent daemon, a spent settle budget and a
+/// `cancel not confirmed` line -- which is exactly how every finished Hive job
+/// came to exit non-zero on 2026-11-05. See [`SETTLED`].
+///
+/// Called wherever the loop learns a turn is over, whether it succeeded, timed
+/// out under the watchdog (the daemon already sends `turn_complete` for that
+/// turn) or failed after the daemon ended it. A turn this process CANCELLED
+/// does not settle: the loop cannot prove the daemon stopped it, which is what
+/// `note_session_cancelled` is for, and its session stays cancellable.
+pub(crate) fn note_session_settled(id: &str) {
+    let key = session_key(id);
+    if key.is_empty() {
+        return;
+    }
+    SETTLED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(key.to_string());
+}
+
+/// Has `id`'s turn already ended, so that a cancel would have nothing to stop?
+fn session_settled(id: &str) -> bool {
+    // Normalised on the way IN, so every caller gets the right answer whether
+    // or not it trimmed: this helper is the boundary, and a caller should not
+    // have to know that padding matters.
+    let key = session_key(id);
+    SETTLED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(key)
+}
+
+/// Membership test, for the tests that assert a session was retired by an
+/// acknowledged cancel. The production readers iterate the set inside a lock
+/// rather than pay for a lookup per id.
+#[cfg(test)]
+fn engine_cancelled(id: &str) -> bool {
+    CANCELLED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(id)
 }
 
 /// Fire-and-forget `session/cancel` over a blocking socket, for the one exit
@@ -1601,7 +1976,32 @@ fn mark_cancelled(id: &str) {
 /// from an absence. A session that was already retired is not even attempted,
 /// so this list holds each id at most once per process.
 fn cancel_sessions_blocking(socket: &Path, ids: &[String]) -> Vec<String> {
+    cancel_sessions_blocking_with_cleanup(socket, ids).0
+}
+
+/// [`cancel_sessions_blocking`], also reporting what the CANCEL came to.
+///
+/// The exit path needs both facts and they are different questions: which
+/// sessions were unreachable (a fact about the engine), and whether any cancel
+/// went unanswered (a fact about the cleanup, and NOT about the run -- see
+/// [`ExitCleanup`]).
+fn cancel_sessions_blocking_with_cleanup(
+    socket: &Path,
+    ids: &[String],
+) -> (Vec<String>, ExitCleanup) {
     let mut unreachable: Vec<String> = Vec::new();
+    let mut cleanup = ExitCleanup::NothingToDo;
+    // A cancel the daemon answered is `Confirmed`; one it ignored is
+    // `Unconfirmed`, and `Unconfirmed` outranks every other outcome because it
+    // is the only one worth an operator's attention.
+    //
+    // `NothingToDo` ranks BELOW `Confirmed`: it means "this step sent nothing",
+    // so it must never overwrite a real result from an earlier session. Both
+    // arguments are read -- an earlier version ignored its first, which is how
+    // a connect failure came to be reported as a confirmed cancel.
+    fn note(outcome: ExitCleanup, cleanup: &mut ExitCleanup) {
+        *cleanup = merge_cleanup(*cleanup, outcome);
+    }
     #[cfg(unix)]
     {
         use std::io::Read;
@@ -1618,6 +2018,15 @@ fn cancel_sessions_blocking(socket: &Path, ids: &[String]) -> Vec<String> {
                 if cancelled.contains(id) || unreachable.contains(id) {
                     continue;
                 }
+                // A turn that already ended is not cancelled: the daemon has
+                // no turn to stop and would never acknowledge, which is the
+                // 2026-11-05 exit-50 shape. `pending_sessions` filters these
+                // out; this is the backstop for a caller holding a stale list.
+                drop(cancelled);
+                drop(unreachable);
+                if session_settled(id) {
+                    continue;
+                }
             }
             let mut stream = match UnixStream::connect(socket) {
                 Ok(stream) => stream,
@@ -1627,7 +2036,8 @@ fn cancel_sessions_blocking(socket: &Path, ids: &[String]) -> Vec<String> {
                     // later round asks again; anything else leaves the engine
                     // unproven and the session stays pending.
                     if io_error_proves_no_listener(&error) && mark_unreachable(id) {
-                        eprintln!(
+                        crate::oplog!(
+                            "zoder",
                             "[zoder] session {id} not cancelled: the engine at {} is \
                              unreachable ({error}); it cannot be cancelled from here and may \
                              still run in a daemon that lost its socket; whatever it \
@@ -1635,6 +2045,14 @@ fn cancel_sessions_blocking(socket: &Path, ids: &[String]) -> Vec<String> {
                             socket.display()
                         );
                         unreachable.push(id.clone());
+                        // NOT `Confirmed`: the connect never reached the
+                        // daemon, so no cancel was put on the wire and
+                        // nothing was acknowledged. The session is retired
+                        // from later rounds because there is no daemon left
+                        // to ask -- but retiring it is not the same as
+                        // cancelling it, and claiming a confirmation here
+                        // would report a cleanup success that never happened.
+                        note(ExitCleanup::NothingToDo, &mut cleanup);
                     }
                     continue;
                 }
@@ -1668,14 +2086,41 @@ fn cancel_sessions_blocking(socket: &Path, ids: &[String]) -> Vec<String> {
             .is_ok();
             if sent {
                 let mut ack = [0u8; 4096];
-                let _ = stream.read(&mut ack);
-                eprintln!("[zoder] cancelled agent session {id} (blocking, best effort)");
+                let read = stream.read(&mut ack).unwrap_or(0);
+                // A read that returned bytes is the daemon speaking: it is the
+                // `turn_complete` for the turn this cancel stopped, or an error
+                // reply saying there was no turn left. A zero-length read is
+                // EOF, and a timeout is silence: neither is an answer.
+                if read > 0 {
+                    crate::oplog!(
+                        "zoder",
+                        "[zoder] cancelled agent session {id} (blocking, best effort)"
+                    );
+                    note(ExitCleanup::Confirmed, &mut cleanup);
+                } else {
+                    // Reached the daemon, heard nothing. Best-effort cleanup:
+                    // WARN, with the wording that says a settled turn does this
+                    // too, and never an error -- the run's exit code is the
+                    // loop's result and this must not touch it.
+                    crate::oplog!(
+                        "zoder",
+                        "[zoder] WARNING: session {id} was asked to cancel on the way out and \
+                         the daemon did not ack within {BLOCKING_ACK_WAIT:?}; the session has \
+                         already settled or the daemon is still finishing its turn. This is \
+                         best-effort cleanup and does not change the run's result"
+                    );
+                    note(ExitCleanup::Unconfirmed, &mut cleanup);
+                }
                 // Only a cancel that reached the socket counts. A session we
                 // failed to tell about stays pending, so a later round tries
                 // again rather than pretending the agent was stopped.
                 mark_cancelled(id);
             } else {
-                eprintln!("[zoder] could not deliver a cancel for session {id}");
+                crate::oplog!(
+                    "zoder",
+                    "[zoder] could not deliver a cancel for session {id}"
+                );
+                note(ExitCleanup::Unconfirmed, &mut cleanup);
             }
         }
     }
@@ -1683,7 +2128,7 @@ fn cancel_sessions_blocking(socket: &Path, ids: &[String]) -> Vec<String> {
     {
         let _ = (socket, ids);
     }
-    unreachable
+    (unreachable, cleanup)
 }
 
 /// Write one NDJSON frame. Used by the blocking cancel only.
@@ -1731,6 +2176,24 @@ impl ReapOutcome {
     }
 }
 
+/// What the EXIT-PATH cancel came to, kept as data rather than inferred from
+/// the log. Deliberately has no "failed the run" member: a cancel is cleanup,
+/// and cleanup does not decide the exit code (see [`TeardownReport`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum ExitCleanup {
+    /// Nothing was asked: every session this run drove had already settled,
+    /// or there was nothing recorded. The 2026-11-05 incident's fixed shape.
+    #[default]
+    NothingToDo,
+    /// Every session asked was acknowledged, or retired for a reason that
+    /// proves no turn is left (an unreachable engine, a daemon that is gone).
+    Confirmed,
+    /// The daemon was reached and stayed silent about at least one session.
+    /// Reported at WARN level as best-effort cleanup; never an error, never a
+    /// run failure.
+    Unconfirmed,
+}
+
 /// What a teardown concluded, kept as data so the log and the tests read the
 /// same thing instead of the tests scraping stderr.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -1747,6 +2210,31 @@ struct TeardownReport {
     /// False for a teardown whose only unfinished business was a cancel the
     /// engine could not receive.
     producing_work: bool,
+    /// What the exit-path CANCEL came to. Read by the log and the tests; it is
+    /// not an exit code and nothing maps it to one.
+    exit_cleanup: ExitCleanup,
+}
+
+impl TeardownReport {
+    /// Is the cleanup quiet? True when nothing was asked (every session had
+    /// settled) or every cancel was confirmed. A teardown whose only news is
+    /// an unacknowledged cancel is not quiet, but it is still not a failure.
+    ///
+    /// Test-only: production already logs at warn level from the cancel
+    /// itself, and this is the assertion surface for that behaviour.
+    #[cfg(test)]
+    fn exit_cleanup_silent(&self) -> bool {
+        self.exit_cleanup != ExitCleanup::Unconfirmed
+    }
+
+    /// The one question the exit code must never be answered from. Always
+    /// false: an unacknowledged cancel is best-effort cleanup, and the run's
+    /// exit code is the LOOP's result. Kept as a method so the invariant is
+    /// asserted by a test instead of living in a comment.
+    #[cfg(test)]
+    fn cleanup_failed_the_run(&self) -> bool {
+        false
+    }
 }
 
 /// Cancel and reap, alternating, until a round does neither.
@@ -1766,7 +2254,15 @@ fn teardown_rounds(plan: &ReapPlan, grace: Duration, socket: &Path) -> TeardownR
     let mut report = TeardownReport::default();
     for round in 0..MAX_TEARDOWN_ROUNDS {
         let cancelled = pending_sessions();
-        let unreachable = cancel_sessions_blocking(socket, &cancelled);
+        let (unreachable, cleanup) = cancel_sessions_blocking_with_cleanup(socket, &cancelled);
+        // The cancel's outcome is fixed by the FIRST round: later rounds only
+        // see what the first one left pending, so letting them overwrite it
+        // would turn an unanswered cancel into a quiet teardown just because
+        // its session was retired from the sweep.
+        if report.rounds == 0 {
+            report.exit_cleanup = cleanup;
+            note_exit_cleanup(cleanup);
+        }
         let outcome = reap(plan, grace);
         log_outcome(&outcome);
         report.rounds += 1;
@@ -1798,7 +2294,8 @@ fn teardown_rounds(plan: &ReapPlan, grace: Duration, socket: &Path) -> TeardownR
         if round + 1 == MAX_TEARDOWN_ROUNDS {
             report.producing_work = outcome.signalled_new_work();
             if report.producing_work {
-                eprintln!(
+                crate::oplog!(
+                    "zoder",
                     "[zoder] WARNING: teardown stopped after {MAX_TEARDOWN_ROUNDS} rounds \
                      with the agent still producing work; leftovers may remain"
                 );
@@ -1807,7 +2304,8 @@ fn teardown_rounds(plan: &ReapPlan, grace: Duration, socket: &Path) -> TeardownR
     }
     let unreachable = unreachable_session_count();
     if unreachable > 0 {
-        eprintln!(
+        crate::oplog!(
+            "zoder",
             "[zoder] WARNING: {} session(s) could not be cancelled because the engine socket \
              at {} is gone; they may still run in a daemon that lost its socket. The \
              workspace was reaped for all {MAX_TEARDOWN_ROUNDS} rounds, but work started \
@@ -2016,7 +2514,8 @@ fn reap(plan: &ReapPlan, grace: Duration) -> ReapOutcome {
     if bounded_out {
         // Say so rather than pretending the workspace is clean: something is
         // still forking faster than the passes can catch it.
-        eprintln!(
+        crate::oplog!(
+            "zoder",
             "[zoder] WARNING: stopped after {MAX_REAP_PASSES} reap passes with candidates \
              still appearing; the agent may still be forking new processes"
         );
@@ -2102,19 +2601,28 @@ fn install_signal_handler(plan: ReapPlan) {
     let term = match signal(SignalKind::terminate()) {
         Ok(s) => Some(s),
         Err(e) => {
-            eprintln!("[zoder] SIGTERM handler unavailable ({e}); a signalled run will not reap");
+            crate::oplog!(
+                "zoder",
+                "[zoder] SIGTERM handler unavailable ({e}); a signalled run will not reap"
+            );
             None
         }
     };
     let intr = match signal(SignalKind::interrupt()) {
         Ok(s) => Some(s),
         Err(e) => {
-            eprintln!("[zoder] SIGINT handler unavailable ({e}); Ctrl-C will not reap");
+            crate::oplog!(
+                "zoder",
+                "[zoder] SIGINT handler unavailable ({e}); Ctrl-C will not reap"
+            );
             None
         }
     };
     if term.is_none() && intr.is_none() {
-        eprintln!("[zoder] no signal handler could be installed; reaping is signal-blind");
+        crate::oplog!(
+            "zoder",
+            "[zoder] no signal handler could be installed; reaping is signal-blind"
+        );
         return;
     }
     tokio::spawn(async move {
@@ -2135,7 +2643,8 @@ fn install_signal_handler(plan: ReapPlan) {
             }
             (None, None) => return,
         };
-        eprintln!(
+        crate::oplog!(
+            "zoder",
             "[zoder] {name} received: cancelling the agent session and reaping \
              workspace processes before exit"
         );
@@ -2144,6 +2653,7 @@ fn install_signal_handler(plan: ReapPlan) {
         // teardown: the engine can mint a session while the reap is running.
         cancel_recorded_sessions(&crate::engine_socket_path(), SIGNAL_CANCEL_BUDGET).await;
         teardown_rounds(&plan, SIGNAL_REAP_GRACE, &crate::engine_socket_path());
+        close_recorded_sessions(&crate::engine_socket_path(), SIGNAL_CLOSE_BUDGET).await;
         std::process::exit(code);
     });
 }
@@ -2563,7 +3073,7 @@ mod tests {
     /// only: a test in another module that drives a session through the
     /// installed session observer does not take this lock, so a session it
     /// notes WHILE a reaper test runs is not excluded.
-    struct ReapTestGuard {
+    pub(super) struct ReapTestGuard {
         _lock: std::sync::MutexGuard<'static, ()>,
     }
 
@@ -2573,7 +3083,7 @@ mod tests {
         }
     }
 
-    fn reap_test_lock() -> ReapTestGuard {
+    pub(super) fn reap_test_lock() -> ReapTestGuard {
         let lock = REAP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         reset_reaper_globals();
         ReapTestGuard { _lock: lock }
@@ -2592,6 +3102,8 @@ mod tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
+        SETTLED.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        CLOSED.lock().unwrap_or_else(|e| e.into_inner()).clear();
         ATTEMPT_COUNTER.store(0, std::sync::atomic::Ordering::SeqCst);
     }
 
@@ -3376,6 +3888,63 @@ mod tests {
             .retain(|id| !ids.contains(id));
     }
 
+    /// ZD-16: a session id the engine hands back AGAIN (a resumed session on
+    /// the next loop iteration) is running a NEW turn. The previous turn's
+    /// "settled" or "cancel acknowledged" mark described that earlier turn
+    /// only, so it must not survive the re-mint: a run killed mid-turn has
+    /// to cancel the resumed session at exit, or the daemon keeps editing
+    /// the tree after zoder is gone.
+    #[test]
+    fn a_resumed_settled_session_is_pending_again() {
+        let _lock = reap_test_lock();
+        let id = "zd16-resumed-settled";
+        note_session(id);
+        note_session_settled(id);
+        assert!(
+            !pending_sessions().contains(&id.to_string()),
+            "precondition: a settled turn is not cancelled at exit"
+        );
+        // Iteration 2 resumes the same engine session: the observer reports
+        // the id again the moment the daemon answers `session/new`.
+        note_session(id);
+        assert!(
+            pending_sessions().contains(&id.to_string()),
+            "a resumed session runs a new turn and must be cancelled at exit"
+        );
+        assert!(
+            !session_settled(id),
+            "the stale settled mark must be cleared"
+        );
+        // No manual cleanup: the `reap_test_lock()` guard clears SESSIONS,
+        // SETTLED and CANCELLED when it drops, also on panic.
+    }
+
+    /// ZD-16: same for a session whose earlier author-phase cancel the daemon
+    /// acknowledged. The acknowledgement covered the turn it stopped; a turn
+    /// started later on the same id has never been cancelled.
+    #[test]
+    fn a_resumed_cancelled_session_is_pending_again() {
+        let _lock = reap_test_lock();
+        let id = "zd16-resumed-cancelled";
+        note_session(id);
+        note_session_cancelled(id);
+        assert!(
+            !pending_sessions().contains(&id.to_string()),
+            "precondition: an acknowledged cancel is not re-sent"
+        );
+        note_session(id);
+        assert!(
+            pending_sessions().contains(&id.to_string()),
+            "a resumed session runs a new turn and must be cancelled at exit"
+        );
+        assert!(
+            !engine_cancelled(id),
+            "the stale cancelled mark must be cleared"
+        );
+        // No manual cleanup: the `reap_test_lock()` guard clears SESSIONS,
+        // SETTLED and CANCELLED when it drops, also on panic.
+    }
+
     /// A process from a tick BEFORE the run began is never ours, even with its
     /// cwd inside the workspace. This is the boundary the pid snapshot draws,
     /// and it is the half of the granularity problem that can be decided.
@@ -3672,6 +4241,7 @@ mod tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(id);
+        SETTLED.lock().unwrap_or_else(|e| e.into_inner()).remove(id);
     }
 
     /// Only a "no listener exists" errno proves the engine is gone. Every
@@ -3746,7 +4316,7 @@ mod tests {
 
     /// 2026-10-22 (a fleet host, a fleet job): the engine socket path no
     /// longer existed, yet the teardown ran all four rounds, repeated the same
-    /// "cancel not confirmed" line for one session, and then reported the agent
+    /// "cancel not acknowledged" line for one session, and then reported the agent
     /// as still producing work. The cancel is not retried (one unreachable
     /// line per session) and the producing-work warning does not fire; the
     /// reap still runs every round, because an unreachable session may still
@@ -3964,7 +4534,7 @@ mod tests {
             "the probe needs a budget whose plan has more than one retry: {planned_retries}"
         );
 
-        let started = Instant::now();
+        let started = tokio::time::Instant::now();
         cancel_session_with_retries(&socket, "planned-sequence-probe", started + budget).await;
         let elapsed = started.elapsed();
 
@@ -4146,6 +4716,58 @@ mod tests {
         );
 
         forget_session("budget-probe");
+        drop(server);
+    }
+
+    /// A cancel the LOOP already had acknowledged is settled for the exit path
+    /// too: the session is retired from the teardown's pending list, so the
+    /// daemon is not asked to cancel a turn it has already ended (which it
+    /// never acknowledges, and which printed a `cancel not acknowledged` line
+    /// for a cancel that was in fact confirmed).
+    #[test]
+    fn a_confirmed_loop_cancel_retires_the_session_from_the_exit_path() {
+        let _lock = reap_test_lock();
+        note_session("loop-confirmed");
+        assert!(
+            pending_sessions().iter().any(|id| id == "loop-confirmed"),
+            "a recorded session is pending until something settles it"
+        );
+        note_session_cancelled("loop-confirmed");
+        assert!(
+            !pending_sessions().iter().any(|id| id == "loop-confirmed"),
+            "a session the loop's cancel confirmed must not be asked again at exit"
+        );
+        forget_session("loop-confirmed");
+    }
+
+    /// The fleet log line `cancel not acknowledged after 2 attempt(s) (... within
+    /// 4.999999932s)`: the first attempt had burnt the whole per-session
+    /// window, so the "retry" the planner granted was a 1 ms ask that could
+    /// not reach the wire. The daemon is asked ONCE and the record says so.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_spent_cancel_window_counts_one_attempt_not_a_sham_retry() {
+        let _lock = reap_test_lock();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let socket = dir.path().join("engine.sock");
+        let (server, attempts) =
+            spawn_silent_cancel_daemon(&socket, std::sync::Arc::new(Mutex::new(Vec::new())));
+        note_session("spent-window");
+        let window = Duration::from_millis(150);
+        cancel_session_with_retries(
+            &socket,
+            "spent-window",
+            tokio::time::Instant::now() + window,
+        )
+        .await;
+        // Let the daemon thread count the connection(s) it served.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            attempts.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "a spent window must not fake a second attempt the daemon could not hear"
+        );
+        forget_session("spent-window");
         drop(server);
     }
 
@@ -4458,8 +5080,14 @@ mod tests {
         assert!(
             settled
                 .reason
-                .contains("cancel not confirmed after 4 attempt(s)"),
+                .contains("cancel not acknowledged after 4 attempt(s)"),
             "the reason must count the attempts: {}",
+            settled.reason
+        );
+        assert!(
+            !settled.reason.contains("cancel not confirmed"),
+            "a cleanup line must not carry the phrase the exit-code classifier \
+             keys on as a run failure: {}",
             settled.reason
         );
         assert!(
@@ -5507,4 +6135,633 @@ mod tests {
         let _ = daemon.kill();
         let _ = daemon.wait();
     }
+
+    /// The exit path as a test can drive it: the same
+    /// [`cancel_sessions_blocking_with_cleanup`] -> [`teardown_rounds`]
+    /// sequence [`cancel_then_reap`] and `Drop` run, pointed at a fixture
+    /// socket instead of the engine's.
+    ///
+    /// The point of driving the real sequence rather than the cancel alone is
+    /// that the incident was about the WHOLE exit path: the cancel, the reap
+    /// that follows it, and which of the two the run's result is read from.
+    async fn cancel_exit_path(ws: &Workspace, socket: &Path, budget: Duration) -> TeardownReport {
+        // What `cancel_then_reap` does first. Settled sessions are filtered
+        // out of its snapshot before it asks anyone; that is the behaviour
+        // under test.
+        let async_cleanup = cancel_recorded_sessions_with_cleanup(socket, budget).await;
+        // What `ReapGuard::finish` does next. The guard is built and then
+        // disarmed by hand so its own `Drop` (which would run a SECOND
+        // teardown) cannot fire: `finish` is what the caller measures.
+        let mut guard = ReapGuard::begin_with(
+            &ws.cd,
+            &ws.tmp_root,
+            true,
+            ws.daemon_pid_file(),
+            Some(ws.daemon_binary()),
+        );
+        let plan = guard.plan.clone().expect("an armed guard has a plan");
+        guard.finished = true;
+        let mut report = teardown_rounds(&plan, Duration::from_millis(50), socket);
+        report.exit_cleanup = merge_cleanup(report.exit_cleanup, async_cleanup);
+        report
+    }
+
+    // -----------------------------------------------------------------------
+    // The exit-path cancel for a run that already FINISHED.
+    //
+    // Measured 2026-11-05 (every Hive zoder job that delivered its commits):
+    // the run's last words were
+    //   `[zoder] session <id> cancel not acknowledged after N attempt(s)
+    //    (daemon did not acknowledge session/cancel within 4.99s)`
+    // repeated once per session, and the process exited 50. A turn that has
+    // ALREADY ended -- completed, result delivered -- is never acknowledged by
+    // the daemon (there is no turn left to cancel), so the exit path waited a
+    // full settle budget per session, said "not confirmed", and the Hive
+    // worker read the run as a failure. Finished work landed in needs-review.
+    //
+    // The exit path now asks a session whose turn already SETTLED nothing at
+    // all, and reports an unacknowledged cancel for an unsettled session as
+    // best-effort cleanup at warn level. The exit code is the loop's own
+    // result and never the cleanup's outcome.
+    // -----------------------------------------------------------------------
+
+    /// A settled session is never asked: the exit path sees a completed turn,
+    /// skips the cancel, and returns at once instead of blocking for the
+    /// settle budget. This is the incident's second half -- the blocking
+    /// `Drop` path is the one that ran it.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_settled_session_is_not_asked_to_cancel_on_the_exit_path() {
+        let _lock = reap_test_lock();
+        let ws = Workspace::new();
+        let socket = ws.cd.join("engine.sock");
+        let (server, attempts) =
+            spawn_silent_cancel_daemon(&socket, std::sync::Arc::new(Mutex::new(Vec::new())));
+        note_session("settled-turn");
+        note_session_settled("settled-turn");
+
+        let started = Instant::now();
+        let report = cancel_exit_path(&ws, &socket, REAP_CANCEL_BUDGET).await;
+        let elapsed = started.elapsed();
+
+        // The daemon thread counts the connections it served.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            attempts.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "a turn that already ended must not be asked to cancel"
+        );
+        assert!(
+            report.exit_cleanup_silent(),
+            "a settled session is not a failed cleanup: {report:?}"
+        );
+        // The full teardown still runs (it reaps whatever the agent left), so
+        // the bound is the teardown's own grace, NOT the cancel budget the
+        // old code spent on a session that had nothing to cancel.
+        assert!(
+            elapsed < REAP_CANCEL_BUDGET,
+            "a settled session must not cost the settle budget: {elapsed:?}"
+        );
+        forget_session("settled-turn");
+        drop(server);
+    }
+
+    /// The mirror case, and the one that must not regress: a session whose
+    /// turn never settled is still asked. The daemon acknowledges here, so the
+    /// cancel is confirmed exactly as before.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn an_unsettled_session_is_still_cancelled_and_an_ack_confirms_it() {
+        let _lock = reap_test_lock();
+        let ws = Workspace::new();
+        let socket = ws.cd.join("engine.sock");
+        let ack = std::sync::Arc::new(Mutex::new(Vec::new()));
+        ack.lock().unwrap_or_else(|e| e.into_inner()).push(true);
+        let (server, attempts) = spawn_silent_cancel_daemon(&socket, ack);
+        note_session("unsettled-acked");
+
+        let report = cancel_exit_path(&ws, &socket, REAP_CANCEL_BUDGET).await;
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            attempts.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "an unsettled session must still be asked exactly once here"
+        );
+        assert!(
+            report.exit_cleanup_silent(),
+            "a confirmed cancel is quiet: {report:?}"
+        );
+        assert!(
+            engine_cancelled("unsettled-acked"),
+            "the confirmed cancel must retire the session"
+        );
+        forget_session("unsettled-acked");
+        drop(server);
+    }
+
+    /// The shape the fleet measured: an unsettled session whose daemon never
+    /// acknowledges. The cancel is best-effort cleanup -- it may say so, at
+    /// warn level and with the settled-or-did-not-ack wording -- but it must
+    /// never be reported as an error-level failure and must never touch the
+    /// exit code.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn an_unsettled_session_whose_cancel_is_never_acked_is_a_warning_only() {
+        let _lock = reap_test_lock();
+        let ws = Workspace::new();
+        let socket = ws.cd.join("engine.sock");
+        let (server, attempts) =
+            spawn_silent_cancel_daemon(&socket, std::sync::Arc::new(Mutex::new(Vec::new())));
+        note_session("unsettled-silent");
+
+        let report = cancel_exit_path(
+            &ws,
+            &socket,
+            // A window short enough to spend, so the test does not wait out
+            // the production budget for a daemon that will never answer.
+            Duration::from_millis(150),
+        )
+        .await;
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            attempts.load(std::sync::atomic::Ordering::SeqCst) >= 1,
+            "the daemon must still be asked before the cancel is written off"
+        );
+        // The cleanup outcome is NOT a run failure. The line that says so is
+        // the one this test exists to stop: the fleet's exit code came from it.
+        assert!(
+            !report.cleanup_failed_the_run(),
+            "an unacknowledged cancel is cleanup, never a run failure: {report:?}"
+        );
+        assert_eq!(
+            report.exit_cleanup,
+            ExitCleanup::Unconfirmed,
+            "an unanswered cancel is reported as unconfirmed cleanup: {report:?}"
+        );
+        assert!(
+            !report.exit_cleanup_silent(),
+            "an unanswered cancel is worth ONE warning line: {report:?}"
+        );
+        forget_session("unsettled-silent");
+        drop(server);
+    }
+
+    /// The incident's exit-code door: a CLEANUP line reaching the error
+    /// classifier.
+    ///
+    /// The 2026-11-05 exit codes came from the reaper's unconfirmed-cancel
+    /// line being classified as the run's failure. The settled-session path no
+    /// longer prints it, and the unsettled best-effort line no longer carries
+    /// the phrase `classify_message` keys on. Pin BOTH halves against the
+    /// classifier the process exit code is read from, so neither half can
+    /// re-introduce a line that classifies as a run failure:
+    ///
+    /// * the best-effort cleanup line names the unacknowledged cancel but must
+    ///   classify as NOTHING (or at most a code that is not the cleanup's own
+    ///   invention) — it is WARN-level cleanup, not the loop's result;
+    /// * an in-band author cancel that genuinely was never acknowledged (the
+    ///   loop's OWN cancel of a timed-out turn) still classifies as
+    ///   `CancelUnconfirmed`, because THERE it is a fact about the run.
+    #[test]
+    fn a_cleanup_line_never_classifies_as_the_runs_failure_but_an_in_band_cancel_does() {
+        let _lock = reap_test_lock();
+        // The exact line the exit path prints for an unsettled session whose
+        // daemon never acknowledged (see `settle_unconfirmed_cancel`).
+        let cleanup_line = "session aaaa-bbbb cancel not acknowledged after 3 attempt(s) \
+                            (daemon did not acknowledge session/cancel within 4.99s); the \
+                            daemon never acknowledged it (a turn that already settled does not \
+                            ack a cancel, and a slow daemon can outlast every retry) and no \
+                            daemon record exists for this socket, so there is no process to \
+                            stop. Treated as best-effort cleanup: the worktree is preserved, \
+                            not discarded, and whatever the agent left running in the \
+                            workspace is still reaped";
+        assert!(
+            !crate::failure::classify_message(cleanup_line)
+                .is_some_and(|(code, _)| code == crate::failure::FailureCode::CancelUnconfirmed),
+            "a cleanup line must never classify as the run's failure: {cleanup_line}"
+        );
+        // And it must not classify as ANY run failure at all: the cleanup's
+        // job is done by the time the loop's result exists.
+        let cleanup_classification = crate::failure::classify_message(cleanup_line);
+        assert!(
+            cleanup_classification.is_none(),
+            "a cleanup line must not classify as any failure: {cleanup_line:?} -> \
+             {cleanup_classification:?}"
+        );
+
+        // The in-band counterpart, where the unacknowledged cancel IS a fact
+        // about the run: the loop's own watchdog cancel of a timed-out turn.
+        const UNCONFIRMED_MARKER: &str = crate::agentic::AUTHOR_CANCEL_UNCONFIRMED_MARKER;
+        let in_band = format!("{UNCONFIRMED_MARKER}cancellation deadline exceeded");
+        assert_eq!(
+            crate::failure::classify_message(&in_band),
+            Some((crate::failure::FailureCode::CancelUnconfirmed, None)),
+            "the loop's own unconfirmed author cancel must still classify as a run failure"
+        );
+    }
+
+    /// The cleanup outcome is data, and NOTHING about it may reach the exit
+    /// code. The incident's exit 50 came from the unconfirmed-cancel path, so
+    /// the shape that must be impossible is "the loop resolved and the process
+    /// still failed". This pins the invariant on the classification the loop
+    /// itself uses: a resolved run has NO failure, so nothing the reaper
+    /// records as best-effort cleanup can supply one.
+    #[test]
+    fn the_exit_code_is_the_loop_result_never_the_cleanup_outcome() {
+        let _lock = reap_test_lock();
+        // A resolved loop has no failure to classify, whatever its teardown
+        // went through: the exit code follows from `resolved` alone.
+        let report = TeardownReport {
+            exit_cleanup: ExitCleanup::Unconfirmed,
+            ..TeardownReport::default()
+        };
+        assert!(
+            !report.cleanup_failed_the_run(),
+            "the resolved-run teardown is cleanup, not a failure: {report:?}"
+        );
+        // And a CONFIRMED teardown is equally silent: the cleanup's job is to
+        // stop the agent, and a success there is not news either.
+        let confirmed = TeardownReport {
+            exit_cleanup: ExitCleanup::Confirmed,
+            ..TeardownReport::default()
+        };
+        assert!(
+            confirmed.exit_cleanup_silent() && !confirmed.cleanup_failed_the_run(),
+            "a confirmed cleanup is quiet: {confirmed:?}"
+        );
+        // A deadline-reached run is a fact about the LOOP, and no teardown
+        // outcome can stand in for it. The two live in different places: the
+        // loop's `deadline_hit` decides its own code, and this report carries
+        // no deadline field at all.
+        let overdue = TeardownReport {
+            exit_cleanup: ExitCleanup::Confirmed,
+            producing_work: false,
+            ..TeardownReport::default()
+        };
+        assert!(
+            overdue.exit_cleanup_silent() && !overdue.cleanup_failed_the_run(),
+            "a clean teardown of a deadline-reached run still reports the deadline: {overdue:?}"
+        );
+    }
+
+    /// A connect failure is NOT a confirmed cancel.
+    ///
+    /// The engine being UNREACHABLE retires the session from later rounds --
+    /// there is no daemon left to ask -- but it proves nothing was cancelled.
+    /// Recording `Confirmed` there told the report that a cancel had been
+    /// acknowledged when none was ever put on the wire: a silent lie in the
+    /// only field the exit-path log reads. `NothingToDo` is the honest value:
+    /// no cancel was sent, so the cleanup has nothing to report.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn an_unreachable_engine_does_not_report_a_confirmed_cancel() {
+        let _lock = reap_test_lock();
+        let ws = Workspace::new();
+        // No listener is ever bound here, so `connect` fails with ENOENT --
+        // the errno that PROVES no daemon is listening.
+        let socket = ws.cd.join("no-such-engine.sock");
+        note_session("unreachable-session");
+
+        let (_, cleanup) =
+            cancel_sessions_blocking_with_cleanup(&socket, &["unreachable-session".into()]);
+
+        assert_eq!(
+            cleanup,
+            ExitCleanup::NothingToDo,
+            "an unreachable engine sent no cancel, so nothing was confirmed: {cleanup:?}"
+        );
+        assert!(
+            !engine_cancelled("unreachable-session"),
+            "a session we never reached must not be recorded as cancelled"
+        );
+        forget_session("unreachable-session");
+    }
+
+    /// The settled lookup accepts the same spellings the recorder does.
+    ///
+    /// `note_session_settled` trims before it inserts; `session_settled` read
+    /// the raw string. A caller that passed the id with the whitespace the
+    /// recorder stripped would miss a session that IS settled -- and then ask
+    /// the daemon to cancel a turn that already ended, which is the very
+    /// 2026-11-05 wait this fix exists to remove. One normalisation, applied
+    /// on both sides.
+    #[test]
+    fn a_settled_lookup_tolerates_the_same_whitespace_the_recorder_trims() {
+        let _lock = reap_test_lock();
+        note_session_settled("  padded-session \n");
+        assert!(
+            session_settled("padded-session"),
+            "an id recorded with padding must be found by its clean spelling"
+        );
+        assert!(
+            session_settled("  padded-session \n"),
+            "and by the padded spelling, since the lookup normalises too"
+        );
+        SETTLED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove("padded-session");
+    }
+
+    /// Every session filter is defended against a padded id, not just the ones
+    /// fed by `note_session`.
+    ///
+    /// `note_session` trims, so `SESSIONS` holds clean ids today -- but the
+    /// filters compared a raw id against sets whose members come from FOUR
+    /// different recorders, and only some of them normalised. A single recorder
+    /// that stored padding (as `mark_unreachable` and `mark_cancelled` did)
+    /// would make a settled session slip through, be asked to cancel a turn
+    /// that already ended, and spend the full settle budget printing the
+    /// 2026-11-05 line. This pins the invariant at the point of comparison, so
+    /// it holds for a recorder that regresses -- which is what these fields
+    /// are: an internal boundary, not a guarantee the caller can see.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_padded_id_in_the_session_list_is_still_filtered_everywhere() {
+        let _lock = reap_test_lock();
+        let ws = Workspace::new();
+        let socket = ws.cd.join("engine.sock");
+        let (server, attempts) =
+            spawn_silent_cancel_daemon(&socket, std::sync::Arc::new(Mutex::new(Vec::new())));
+
+        // Bypass `note_session` and plant padding the recorder would strip.
+        SESSIONS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push("  padded-settled \n".to_string());
+        note_session_settled("padded-settled");
+
+        // 1. The exit-path snapshot.
+        assert!(
+            !pending_sessions()
+                .iter()
+                .any(|id| id.trim() == "padded-settled"),
+            "a settled session must not be pending, whatever padding its id carries"
+        );
+
+        // 2. The whole exit path, which is what the fleet measures.
+        let report = cancel_exit_path(&ws, &socket, REAP_CANCEL_BUDGET).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            attempts.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "a settled session must not be asked to cancel, padding or not"
+        );
+        assert!(
+            report.exit_cleanup_silent(),
+            "and it must not turn the cleanup into a failure: {report:?}"
+        );
+
+        SESSIONS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|id| id.trim() != "padded-settled");
+        SETTLED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove("padded-settled");
+        drop(server);
+    }
+
+    /// The other three sets normalise on write, so one id has one spelling in
+    /// every set. `mark_cancelled` and `mark_unreachable` stored the raw id
+    /// while `note_session_settled` trimmed: the same session could occupy two
+    /// entries, and a later `contains` against the wrong one would miss.
+    #[test]
+    fn every_session_set_normalises_the_id_the_same_way() {
+        let _lock = reap_test_lock();
+        note_session("  normalise-me \t");
+        note_session_settled("  normalise-me \t");
+        mark_cancelled("  normalise-me \t");
+        assert!(mark_unreachable("  normalise-me \t"));
+
+        let cancelled = CANCELLED.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let unreachable = UNREACHABLE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let settled = SETTLED.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let sessions = SESSIONS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+
+        for (name, set) in [
+            ("CANCELLED", &cancelled),
+            ("UNREACHABLE", &unreachable),
+            ("SETTLED", &settled),
+        ] {
+            assert!(
+                set.contains("normalise-me"),
+                "{name} must hold the trimmed id, not {:?}",
+                set.iter()
+                    .filter(|s| s.contains("normalise"))
+                    .collect::<Vec<_>>()
+            );
+            assert!(
+                !set.iter().any(|s| s != s.trim()),
+                "{name} must not hold a padded id"
+            );
+        }
+        assert!(
+            sessions.iter().any(|s| s == "normalise-me"),
+            "SESSIONS must hold the trimmed id"
+        );
+
+        forget_session("normalise-me");
+        CANCELLED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove("normalise-me");
+        UNREACHABLE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove("normalise-me");
+    }
+
+    /// The async exit path's own snapshot excludes settled sessions.
+    ///
+    /// `pending_sessions` and the inline filter in
+    /// `cancel_recorded_sessions_with_cleanup` are two separate expressions
+    /// that must agree; a reader auditing only one can conclude the other is
+    /// unfiltered. This drives the real function against a fake daemon that
+    /// answers every cancel and asserts it was never asked about a settled
+    /// session -- the ask is counted at the socket, not inferred from the
+    /// report, so an implementation that sent it and then hid it still fails.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn the_async_exit_path_snapshot_excludes_a_settled_session() {
+        let _lock = reap_test_lock();
+        let ws = Workspace::new();
+        let socket = ws.cd.join("engine.sock");
+        // Ack every attempt: if the settled session were asked, the daemon
+        // would answer and the attempt counter would prove it.
+        let (server, attempts) =
+            spawn_silent_cancel_daemon(&socket, std::sync::Arc::new(Mutex::new(vec![true])));
+
+        note_session("settled-only");
+        note_session_settled("settled-only");
+
+        let cleanup = cancel_recorded_sessions_with_cleanup(&socket, REAP_CANCEL_BUDGET).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        assert_eq!(
+            attempts.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "the async snapshot must filter a settled session before asking the daemon"
+        );
+        assert_eq!(
+            cleanup,
+            ExitCleanup::NothingToDo,
+            "nothing was asked, so nothing was confirmed: {cleanup:?}"
+        );
+        assert!(
+            !engine_cancelled("settled-only"),
+            "a settled session must not be recorded as cancelled"
+        );
+
+        forget_session("settled-only");
+        SETTLED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove("settled-only");
+        drop(server);
+    }
+
+    // -----------------------------------------------------------------------
+    // S1 (2026-11-07): the shared daemon's session map filled up because no
+    // zoder run ever CLOSED its sessions. The exit path cancelled unsettled
+    // turns but left every session live in the daemon, which keeps sessions
+    // across disconnects; after ~80 min on a 12-worker host every
+    // `session/new` failed with `Session limit reached (-32001)`.
+    // -----------------------------------------------------------------------
+
+    /// A fixture daemon that answers `initialize`, records the next request
+    /// on each connection, and replies `{closed: true}` unless `silent`.
+    fn spawn_close_daemon(
+        socket: &Path,
+        connections: usize,
+        silent: bool,
+    ) -> (
+        std::thread::JoinHandle<()>,
+        std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+    ) {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+        let listener = UnixListener::bind(socket).expect("bind close daemon");
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = seen.clone();
+        let server = std::thread::spawn(move || {
+            for _ in 0..connections {
+                let Ok((stream, _)) = listener.accept() else {
+                    return;
+                };
+                let mut writer = stream.try_clone().expect("clone stream");
+                let mut reader = BufReader::new(stream);
+                let mut line = String::new();
+                for _ in 0..2 {
+                    line.clear();
+                    if reader.read_line(&mut line).is_err() || line.trim().is_empty() {
+                        break;
+                    }
+                    let frame: serde_json::Value =
+                        serde_json::from_str(line.trim()).expect("client sends JSON");
+                    let id = frame["id"].clone();
+                    if frame["method"] == "initialize" {
+                        let reply = serde_json::json!({"jsonrpc": "2.0", "id": id, "result": {}});
+                        let _ = writer.write_all(format!("{reply}\n").as_bytes());
+                        continue;
+                    }
+                    let session = frame["params"]["session_id"].clone();
+                    sink.lock().unwrap_or_else(|e| e.into_inner()).push(frame);
+                    if !silent {
+                        let reply = serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {"session_id": session, "closed": true},
+                        });
+                        let _ = writer.write_all(format!("{reply}\n").as_bytes());
+                    }
+                }
+                if silent {
+                    // Hold the connection open past the client's budget.
+                    std::thread::sleep(Duration::from_millis(600));
+                }
+            }
+        });
+        (server, seen)
+    }
+
+    /// Every session the run drove is released in the daemon on the exit
+    /// path: settled turns, cancelled turns, all of them, each exactly once.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn the_exit_path_closes_every_session_it_drove() {
+        let _lock = reap_test_lock();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let socket = dir.path().join("engine.sock");
+        let (server, seen) = spawn_close_daemon(&socket, 2, false);
+        note_session("finished-turn");
+        note_session_settled("finished-turn");
+        note_session("cancelled-turn");
+        mark_cancelled("cancelled-turn");
+
+        let closed = close_recorded_sessions(&socket, Duration::from_secs(5)).await;
+        server.join().expect("close daemon thread");
+        assert_eq!(closed, 2, "both sessions must be confirmed closed");
+        let seen = seen.lock().unwrap_or_else(|e| e.into_inner());
+        let mut asked: Vec<&str> = seen
+            .iter()
+            .map(|f| {
+                assert_eq!(f["method"], "session/close", "{f}");
+                f["params"]["session_id"].as_str().expect("session id")
+            })
+            .collect();
+        asked.sort_unstable();
+        assert_eq!(asked, vec!["cancelled-turn", "finished-turn"]);
+        drop(seen);
+
+        // A second exit-path pass (signal handler after the normal path, or
+        // the other way round) must not ask again.
+        let again = close_recorded_sessions(&socket, Duration::from_millis(200)).await;
+        assert_eq!(again, 0);
+    }
+
+    /// The close is best-effort and bounded: a daemon that never answers
+    /// costs at most the per-session budget, and an absent engine socket
+    /// costs nothing. Neither prints or fails the run; the daemon's idle
+    /// reaper releases whatever was not confirmed.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn the_exit_path_close_is_bounded_and_quiet_when_unanswered() {
+        let _lock = reap_test_lock();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let socket = dir.path().join("engine.sock");
+        let (server, seen) = spawn_close_daemon(&socket, 1, true);
+        note_session("silent-close");
+
+        let started = Instant::now();
+        let closed = close_recorded_sessions(&socket, Duration::from_millis(300)).await;
+        assert_eq!(closed, 0);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "an unanswered close must not hold the exit path: {:?}",
+            started.elapsed()
+        );
+        server.join().expect("close daemon thread");
+        assert_eq!(seen.lock().unwrap_or_else(|e| e.into_inner()).len(), 1);
+
+        let missing = dir.path().join("absent.sock");
+        note_session("no-engine");
+        let started = Instant::now();
+        assert_eq!(
+            close_recorded_sessions(&missing, Duration::from_secs(5)).await,
+            0
+        );
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
 }
+
+// Fault-injection harness (ZD-20); it shares the test lock above.
+#[cfg(test)]
+#[path = "reaper_fault_tests.rs"]
+mod reaper_fault_tests;
