@@ -123,18 +123,20 @@ fn concurrent_writers_never_interleave_a_partial_line() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("ledger.jsonl");
     let led = Ledger::new(&path);
+    let led_ref = &led;
     std::thread::scope(|s| {
         for t in 0..8 {
-            s.spawn(|| {
+            s.spawn(move || {
                 for j in 0..25 {
-                    led.record(&entry(
-                        "2026-01-10 10:00:00",
-                        &format!("t{t}/m{j}"),
-                        0.01,
-                        1,
-                        1,
-                    ))
-                    .unwrap();
+                    led_ref
+                        .record(&entry(
+                            "2026-01-10 10:00:00",
+                            &format!("t{t}/m{j}"),
+                            0.01,
+                            1,
+                            1,
+                        ))
+                        .unwrap();
                 }
             });
         }
@@ -160,8 +162,16 @@ fn corrupt_line_is_reported_once_and_skipped() {
         ),
     )
     .unwrap();
-    led.record(&entry("2026-01-10 11:00:00", "b", 2.0, 1, 1))
-        .unwrap();
+    // Record the second entry by appending its serialized line directly:
+    // Ledger::record fails closed (strict) when the file already holds a
+    // malformed row, so recording through the API after corruption would
+    // (correctly) error here. The lenient read path is what this test pins.
+    let second = serde_json::to_string(&entry("2026-01-10 11:00:00", "b", 2.0, 1, 1)).unwrap();
+    std::fs::write(
+        &path,
+        format!("{}{}\n", std::fs::read_to_string(&path).unwrap(), second),
+    )
+    .unwrap();
     let mut reports: Vec<(usize, String)> = Vec::new();
     let entries = led
         .entries_observed(|line_no, raw| reports.push((line_no, raw.to_string())))
@@ -187,8 +197,14 @@ fn totals_equal_the_sum_of_intact_entries() {
         ),
     )
     .unwrap();
-    led.record(&entry("2026-01-10 11:00:00", "b", 2.50, 1, 1))
-        .unwrap();
+    // Same fail-closed note as above: append the third entry directly so
+    // the lenient reader (not the strict writer) is what gets exercised.
+    let third = serde_json::to_string(&entry("2026-01-10 11:00:00", "b", 2.50, 1, 1)).unwrap();
+    std::fs::write(
+        &path,
+        format!("{}{}\n", std::fs::read_to_string(&path).unwrap(), third),
+    )
+    .unwrap();
     let raw = std::fs::read(&path).unwrap();
     let mut joined = raw;
     joined.extend_from_slice(br#"{"ts_utc":"2026-01-10T12:00"#);

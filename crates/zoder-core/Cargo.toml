@@ -35,6 +35,7 @@ wiremock.workspace = true
 # Shared env lock / env guard / isolated home for hermetic tests.
 zoder-test-support = { path = "../test-support" }
 tempfile.workspace = true
+serde_json.workspace = true
 tokio = { workspace = true, features = ["rt", "macros"] }
 
 # Integration test targets under tests/ are gated behind the
