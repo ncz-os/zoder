@@ -129,8 +129,7 @@ pub const MCP_PROTOCOL_VERSION: &str = "2025-06-18";
 
 /// Every MCP protocol version whose behaviour the server really implements,
 /// in ascending (oldest-first) order.
-pub const MCP_SUPPORTED_PROTOCOL_VERSIONS: &[&str] =
-    &["2024-11-05", "2025-03-26", "2025-06-18"];
+pub const MCP_SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2024-11-05", "2025-03-26", "2025-06-18"];
 
 /// Negotiate the protocol version for an `initialize` request.
 ///
@@ -719,7 +718,17 @@ fn dispatch_request(
                                 ("sops/runs", serde_json::json!({"sop": arguments.sop_name}))
                             }
                         }
-                        _ => unreachable!(),
+                        // The outer match lists every SOP tool, so this arm is
+                        // only reached if a tool is registered without a
+                        // builder above. Answer with an error and keep serving
+                        // rather than panicking.
+                        unknown => {
+                            return RpcMessage::error_response(
+                                id.clone(),
+                                -32601,
+                                &format!("unhandled SOP method: {unknown}"),
+                            )
+                        }
                     };
 
                     match ctx.sop_call(method, rpc_params) {
@@ -1123,6 +1132,47 @@ mod tests {
             text.to_lowercase().contains("daemon"),
             "tool error text should tell how to fix it; got: {text}"
         );
+    }
+
+    /// An SOP method that has no value builder must answer with a JSON-RPC
+    /// error (`-32601`) and the server must keep serving: a following valid
+    /// request in the same session is still answered.
+    #[test]
+    fn unhandled_sop_method_gets_error_and_server_keeps_serving() {
+        let ctx = RoutingContext::load_with_fixture();
+        let tools = tools_list();
+
+        // `sop_unknown` passes the outer `SOP_*` match (it is one of the four
+        // SOP tool constants) but reaches no builder arm inside.
+        let bad_params = serde_json::json!({"name": "sop_unknown", "arguments": {}});
+        let bad = dispatch_request(
+            "tools/call",
+            &Some(bad_params),
+            &Value::Number(31.into()),
+            Some(&ctx),
+            &tools,
+        );
+        assert_eq!(
+            bad["error"]["code"], -32601,
+            "an unhandled SOP method must be a method-not-found error; got: {bad}"
+        );
+        assert!(
+            bad["error"]["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("sop_unknown"),
+            "the error must name the offending method: {bad}"
+        );
+        assert_eq!(bad["id"], 31);
+        assert!(bad.get("result").is_none(), "no result on a protocol error");
+
+        // The very next request in the same session must still be answered.
+        let ping = dispatch_request("ping", &None, &Value::Number(32.into()), Some(&ctx), &tools);
+        assert!(
+            ping.get("error").is_none(),
+            "the server must keep serving after an error response: {ping}"
+        );
+        assert_eq!(ping["id"], 32);
     }
 
     #[test]

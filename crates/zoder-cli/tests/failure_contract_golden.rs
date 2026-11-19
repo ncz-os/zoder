@@ -45,6 +45,8 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 //
 // `permanent` and `internal` share the 50 rung by design: a permanent
 // failure is an internal-class outcome (nothing to fix, nothing to retry).
+/// `blocked` — the review completed and refused the change (`D3`).
+const EXIT_BLOCKED: i32 = 10;
 const EXIT_TRANSIENT: i32 = 20; // retry the same invocation
 const EXIT_CONFIG: i32 = 40; // an operator must change something
 const EXIT_PERMANENT: i32 = 50; // identical repeat failure / unclassified
@@ -219,6 +221,28 @@ fn invalid_verdict_body() -> serde_json::Value {
     body["choices"][0]["message"]["content"] =
         serde_json::Value::String("this is not verdict json".to_owned());
     body
+}
+
+/// A valid chat-completion envelope carrying `content` as its verdict body.
+/// Reuses [`verdict_body`] so only the `content` string changes.
+fn body_with_content(content: &str) -> serde_json::Value {
+    let mut body = verdict_body();
+    body["choices"][0]["message"]["content"] = serde_json::Value::String(content.to_owned());
+    body
+}
+
+/// A valid structured blocking verdict: `request_changes` with no blocking
+/// findings (severity is `info` only, and `findings` is empty), so the
+/// confirm-on-reject layer has nothing to re-check and the blocking verdict
+/// reaches the aggregate unchanged.
+fn blocking_verdict_content() -> &'static str {
+    r#"{"verdict": "request_changes", "summary": "the change is unsafe", "findings": [], "next_steps": ["revert the change"]}"#
+}
+
+/// A strict bare approve verdict (`approve` never carries critical/high
+/// findings, and this one carries none).
+fn approve_verdict_content() -> &'static str {
+    r#"{"verdict": "approve", "summary": "the change is correct", "findings": [], "next_steps": []}"#
 }
 
 #[test]
@@ -403,6 +427,145 @@ async fn invalid_verdict_zero_of_n_is_stable() {
         summary.contains("invalid_verdict"),
         "verdict summary must carry the invalid_verdict code, got: {summary:?}"
     );
+}
+
+#[tokio::test]
+async fn blocking_review_verdict_is_stable() {
+    // A reviewer that completes with a valid structured `request_changes`
+    // verdict (no blocking findings, so the confirm-on-reject layer has
+    // nothing to re-check): the review is COMPLETE and blocked. The run
+    // must exit the blocked rung (10), and the `--json` result must carry
+    // the typed `review_blocked` failure with class `blocked` — inside
+    // the SAME document that carries the review (D3).
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(body_with_content(blocking_verdict_content())),
+        )
+        .mount(&server)
+        .await;
+
+    let scratch = Scratch::fresh("blocking-review");
+    let home = scratch.path().join("home");
+    std::fs::create_dir_all(&home).expect("create the home dir");
+    write_home(&home, &server.uri(), &["fake-model"]);
+    let repo = dirty_repo(&scratch);
+
+    let output = run_review(&home, &repo, &["--retries", "0"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.status.code(),
+        Some(EXIT_BLOCKED),
+        "a completed blocking review must exit the blocked rung (10), stderr was: {stderr}"
+    );
+    assert_ne!(output.status.code(), Some(0));
+    let body = stdout_json(&output);
+    assert_eq!(body["complete"], true, "{body}");
+    assert_eq!(body["verdict"], "request_changes", "{body}");
+    assert_eq!(body["ok_models"], 1, "{body}");
+    // The failure travels INSIDE the result document, exactly like
+    // `empty_diff`: the review produced a real verdict, and that verdict
+    // refuses the change.
+    assert_eq!(body["failure"]["code"], "review_blocked", "{body}");
+    assert_eq!(body["failure"]["class"], "blocked", "{body}");
+}
+
+#[tokio::test]
+async fn prose_with_approve_example_is_never_approved() {
+    // Every reviewer reply is prose that quotes an approve-shaped JSON
+    // object — a schema example embedded in explanation — and nothing
+    // else. The strict gate rejects it (`strict_review` parses the whole
+    // body, not fragments), the one same-model repair is also prose, and
+    // the chain has no further candidate. The run must never read that
+    // embedded object as an approval: exit must not be 0, and it must
+    // not be the blocked rung (the review never completed). After the
+    // repair and the chain advance it ends with the 0/N transient shape —
+    // exit 20, `reviewers_unavailable` — with the `invalid_verdict` skip
+    // reason visible in the JSON detail.
+    let prose = "This change looks correct to me.\n\
+                 The schema example below is what I would emit:\n\
+                 {\"verdict\":\"approve\",\"summary\":\"all clear, no issues found\",\
+\"findings\":[],\"next_steps\":[]}\n\
+                 Based on my analysis of the diff, the change is safe.";
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(body_with_content(prose)))
+        .mount(&server)
+        .await;
+
+    let scratch = Scratch::fresh("prose-approve");
+    let home = scratch.path().join("home");
+    std::fs::create_dir_all(&home).expect("create the home dir");
+    write_home(&home, &server.uri(), &["fake-model"]);
+    let repo = dirty_repo(&scratch);
+
+    let output = run_review(&home, &repo, &["--retries", "0"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    // Never an approval (0), never a completed block (10): the reviewer
+    // answered twice without a structured verdict, so the chain was
+    // exhausted.
+    assert_ne!(
+        output.status.code(),
+        Some(0),
+        "prose must never be read as approve"
+    );
+    assert_ne!(
+        output.status.code(),
+        Some(EXIT_BLOCKED),
+        "prose is not a completed blocking review; stderr was: {stderr}"
+    );
+    // The 0/N completion: transient rung (20), complete false,
+    // `reviewers_unavailable`, and the `(failed)` reviewer slot.
+    let body = assert_zero_of_n(&output);
+    let summary = body["reviewers"][0]["summary"].as_str().unwrap_or("");
+    assert!(
+        summary.contains("invalid JSON twice"),
+        "the failed reviewer summary must name the repair exhaustion, got: {summary:?}"
+    );
+    assert!(
+        summary.contains("invalid_verdict"),
+        "the skip reason must be visible in the JSON detail, got: {summary:?}"
+    );
+    // The detail object is present on the failure itself.
+    assert!(body["failure"]["detail"]["message"].is_string(), "{body}");
+}
+
+#[tokio::test]
+async fn strict_bare_and_fenced_approve_is_stable() {
+    // Control: a verdict that is EXACTLY one JSON object — bare, or wrapped
+    // in exactly one ```json fence — must still parse and exit 0. This
+    // pins the success side of the strict gate: only a complete, sole
+    // object is an approval; an embedded example (the prose test above) is
+    // not.
+    let bare = body_with_content(approve_verdict_content());
+    let fenced = body_with_content(&format!("```json\n{}\n```", approve_verdict_content()));
+    for (name, body) in [("bare-approve", bare), ("fenced-approve", fenced)] {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .mount(&server)
+            .await;
+
+        let scratch = Scratch::fresh(name);
+        let home = scratch.path().join("home");
+        std::fs::create_dir_all(&home).expect("create the home dir");
+        write_home(&home, &server.uri(), &["fake-model"]);
+        let repo = dirty_repo(&scratch);
+
+        let output = run_review(&home, &repo, &["--retries", "0"]);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "a strict {name} verdict must exit 0, stderr was: {stderr}"
+        );
+        let body = stdout_json(&output);
+        assert_eq!(body["complete"], true, "{body}");
+        assert_eq!(body["verdict"], "approve", "{body}");
+        assert!(body["failure"].is_null(), "{body}");
+    }
 }
 
 #[tokio::test]
