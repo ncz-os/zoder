@@ -34,6 +34,31 @@ fn provider(base_url: &str) -> OpenAiProvider {
     OpenAiProvider::new(&provider_cfg(base_url)).unwrap()
 }
 
+/// A provider whose endpoint is still the host-free unset sentinel has no
+/// reachable endpoint. zoder must refuse to build a client for it rather
+/// than send a request to a name that cannot resolve, and it must not treat
+/// it as a local route.
+#[test]
+fn an_unset_provider_endpoint_is_never_dialed() {
+    let cfg = provider_cfg(zoder_core::config::UNSET_PROVIDER_ENDPOINT);
+    assert!(
+        !cfg.endpoint_is_configured(),
+        "the unset sentinel is not a configured endpoint"
+    );
+    assert!(
+        !cfg.is_local_route(),
+        "an unset endpoint names no host, so it is not a local route"
+    );
+    let Err(err) = OpenAiProvider::new(&cfg) else {
+        panic!("an unset endpoint must never be dialed");
+    };
+    let message = err.to_string();
+    assert!(
+        message.contains("no endpoint configured"),
+        "the operator must be told to set base_url: {message}"
+    );
+}
+
 mod pool_isolation {
     //! The connection-pool regression behind this file's historical ~50%
     //! failure rate at default parallelism.
@@ -115,9 +140,17 @@ mod pool_isolation {
     ///
     /// A keep-alive server is called from two sequential runtimes on one base
     /// URL. Runtime A's connection is idle in the pool when A dies. With a
-    /// pool shared across runtimes, B checks that connection out and the call
-    /// fails with `dispatch task is gone`; with a per-runtime pool B dials
-    /// again and the server sees exactly two connections.
+    /// per-runtime pool B dials again and the server sees exactly two
+    /// connections.
+    ///
+    /// This test does NOT on its own prove the keying fix: on the old
+    /// `base_url`-only key it also passes, because `reqwest`'s pool discards
+    /// a connection whose dispatch task has already been dropped rather than
+    /// handing it out, so B simply dials anyway. It is kept as the wire-level
+    /// companion (the server really is dialed twice, so pooling did not start
+    /// leaking across runtimes); [`super::pool_isolation::
+    /// a_finished_runtime_never_hands_its_connections_to_the_next_one`] is the
+    /// test that fails on the old behaviour and is the actual regression pin.
     #[test]
     fn a_second_runtime_dials_instead_of_reusing_a_dead_connection() {
         use std::sync::atomic::{AtomicUsize, Ordering};
