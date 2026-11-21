@@ -5,12 +5,12 @@ call "waits", and the settings recommended for a busy shared build host.
 
 ## Engine hierarchy
 
-zoder's engine is **Zeroclaw**. `zoder exec` and the author turn of
-`zoder loop` run through the Zeroclaw daemon (`zeroclaw daemon`, reached over
-its Unix socket). **goose is an alternative engine only**: it is used when it
-is selected explicitly with `--engine goose`, typically because Zeroclaw is
-broken on that host. zoder never switches to goose by itself. Every default,
-route and fallback in this document assumes Zeroclaw.
+zoder's engine is **ZeroClaw**. `zoder exec` and the author turn of
+`zoder loop` run through the ZeroClaw daemon (`zeroclaw daemon`, reached over
+its Unix socket). An experimental Goose adapter exists in the code
+(`--engine goose`); it is unsupported, and zoder never selects it by itself.
+Every default,
+route and fallback in this document assumes ZeroClaw.
 
 ## What goes through the daemon and what does not
 
@@ -63,8 +63,16 @@ causes:
 
 | window | default (self-hosted route) | default (hosted route) | measured from |
 |---|---|---|---|
-| `first_event` | **600s** | 60s | the start of the turn, until the first SUBSTANTIVE output |
-| `between_events` | **180s** | 60s | the last SUBSTANTIVE output |
+| `first_event` | **600s** | **600s** | the start of the turn, until the first SUBSTANTIVE output |
+| `between_events` | **180s** | **180s** | the last SUBSTANTIVE output |
+
+Both routes carry the **same** pair: the hosted constants
+(`HOSTED_AGENT_IDLE_FIRST_EVENT_S` / `HOSTED_AGENT_IDLE_BETWEEN_EVENTS_S` in
+`crates/acp-client/src/lib.rs`) are aliased to the self-hosted defaults
+(`DEFAULT_AGENT_IDLE_FIRST_EVENT_S` / `DEFAULT_AGENT_IDLE_BETWEEN_EVENTS_S`,
+600s / 180s). A hosted gateway can queue or prefill a request for minutes
+before its first token, so it gets the identical long windows — not a shorter
+pair.
 
 A **substantive** output is a token (a message chunk or a thought chunk) or a
 tool call. Session metadata, usage reports and keepalives are **not**
@@ -176,7 +184,7 @@ point — the fast routes keep failing fast.
 Two things deliberately keep the global budget: provider catalog fetches
 (`list_models`, `zoder refresh`) carry no model, and health probes
 (`zoder probe`) are `max_tokens = 1` liveness pings already bounded by
-`PROBE_PING_TIMEOUT_S` (20s), which a larger per-model budget could not extend.
+`PROBE_PING_TIMEOUT_SECS` (20s), which a larger per-model budget could not extend.
 
 A `request_timeout_s` of `0` is rejected at load — on a vendor overlay /
 `config.json` as a validation error, on an engine profile as a config parse

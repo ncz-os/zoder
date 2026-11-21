@@ -1031,8 +1031,17 @@ mod cap_trip_sets_host_cooldown {
     /// weekly marker expiring at Monday 00:00 UTC. The acceptance shape: a
     /// $0.50 estimate on $4.90 of day spend against a $5 daily cap confirms
     /// with `TrippedCap::Daily` and parks the host only until midnight.
+    ///
+    /// The evaluator is pinned to a Wednesday mid-day instant so the expiry
+    /// assertions stay exact, but the marker is READ back with
+    /// [`crate::host_cooldown::read_cooldown_at`] at the SAME instant: the
+    /// public `read_cooldown` filters against the wall clock, so reading a
+    /// marker written for a pinned past `now` returned `None` once that
+    /// date's midnight passed and the assertion failed on a calendar
+    /// boundary rather than on behaviour.
     #[test]
     fn daily_and_weekly_trips_set_windowed_host_cooldown() {
+        use crate::host_cooldown::read_cooldown_at;
         use chrono::TimeZone;
         let dir = tempfile::tempdir().unwrap();
         let ledger = dir.path().join("ledger.jsonl");
@@ -1055,7 +1064,7 @@ mod cap_trip_sets_host_cooldown {
             BudgetVerdict::Confirm(m) => assert!(m.contains("daily cap"), "got {m:?}"),
             other => panic!("expected the daily cap to trip, got {other:?}"),
         }
-        let marker = read_cooldown(&ledger)
+        let marker = read_cooldown_at(&ledger, now)
             .expect("reading the marker must not fail")
             .expect("a daily cap trip must leave a host cooldown marker beside the ledger");
         assert_eq!(marker.reason, REASON_DAILY_CAP);
@@ -1079,7 +1088,7 @@ mod cap_trip_sets_host_cooldown {
             BudgetVerdict::Confirm(m) => assert!(m.contains("weekly cap"), "got {m:?}"),
             other => panic!("expected the weekly cap to trip, got {other:?}"),
         }
-        let marker = read_cooldown(&ledger)
+        let marker = read_cooldown_at(&ledger, now)
             .expect("reading the marker must not fail")
             .expect("a weekly cap trip must leave a host cooldown marker beside the ledger");
         assert_eq!(marker.reason, REASON_WEEKLY_CAP);

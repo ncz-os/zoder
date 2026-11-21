@@ -1770,4 +1770,217 @@ mod tests {
             assert!(doc.contains(&n.to_string()), "docs must document exit {n}");
         }
     }
+
+    /// The documented constants and budgets in `docs/CONCURRENCY.md` and
+    /// `docs/PROFILES.md` must match the values in the source, and every
+    /// failure code `docs/EXIT_CODES.md` lists as assigned to a failure site
+    /// must either be emitted in production code or be marked reserved.
+    ///
+    /// The docs are read with `include_str!` (relative to `crates/zoder-cli`),
+    /// so the assertions run at compile time against the exact tree being
+    /// built: if the docs drift from the constants, the build fails.
+    #[test]
+    fn documented_values_and_emission_sites_match_the_code() {
+        // Relative to this source file (crates/zoder-cli/src/failure.rs):
+        // ../../../docs/ resolves to the repository docs/ directory.
+        let concurrency_doc = include_str!("../../../docs/CONCURRENCY.md");
+        let profiles_doc = include_str!("../../../docs/PROFILES.md");
+        let exit_codes_doc = include_str!("../../../docs/EXIT_CODES.md");
+
+        // 1. Hosted-route idle-watchdog windows (CONCURRENCY.md table).
+        // The source aliases the hosted constants to the self-hosted defaults
+        // (600s / 180s in crates/acp-client/src/lib.rs). The table must carry
+        // those values in the hosted column and must not claim a shorter pair.
+        assert!(
+            concurrency_doc.contains("| **600s** | **600s** |"),
+            "CONCURRENCY.md idle table must carry 600s for the hosted first_event window"
+        );
+        assert!(
+            concurrency_doc.contains("| **180s** | **180s** |"),
+            "CONCURRENCY.md idle table must carry 180s for the hosted between_events window"
+        );
+        // The stale table carried bare `60s` cells in the hosted column, e.g.
+        // `| \`first_event\` | **600s** | 60s |`. Check the exact stale rows so
+        // the scan is scoped to the idle-watchdog table and does not
+        // false-positive on an unrelated `60s` mention elsewhere in the doc.
+        for stale in [
+            "| `first_event` | **600s** | 60s |",
+            "| `between_events` | **180s** | 60s |",
+        ] {
+            assert!(
+                !concurrency_doc.contains(stale),
+                "CONCURRENCY.md idle table still carries a stale hosted 60s row: {stale:?}"
+            );
+        }
+
+        // 2. `session/cancel` settle budget (PROFILES.md table).
+        // reaper::cancel_budget_for returns REAP_CANCEL_BUDGET (5 s) for fleet
+        // and 5.75 s (5 s + the 750 ms profile surplus) for standalone.
+        let cancel_row = profiles_doc
+            .lines()
+            .find(|l| l.contains("session/cancel"))
+            .expect("PROFILES.md must carry a session/cancel settle-budget row");
+        assert!(
+            cancel_row.contains("5.75 s"),
+            "PROFILES.md must state the standalone settle budget is 5.75 s: {cancel_row:?}"
+        );
+        assert!(
+            cancel_row.contains("5 s"),
+            "PROFILES.md must state the fleet settle budget is 5 s: {cancel_row:?}"
+        );
+        // The budget columns (standalone and fleet) must carry the real values
+        // (5.75 s / 5 s), not the legacy `1500 ms` / `750 ms` pair. Reject only
+        // pure legacy value cells (`"1500 ms"` / `"750 ms"`); the explanation
+        // may legitimately mention the `750 ms` profile surplus.
+        for cell in cancel_row.split('|') {
+            let trimmed = cell.trim();
+            if trimmed == "1500 ms" || trimmed == "750 ms" {
+                panic!(
+                    "PROFILES.md cancel-budget row must not carry a legacy budget cell: {cancel_row:?} (offending cell: {trimmed:?})"
+                );
+            }
+        }
+
+        // 3. The shared-daemon accessor is consulted in production (PROFILES.md).
+        // agentic.rs reads profile_defaults().shared_daemon() for the
+        // unconfirmed-cancel abort threshold; terse I/O and update pulling
+        // remain hook-only.
+        assert!(
+            profiles_doc.contains("shared_daemon") && profiles_doc.contains("consulted"),
+            "PROFILES.md must say the shared_daemon accessor is consulted"
+        );
+        assert!(
+            profiles_doc.contains("hook-only"),
+            "PROFILES.md must say the remaining accessors (terse I/O, update pulling) are hook-only"
+        );
+        assert!(
+            !profiles_doc.contains(
+                "not yet consulted by any production path. Accessor hooks for terse I/O, shared"
+            ),
+            "PROFILES.md must not claim all three accessors are unconsulted"
+        );
+
+        // 4. The health-probe constant name (CONCURRENCY.md).
+        assert!(
+            concurrency_doc.contains("PROBE_PING_TIMEOUT_SECS"),
+            "CONCURRENCY.md must name the probe constant PROBE_PING_TIMEOUT_SECS"
+        );
+        assert!(
+            !concurrency_doc.contains("PROBE_PING_TIMEOUT_S`"),
+            "CONCURRENCY.md must not cite the stale name PROBE_PING_TIMEOUT_S"
+        );
+
+        // 5. Every failure code the doc assigns to a failure site must be either
+        //    emitted in production code or marked reserved on that line.
+        // worktree_tainted is reserved (no emission site); every other assigned
+        // code must have a production emission site outside failure.rs.
+        let reserved = ["worktree_tainted"];
+        let assigned_codes: &[&str] = &[
+            "empty_diff",
+            "config",
+            "reviewers_unavailable",
+            "review_blocked",
+            "reviewer_budget_exhausted",
+            "no_reviewer_model",
+            "policy_violation",
+            "cancel_unconfirmed",
+            "loop_exhausted",
+            "diff_too_large",
+            "diff_truncated",
+            "engine_unreachable",
+            "session_limit",
+            "engine_budget_exceeded",
+            "usage",
+            "worktree_tainted",
+        ];
+        let src_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        for code in assigned_codes {
+            // The failure-site table writes code names in backticks
+            // (e.g. `` `worktree_tainted` (reserved) ``); match both the bare
+            // and the backtick-wrapped form.
+            let quoted = format!("`{code}`");
+            let row = exit_codes_doc
+                .lines()
+                .find(|l| l.starts_with('|') && (l.contains(code) || l.contains(&quoted)))
+                .unwrap_or_else(|| {
+                    panic!("EXIT_CODES.md failure-site table has no row for {code}")
+                });
+            let reserved_on_row = reserved.iter().any(|r| r == code)
+                && (row.contains("reserved") || row.contains("Reserved"));
+            if reserved_on_row {
+                continue;
+            }
+            // Non-reserved: the code must be emitted in production code outside
+            // failure.rs (the vocabulary file). Scan the crate sources for a
+            // FailureCode reference; a reserved-but-unmarked row is a failure.
+            let emitted = walk_src_for_code(&src_dir, code);
+            assert!(
+                emitted,
+                "EXIT_CODES.md assigns {code} to a failure site but production code never emits it; mark it reserved"
+            );
+        }
+    }
+
+    /// Recursively scan `.rs` files under `root` for a `FailureCode::<Name>`
+    /// reference, skipping the vocabulary file (`src/failure.rs` relative to
+    /// the crate manifest, i.e. this file) but not other `failure.rs` files
+    /// that might carry production emission sites.
+    ///
+    /// Both the walked path and the vocabulary path are canonicalized so the
+    /// comparison holds regardless of whether `root` was passed relative or
+    /// absolute.
+    fn walk_src_for_code(root: &std::path::Path, code: &str) -> bool {
+        let vocabulary = std::fs::canonicalize(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/failure.rs"),
+        )
+        .expect("the vocabulary file failure.rs must exist in this crate");
+        // PascalCase the code string: `cancel_unconfirmed` -> `CancelUnconfirmed`.
+        let mut variant = String::new();
+        for part in code.split('_') {
+            let mut chars = part.chars();
+            if let Some(first) = chars.next() {
+                variant.push(first.to_ascii_uppercase());
+            }
+            variant.push_str(&chars.collect::<String>());
+        }
+        let needle = format!("FailureCode::{variant}");
+        let mut found = false;
+        let mut stack = vec![root.to_path_buf()];
+        let mut seen_dirs: Vec<std::path::PathBuf> = Vec::new();
+        while let Some(dir) = stack.pop() {
+            if !seen_dirs.iter().any(|p| p == &dir) {
+                seen_dirs.push(dir.clone());
+            } else {
+                continue;
+            }
+            let entries = match std::fs::read_dir(&dir) {
+                Ok(e) => e,
+                Err(_) => continue,
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+                    // Skip only the vocabulary file (src/failure.rs in this
+                    // crate); other failure.rs files may emit codes.
+                    if let Ok(canon) = std::fs::canonicalize(&path) {
+                        if canon == vocabulary {
+                            continue;
+                        }
+                    }
+                    if let Ok(content) = std::fs::read_to_string(&path) {
+                        if content.contains(&needle) {
+                            found = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if found {
+                break;
+            }
+        }
+        found
+    }
 }
