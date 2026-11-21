@@ -1,7 +1,7 @@
 # PLAN-FB178: zoder daemon socket lifetime and shared-state races (tests only)
 
 ## Files
-- CREATE `crates/zoder-core/tests/socket_lifetime_20261104.rs` (8 tests)
+- CREATE `crates/zoder-core/tests/socket_lifetime_20261104.rs` (9 tests)
 - CREATE `PLAN-FB178.md`
 - No production code, no doc edits (`docs/CONCURRENCY.md` read only).
 
@@ -24,18 +24,26 @@
 2. Bound-but-unresponsive listener → `PossiblyAlive{reason}` with a non-empty
    reason, identity unchanged, file intact. Silence must not mean stale.
 3. Changed identity → `remove_stale_socket(path, Some(bogus))` returns false and
-   the live entry survives; the same call with the true identity does remove, so
-   the guard is not vacuous.
+   the live entry survives; the same call with the true identity does remove a
+   DEAD entry (bind then drop), so the guard is not vacuous without ever
+   unlinking a live listener's name. The live half is test 9.
 4. Missing entry → no panic, and never reported as `Removed` (nothing existed).
 5. Four reader threads reading `entries_readonly` while one writer records 200
-   rows: no reader panics or hangs, no reader sees more rows than were written,
-   and the final read has exactly 200 rows — no write lost to a racing reader.
+   rows: no reader panics or hangs (a racing reader may get the strict
+   reader's torn-line error, which is its documented fail-closed answer), no
+   reader sees more rows than were written, and — with the writer joined and
+   no race pending — the final strict read is `Ok` with exactly 200 rows, so
+   no write was lost.
 6. `chmod 000` parent dir → `PossiblyAlive` from the probe and not-removed from
    the cleanup. Skips honestly when running as root, where mode 000 is inert.
 7. Path of 200 chars → `PossiblyAlive` with a non-empty reason; cleanup never
    reports `Removed` for an unusable path.
 8. Crash-mid-append partial trailing line → `entries()` still returns every
-   complete row.
+   complete row, while `entries_readonly()` fails closed on it (the strict
+   reader's contract).
+9. A listener that accepts connections but never answers the handshake is
+   never removed, even when the caller holds its exact identity: the probe,
+   not the identity check, is what saves a live daemon.
 
 ## Risks / findings
 - **Brief premise not implemented: "a daemon restart between two client calls is

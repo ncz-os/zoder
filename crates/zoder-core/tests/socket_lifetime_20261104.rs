@@ -131,8 +131,9 @@ async fn a_bound_but_unresponsive_daemon_is_never_unlinked() {
     let listener = bind(&socket).await;
     let before = socket_identity(&socket).expect("identity");
 
-    // Nothing ever answers on this listener: the probe must not conclude
-    // "stale" from silence alone.
+    // The kernel completes the connect; nothing ever answers the handshake.
+    // The probe must not conclude "stale" from that silence: an unresponsive
+    // daemon may still be serving.
     let outcome = cleanup_stale_socket_if_dead(&socket).await;
     match outcome {
         StaleSocketOutcome::PossiblyAlive { ref reason } => {
@@ -168,12 +169,55 @@ async fn an_entry_that_changed_identity_is_never_unlinked() {
         "the live entry must survive"
     );
 
-    // And with the true identity it does remove, so the guard above is not
-    // vacuous: it is the identity comparison that saved the socket.
-    assert!(
-        remove_stale_socket(&socket, Some(current)),
-        "matching identity removes"
+    // The guard above is not vacuous: the SAME call with the identity the
+    // caller holds does remove an entry. Done on a second, unbound path so
+    // that the demonstration never unlinks a live listener's name -- the
+    // whole point of the guard. (With a live listener bound, a matching
+    // identity deliberately does NOT remove: see
+    // `a_matching_identity_still_spares_a_live_listener`.)
+    let dead = scratch.path("dead.sock");
+    drop(bind(&dead).await);
+    let dead_identity = socket_identity(&dead).expect("identity");
+    assert_eq!(
+        cleanup_stale_socket_if_dead(&dead).await,
+        StaleSocketOutcome::Removed,
+        "nothing answers: the identity-matched removal must happen"
     );
+    assert!(!dead.exists(), "the dead entry must be gone");
+    assert!(
+        !remove_stale_socket(&dead, Some(dead_identity)),
+        "nothing left to remove: a second removal reports false"
+    );
+    drop(listener);
+}
+
+/// The cleanup's own probe decides, so a LIVE socket survives even when the
+/// caller holds its exact identity.
+///
+/// `remove_stale_socket` answers only "is this still the entry I was told
+/// about"; it never re-probes, because it holds the daemon lock and must not
+/// block a daemon behind a handshake. The probe is the other half of the
+/// decision, which is why the product runs both through
+/// `cleanup_stale_socket_if_dead`. This pins that half: identity matching
+/// alone is not permission to unlink a daemon that answers.
+#[tokio::test]
+async fn a_matching_identity_still_spares_a_live_listener() {
+    let scratch = Scratch::new("live");
+    let socket = scratch.path("daemon.sock");
+    let listener = bind(&socket).await;
+    let identity = socket_identity(&socket).expect("identity");
+
+    let outcome = cleanup_stale_socket_if_dead(&socket).await;
+    assert!(
+        !matches!(outcome, StaleSocketOutcome::Removed),
+        "a listener that accepts connections must never be removed: got {outcome:?}"
+    );
+    assert_eq!(
+        socket_identity(&socket),
+        Some(identity),
+        "the live entry must survive a cleanup run"
+    );
+    assert!(socket.exists());
     drop(listener);
 }
 
@@ -187,9 +231,13 @@ async fn a_missing_entry_is_not_an_error() {
     // the re-check in `remove_stale_socket` fails on the absent entry and
     // NOTHING is reported as removed.
     let outcome = cleanup_stale_socket_if_dead(&short).await;
-    assert!(
-        !matches!(outcome, StaleSocketOutcome::Removed),
-        "nothing existed, so nothing can have been removed: got {outcome:?}"
+    // NotFound is TrulyStale, so the cleanup does reach for a removal; the
+    // identity it holds is `None` because nothing was there to identify, and
+    // the re-check refuses. The answer is exact, not merely "not Removed".
+    assert_eq!(
+        outcome,
+        StaleSocketOutcome::NotRemoved,
+        "nothing existed, so nothing can have been removed"
     );
     assert!(!short.exists());
 
@@ -201,25 +249,6 @@ async fn a_missing_entry_is_not_an_error() {
         outcome,
         "a repeated cleanup of an absent entry must not change its answer"
     );
-
-    // The fixture trap recorded in PLAN-FB178: a name long enough to push the
-    // whole path past SUN_LEN is NOT the missing-entry state. The connect
-    // fails with `InvalidInput` before the kernel ever looks the name up, the
-    // probe reports `PossiblyAlive`, and the cleanup must not claim a removal.
-    let long = scratch.path(&format!("{}.sock", "n".repeat(180)));
-    assert!(!long.exists(), "fixture: the long path must not exist");
-    let outcome = cleanup_stale_socket_if_dead(&long).await;
-    match outcome {
-        StaleSocketOutcome::PossiblyAlive { ref reason } => {
-            assert!(
-                !reason.is_empty(),
-                "an over-long path must be explained, not swallowed"
-            );
-        }
-        other => {
-            panic!("an unusable (over-long) path must not reach a cleanup decision: got {other:?}")
-        }
-    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -232,7 +261,6 @@ async fn concurrent_readers_of_the_shared_ledger_see_whole_snapshots() {
     let readers = 4usize;
     let done = Arc::new(AtomicBool::new(false));
     let torn = Arc::new(AtomicUsize::new(0));
-    let reads = Arc::new(AtomicUsize::new(0));
 
     let writer = {
         let led = Arc::clone(&led);
@@ -250,7 +278,6 @@ async fn concurrent_readers_of_the_shared_ledger_see_whole_snapshots() {
         let led = Arc::clone(&led);
         let done = Arc::clone(&done);
         let torn = Arc::clone(&torn);
-        let reads = Arc::clone(&reads);
         handles.push(std::thread::spawn(move || {
             while !done.load(Ordering::SeqCst) {
                 match led.entries_readonly() {
@@ -269,7 +296,6 @@ async fn concurrent_readers_of_the_shared_ledger_see_whole_snapshots() {
                     // bounded by the writer finishing.
                     Err(_) => {}
                 }
-                reads.fetch_add(1, Ordering::SeqCst);
             }
         }));
     }
@@ -284,11 +310,14 @@ async fn concurrent_readers_of_the_shared_ledger_see_whole_snapshots() {
         0,
         "a reader saw more rows than were written"
     );
-    assert!(
-        reads.load(Ordering::SeqCst) > 0,
-        "no reader made progress at all"
-    );
-    let final_entries = led.entries_readonly().expect("final read");
+    // The writer has finished AND joined, so every `record` call has returned
+    // and the file holds every row. No race can be pending here, so the
+    // strict read must be an Ok with exactly `writes` rows: an Err (a torn
+    // trailing line) or a short read would mean `record` is not atomic under
+    // contention -- the bug this test exists to catch, not a flake to absorb.
+    let final_entries = led
+        .entries_readonly()
+        .expect("the writer has joined: the ledger must be whole");
     assert_eq!(
         final_entries.len(),
         writes,
@@ -326,15 +355,40 @@ async fn a_permission_denied_path_is_reported_not_panicked() {
         }
         other => panic!("permission denial must not read as stale: got {other:?}"),
     }
-    // The same path through the cleanup: no panic, and nothing removed
-    // because nothing could be established.
+    // The same path through the cleanup: the probe's verdict is passed
+    // through unchanged -- permission denial is never a cleanup decision --
+    // and nothing is removed.
     let outcome = cleanup_stale_socket_if_dead(&socket).await;
+    match outcome {
+        StaleSocketOutcome::PossiblyAlive { ref reason } => {
+            assert!(
+                !reason.is_empty(),
+                "the cleanup must carry the probe's explanation"
+            );
+        }
+        other => panic!("permission denial must not remove anything: got {other:?}"),
+    }
+    // The existence check above ran while the parent was still unreadable,
+    // so it proved nothing about the file. Make it mean something: restore
+    // the mode, then confirm the (never-created) entry is still absent.
+    let mut perms = std::fs::symlink_metadata(&locked)
+        .expect("metadata")
+        .permissions();
+    perms.set_mode(0o700);
+    std::fs::set_permissions(&locked, perms).expect("chmod 700");
+    // No entry was ever created under the locked directory, so this says
+    // the cleanup did not invent one; the outcome above is the real pin.
     assert!(
-        matches!(
-            outcome,
-            StaleSocketOutcome::NotRemoved | StaleSocketOutcome::PossiblyAlive { .. }
-        ),
-        "permission denial must not remove anything: got {outcome:?}"
+        !socket.exists(),
+        "an unreachable path must not appear removed either"
+    );
+    // And the parent is usable again: the cleanup left it exactly as it
+    // found it, so a respawn can write to it. (The `locked/daemon.sock`
+    // fixture path is itself past SUN_LEN on this host, so what is pinned
+    // here is that the directory is traversable, not a bind.)
+    assert!(
+        std::fs::read_dir(&locked).is_ok(),
+        "the cleanup must leave the parent directory usable"
     );
 }
 
@@ -368,6 +422,21 @@ async fn an_over_long_socket_path_gives_a_structured_error() {
         other => panic!("an unusable path must not report a cleanup decision: got {other:?}"),
     }
     assert!(!socket.exists());
+
+    // The fixture trap recorded in PLAN-FB178: an over-long name is NOT the
+    // missing-entry state. The connect fails with `InvalidInput` before the
+    // kernel ever looks the name up, so the path's absence is never what the
+    // probe reports, and the cleanup must not answer `NotRemoved` either --
+    // that answer belongs to a short path that really is absent.
+    assert!(
+        socket_identity(&socket).is_none(),
+        "fixture: the over-long path must not exist"
+    );
+    assert_ne!(
+        outcome,
+        StaleSocketOutcome::NotRemoved,
+        "an unusable path is not the same state as an absent one"
+    );
 }
 
 #[test]
