@@ -53,7 +53,7 @@ need to restate them. A standalone install gets the safer default.
 |---|---|---|---|
 | Context levers (`[context]`) | OFF; bigger caps, later compaction, more recent turns kept when enabled | ON with the tuned numbers | Wired: `Config::context_levers_for` inherits `[deployment] mode`, explicit `[context] profile` wins |
 | Fleet job workspaces / runner job id | Off (no runner-assigned id is published) | On | Wired: `agentic.rs` checks `ProfileDefaults::fleet_job_workspaces` |
-| `session/cancel` settle budget | 1500 ms | 750 ms | Wired: `reaper::cancel_budget_for` |
+| `session/cancel` settle budget | 5.75 s (5 s + the 750 ms profile surplus) | 5 s (`REAP_CANCEL_BUDGET`, unchanged) | Wired: `reaper::cancel_budget_for` applies the profile value as a surplus over the legacy 750 ms baseline onto the per-session window (`zoder_core::CANCEL_SETTLE_BUDGET`, 5 s) |
 | Cost backstop default | $50/month suggested for a fresh template | Unset; the fleet's config repository owns fleet caps | Template value; `[budget]` is what the pre-call gate reads |
 | Provider reviewer concurrency | Unlimited (0) | Unlimited unless `ZODER_PROVIDER_CONCURRENCY` is set | Wired: `agentic.rs` reads `ProfileDefaults::provider_concurrency_default` |
 | Secondary reviewer pool | Off | Off | Opt-in via `--reviewer-pool-routes` on both profiles; not profile-controlled |
@@ -62,9 +62,12 @@ The wired fleet optimisations (context optimisation, runner job-id emission,
 the cancel settle budget, provider reviewer concurrency) read their defaults
 from `Config::profile_defaults()` / `ProfileDefaults`, not from hardcoded fleet
 numbers. That keeps the fleet's current behaviour and gives a single-host
-install the conservative side by default. Accessor hooks for terse I/O, shared
-daemon assumption, and fleet update pulling exist in `ProfileDefaults` for
-future use but are not yet consulted by any production path.
+install the conservative side by default. The shared-daemon accessor is
+consulted: `crates/zoder-cli/src/agentic.rs` reads
+`profile_defaults().shared_daemon()` to pick the unconfirmed-cancel abort
+threshold. The accessor hooks for terse I/O and fleet update pulling remain
+hook-only: they exist in `ProfileDefaults` but are not yet consulted by any
+production path.
 
 ## Context inheritance
 

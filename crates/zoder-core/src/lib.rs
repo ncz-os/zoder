@@ -175,7 +175,7 @@ pub use prompt::{
 };
 pub use provider::{
     backoff_delay, request_timeout_s_from_env, retry_after_value, CallTelemetry, ChatRequest,
-    ChatResult, EmptyLengthUsage, ErrKind, Message, OpenAiProvider, ProviderError,
+    ChatResult, ClientKey, EmptyLengthUsage, ErrKind, Message, OpenAiProvider, ProviderError,
     DEFAULT_REQUEST_TIMEOUT_S,
 };
 pub use quota::{

@@ -80,7 +80,7 @@ different failure.
 | `engine_unreachable`        | `transient` | 20   | The agent engine (the `zeroclaw` daemon) could not be reached at all.                                      |
 | `session_limit`             | `infrastructure` | 60 | The daemon answered `session/new` with -32001 / "session limit" past the in-client retry budget: it is at capacity. Not a model defect; no breaker trip, no chain fallback. |
 | `cancel_unconfirmed`        | `transient` | 20   | A cancel was never confirmed by the engine; the worktree is tainted.                                       |
-| `worktree_tainted`          | `transient` | 20   | The worktree was left in an unknown state (see `cancel_unconfirmed`).                                      |
+| `worktree_tainted`          | `transient` | 20   | **Reserved** — part of the frozen vocabulary (exit 20), but it has no production emission site today. |
 | `config`                    | `config`    | 40   | An environment / config problem: an unreadable or invalid config, a bad `--engine` value.                  |
 | `usage`                     | `config`    | 40   | The invocation itself is wrong: mutually exclusive flags, a scope that cannot be satisfied.                |
 | `internal`                  | `permanent` | 50   | A bug, or a failure this contract does not classify yet.                                                    |
@@ -308,7 +308,7 @@ After the budget the failure is infrastructure, not a model defect, so:
 | `cmd_loop`: the `--reviewer` pin names no served model                       | `no_reviewer_model`         |
 | `cmd_loop`: the author turn violated the free policy                         | `policy_violation`          |
 | `cmd_loop`: the engine never confirmed the author cancellation               | `cancel_unconfirmed`        |
-| `cmd_loop`: the worktree was left in an unknown state                        | `worktree_tainted`          |
+| (none — reserved, not currently emitted)                                    | `worktree_tainted` (reserved) |
 | `cmd_loop`: the loop ended unresolved                                        | `loop_exhausted`            |
 | `review_diff`: the diff is above the byte / hunk / chunk budget              | `diff_too_large`            |
 | `review_diff`: the diff was truncated during acquisition                     | `diff_truncated`            |

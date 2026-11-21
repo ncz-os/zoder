@@ -490,6 +490,57 @@ mod reliability_deadline_tests {
         task.await.unwrap();
     }
 
+    /// A finished runtime must never hand its pooled connections to the next
+    /// one: that is the `dispatch task is gone` / `runtime dropped the
+    /// dispatch task` failure the provider loopback tests hit when two
+    /// runtimes shared one `base_url` (wiremock recycles ports, so they do).
+    ///
+    /// Two runtimes on one base URL must get different pooled clients, while
+    /// two providers inside ONE runtime keep sharing one (the pooling the
+    /// change must not take away).
+    #[cfg(feature = "integration-tests")]
+    #[test]
+    fn a_finished_runtime_never_hands_its_pools_to_the_next_one() {
+        fn identity(uri: &str) -> ClientKey {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("test runtime");
+            let key =
+                runtime.block_on(async move { fixture(uri, 1000, 50).0.client_key().clone() });
+            drop(runtime); // its dispatch tasks die here
+            key
+        }
+
+        let first = identity("http://127.0.0.1:1/v1");
+        let second = identity("http://127.0.0.1:1/v1");
+        assert!(
+            !first.same_as(&second),
+            "two runtimes on one base URL must not share a pooled client"
+        );
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        let (a, b) = runtime.block_on(async {
+            (
+                fixture("http://127.0.0.1:2/v1", 1000, 50)
+                    .0
+                    .client_key()
+                    .clone(),
+                fixture("http://127.0.0.1:2/v1", 1000, 50)
+                    .0
+                    .client_key()
+                    .clone(),
+            )
+        });
+        assert!(
+            a.same_as(&b),
+            "within one runtime one base URL must still share one pooled client"
+        );
+    }
+
     #[tokio::test]
     async fn header_latency_cannot_restart_overall_request_budget() {
         let body = r#"{"choices":[{"message":{"content":"hello"}}]}"#;
@@ -1705,7 +1756,9 @@ impl ResponsesResponse {
     }
 }
 
-/// Process-wide [`reqwest::Client`] pool, one entry per base URL.
+/// Process-wide [`reqwest::Client`] pool, one entry per base URL (and, under
+/// the `integration-tests` feature, per Tokio runtime — see
+/// [`current_pool_scope`]).
 ///
 /// A `reqwest::Client` owns its connection pool (keep-alive sockets, TLS
 /// sessions, DNS cache). Building one per dispatch threw all of that away, so
@@ -1718,10 +1771,68 @@ fn shared_clients() -> &'static Mutex<HashMap<String, reqwest::Client>> {
     CLIENTS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// Extra component of the pool key: the Tokio runtime the pooled client's
+/// sockets belong to.
+///
+/// A keep-alive connection is not just a socket: hyper keeps the future that
+/// drives it ("dispatch task") on the runtime that opened it. A client pooled
+/// by `base_url` alone can therefore outlive its runtime — a later caller
+/// running on a *different* runtime then checks the stale connection out of
+/// the pool, its dispatch task is never polled again, and the request fails
+/// with `error sending request … / client error (SendRequest) / dispatch task
+/// is gone / runtime dropped the dispatch task`.
+///
+/// In production there is one runtime per process, so the scope is the
+/// constant `"process"` and the pool behaves exactly as before: one client
+/// per base URL, connections and TLS sessions reused across calls. Under the
+/// `integration-tests` feature the scope is the current runtime's id, so every
+/// test runtime (each `#[tokio::test]` gets its own) gets its own clients and
+/// can never inherit a connection owned by a finished runtime.
+///
+/// The gate is the feature alone, deliberately *not* `cfg(test)`: Cargo sets
+/// `cfg(test)` only for the crate under test, so when `tests/provider.rs`
+/// compiles `zoder-core` as a dependency `cfg(test)` is off there. Gating on
+/// `all(test, feature = ...)` would leave the integration-test binary on the
+/// process-wide key and the flake would remain. This is a keying change only —
+/// idle pooling stays on in both cases.
+fn current_pool_scope() -> String {
+    #[cfg(feature = "integration-tests")]
+    {
+        // A plain `#[test]` that only inspects a provider has no runtime; for
+        // those the pool degrades to its old process-wide key. Such a test
+        // must not be concurrent with a `#[tokio::test]` on the same base
+        // URL — the provider fixtures there dial `127.0.0.1:1`/`:2`/`:9`,
+        // which never is a wiremock port — so the two never meet.
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) => format!("runtime:{:?}", handle.id()),
+            Err(_) => "no-runtime".to_string(),
+        }
+    }
+    #[cfg(not(feature = "integration-tests"))]
+    {
+        "process".to_string()
+    }
+}
+
+/// Keep-alive window for pooled connections: 90s.
+///
+/// The tests use the shipped value rather than a truncated one: zeroing it —
+/// the obvious "just disable pooling in tests" move — makes `reqwest` build a
+/// client with `max_idle_per_host(0)`, and then the pooled-client identity and
+/// connection-reuse assertions stop proving anything. Tests stay isolated by
+/// the pool key instead (see [`current_pool_scope`]), with pooling untouched.
+const IDLE_POOL_TIMEOUT: Duration = Duration::from_secs(90);
+
+/// Full pool key: [`current_pool_scope`] + the base URL, so two runtime
+/// scopes can never hand each other a client.
+fn pool_key(base_url: &str) -> String {
+    format!("{}\u{1f}{base_url}", current_pool_scope())
+}
+
 /// Stable identity of the client a provider with this `base_url` uses, so a
 /// test can prove two dispatches shared one client without exposing the
 /// `reqwest::Client` itself.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ClientKey(Option<u64>);
 
 impl ClientKey {
@@ -1732,23 +1843,24 @@ impl ClientKey {
     }
 }
 
-/// The shared client for `base_url`, building it once per process.
+/// The shared client for `base_url`, building it once per pool scope.
 ///
 /// The build is done while holding the pool lock: `reqwest::Client::builder()`
 /// only assembles config (no IO), and holding the lock means two concurrent
 /// dispatches cannot each build, and then race to store, two clients.
 fn shared_client(base_url: &str) -> anyhow::Result<reqwest::Client> {
+    let key = pool_key(base_url);
     let mut pool = shared_clients()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(client) = pool.get(base_url) {
+    if let Some(client) = pool.get(&key) {
         return Ok(client.clone());
     }
     let client = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(10))
-        .pool_idle_timeout(Duration::from_secs(90))
+        .pool_idle_timeout(IDLE_POOL_TIMEOUT)
         .build()?;
-    pool.insert(base_url.to_string(), client.clone());
+    pool.insert(key, client.clone());
     Ok(client)
 }
 
@@ -1757,10 +1869,11 @@ fn shared_client(base_url: &str) -> anyhow::Result<reqwest::Client> {
 /// entry itself rather than on the clone we hand out.
 fn client_identity(base_url: &str) -> ClientKey {
     static IDS: OnceLock<Mutex<HashMap<String, u64>>> = OnceLock::new();
+    let key = pool_key(base_url);
     let ids = IDS.get_or_init(|| Mutex::new(HashMap::new()));
     let mut ids = ids.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let next = ids.len() as u64 + 1;
-    ClientKey(Some(*ids.entry(base_url.to_string()).or_insert(next)))
+    ClientKey(Some(*ids.entry(key).or_insert(next)))
 }
 
 /// A configured provider client. `Clone` is cheap and shares the underlying
