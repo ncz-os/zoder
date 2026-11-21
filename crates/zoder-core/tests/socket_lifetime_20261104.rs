@@ -180,17 +180,46 @@ async fn an_entry_that_changed_identity_is_never_unlinked() {
 #[tokio::test]
 async fn a_missing_entry_is_not_an_error() {
     let scratch = Scratch::new("missing");
-    let socket = scratch.path("never-created.sock");
-    // NotFound is TrulyStale, and removal of an absent entry reports false
-    // rather than panicking: repeated cleanups are safe to run.
-    let outcome = cleanup_stale_socket_if_dead(&socket).await;
-    // Whatever the probe concludes, repeated cleanups must be safe: the call
-    // returns an outcome and never invents a successful removal of nothing.
+    let short = scratch.path("gone.sock");
+    // A path that names nothing is the deadest thing there is: the kernel
+    // answers `NotFound`, which the probe classifies as `TrulyStale`. The
+    // identity captured before the probe is `None` for the same reason, so
+    // the re-check in `remove_stale_socket` fails on the absent entry and
+    // NOTHING is reported as removed.
+    let outcome = cleanup_stale_socket_if_dead(&short).await;
     assert!(
         !matches!(outcome, StaleSocketOutcome::Removed),
         "nothing existed, so nothing can have been removed: got {outcome:?}"
     );
-    assert!(!socket.exists());
+    assert!(!short.exists());
+
+    // Idempotent: the second cleanup makes the same answer on the same absent
+    // path, which is what makes a respawn loop safe. A removal that "succeeds"
+    // twice is the bug this pins.
+    assert_eq!(
+        cleanup_stale_socket_if_dead(&short).await,
+        outcome,
+        "a repeated cleanup of an absent entry must not change its answer"
+    );
+
+    // The fixture trap recorded in PLAN-FB178: a name long enough to push the
+    // whole path past SUN_LEN is NOT the missing-entry state. The connect
+    // fails with `InvalidInput` before the kernel ever looks the name up, the
+    // probe reports `PossiblyAlive`, and the cleanup must not claim a removal.
+    let long = scratch.path(&format!("{}.sock", "n".repeat(180)));
+    assert!(!long.exists(), "fixture: the long path must not exist");
+    let outcome = cleanup_stale_socket_if_dead(&long).await;
+    match outcome {
+        StaleSocketOutcome::PossiblyAlive { ref reason } => {
+            assert!(
+                !reason.is_empty(),
+                "an over-long path must be explained, not swallowed"
+            );
+        }
+        other => {
+            panic!("an unusable (over-long) path must not reach a cleanup decision: got {other:?}")
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -326,10 +355,19 @@ async fn an_over_long_socket_path_gives_a_structured_error() {
         other => panic!("an over-long path must not read as stale: got {other:?}"),
     }
     let outcome = cleanup_stale_socket_if_dead(&socket).await;
-    assert!(
-        !matches!(outcome, StaleSocketOutcome::Removed),
-        "an unusable path must not be reported as a successful cleanup"
-    );
+    // Not `Removed` (nothing here was cleaned up), and never the `NotRemoved`
+    // the dead-entry arm produces either: an unusable path never reached the
+    // removal code at all.
+    match outcome {
+        StaleSocketOutcome::PossiblyAlive { ref reason } => {
+            assert!(
+                !reason.is_empty(),
+                "the cleanup must pass the probe's explanation through"
+            );
+        }
+        other => panic!("an unusable path must not report a cleanup decision: got {other:?}"),
+    }
+    assert!(!socket.exists());
 }
 
 #[test]
