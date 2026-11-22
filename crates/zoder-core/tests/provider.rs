@@ -59,6 +59,199 @@ fn an_unset_provider_endpoint_is_never_dialed() {
     );
 }
 
+mod pool_isolation {
+    //! The connection-pool regression behind this file's historical ~50%
+    //! failure rate at default parallelism.
+    //!
+    //! `zoder-core` keeps one `reqwest::Client` per provider base URL for the
+    //! process. A keep-alive connection is not just a socket: hyper drives it
+    //! from a task ("dispatch task") on the runtime that opened it. Each
+    //! `#[tokio::test]` gets its own runtime, and the wiremock pool recycles
+    //! ports, so two tests can meet on one base URL; the second then checked
+    //! the first one's connection out of the pool, its dispatch task was never
+    //! polled again, and the call failed with
+    //!
+    //! ```text
+    //! error sending request for url (http://127.0.0.1:PORT/...)
+    //! └─ client error (SendRequest)
+    //!    └─ dispatch task is gone
+    //!       └─ runtime dropped the dispatch task
+    //! ```
+    //!
+    //! The fix scopes the pool by runtime, so a finished runtime's connections
+    //! are unreachable to the next one while production (one runtime per
+    //! process) keeps pooling exactly as it was.
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use zoder_core::{ClientKey, OpenAiProvider};
+
+    use super::provider;
+
+    fn new_runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime")
+    }
+
+    /// Build a provider inside `runtime` and report the pooled-client identity
+    /// `zoder-core` gives it. The caller drops the runtime afterwards, which
+    /// is the point of the exercise.
+    fn identity_inside(runtime: &tokio::runtime::Runtime, base_url: &str) -> ClientKey {
+        runtime.block_on(async move {
+            let p: OpenAiProvider = provider(base_url);
+            p.client_key().clone()
+        })
+    }
+
+    /// Two sequential runtimes on one base URL must not share a pool.
+    ///
+    /// This is the shape of the flake: runtime A builds a provider (and, when
+    /// it dials, parks its keep-alive connection in the shared pool), runtime
+    /// A is dropped, runtime B asks for the same base URL. Before the fix both
+    /// runtimes got the same pooled client — owned by a runtime that no longer
+    /// exists.
+    #[test]
+    fn a_finished_runtime_never_hands_its_connections_to_the_next_one() {
+        // A throwaway listener mints the base URL; nothing is dialed.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listener");
+        let base_url = format!("http://{}/v1", listener.local_addr().expect("addr"));
+        drop(listener);
+
+        let first = {
+            let runtime = new_runtime();
+            identity_inside(&runtime, &base_url)
+        };
+
+        let second = {
+            let runtime = new_runtime();
+            identity_inside(&runtime, &base_url)
+        };
+
+        assert!(
+            !first.same_as(&second),
+            "each runtime must get its own pooled client: sharing one hands the \
+             second runtime keep-alive connections whose dispatch task died with \
+             the first (keys {first:?} and {second:?})"
+        );
+    }
+
+    /// The wire-level half of the same regression.
+    ///
+    /// A keep-alive server is called from two sequential runtimes on one base
+    /// URL. Runtime A's connection is idle in the pool when A dies. With a
+    /// per-runtime pool B dials again and the server sees exactly two
+    /// connections.
+    ///
+    /// This test does NOT on its own prove the keying fix: on the old
+    /// `base_url`-only key it also passes, because `reqwest`'s pool discards
+    /// a connection whose dispatch task has already been dropped rather than
+    /// handing it out, so B simply dials anyway. It is kept as the wire-level
+    /// companion (the server really is dialed twice, so pooling did not start
+    /// leaking across runtimes); [`super::pool_isolation::
+    /// a_finished_runtime_never_hands_its_connections_to_the_next_one`] is the
+    /// test that fails on the old behaviour and is the actual regression pin.
+    #[test]
+    fn a_second_runtime_dials_instead_of_reusing_a_dead_connection() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{mpsc, Arc};
+
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let counter = accepts.clone();
+        let (uri_tx, uri_rx) = mpsc::channel::<String>();
+        let (stop_tx, stop_rx) = mpsc::channel::<()>();
+        // Everything async lives on this server runtime (its workers keep the
+        // accepted sockets polled); `block_on` only waits for the stop signal.
+        let server = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .expect("server runtime");
+            runtime.block_on(async move {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                uri_tx
+                    .send(format!("http://{}", listener.local_addr().unwrap()))
+                    .unwrap();
+                let accept_loop = tokio::spawn(async move {
+                    loop {
+                        let Ok((mut socket, _)) = listener.accept().await else {
+                            return;
+                        };
+                        counter.fetch_add(1, Ordering::SeqCst);
+                        tokio::spawn(async move {
+                            loop {
+                                let mut buf = [0u8; 1024];
+                                let n = match socket.read(&mut buf).await {
+                                    Ok(0) | Err(_) => return,
+                                    Ok(n) => n,
+                                };
+                                if buf[..n].windows(4).any(|w| w == b"\r\n\r\n") {
+                                    let _ = socket
+                                        .write_all(
+                                            b"HTTP/1.1 200 OK\r\n\
+                                              content-type: application/json\r\n\
+                                              content-length: 2\r\n\r\n[]",
+                                        )
+                                        .await;
+                                }
+                            }
+                        });
+                    }
+                });
+                // Park until the test has its answers, then stop the loop.
+                tokio::task::spawn_blocking(move || stop_rx.recv().ok())
+                    .await
+                    .ok();
+                accept_loop.abort();
+            })
+        });
+        let uri = uri_rx.recv().expect("server uri");
+
+        let mut outcomes = Vec::new();
+        for _ in 0..2 {
+            let uri = uri.clone();
+            outcomes.push(
+                std::thread::spawn(move || {
+                    let runtime = new_runtime();
+                    let result = runtime.block_on(async move {
+                        provider(&uri)
+                            .list_models()
+                            .await
+                            .map(|models| models.len())
+                    });
+                    // Runtime A is gone here, with its dispatch tasks.
+                    drop(runtime);
+                    result.map_err(|e| e.to_string())
+                })
+                .join()
+                .expect("client thread"),
+            );
+        }
+        // Let the accept loop observe the second connection, then end it.
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let seen = accepts.load(Ordering::SeqCst);
+        let _ = stop_tx.send(());
+        let _ = server.join();
+
+        assert_eq!(
+            outcomes[0].as_ref().map(|n| *n),
+            Ok(0),
+            "the first call must succeed"
+        );
+        assert_eq!(
+            outcomes[1].as_ref().map(|n| *n),
+            Ok(0),
+            "the second runtime must dial its own connection, not inherit one \
+             whose dispatch task died with the first"
+        );
+        assert_eq!(
+            seen, 2,
+            "a pool shared across runtimes would reuse the dead connection"
+        );
+    }
+}
+
 fn req(model: &str, stream: bool) -> ChatRequest {
     ChatRequest {
         model: model.into(),
