@@ -281,6 +281,20 @@ host and is recorded as unverified, not as a verdict.)
 
 ## Collector verdict (2026-11-21)
 
+**Structured non-author review of the merged head.** The reviewed delta is
+`origin/master...HEAD` — this record plus the `.gitignore` entry and the two
+removal commits. Two independent reviewer models, each on its own
+llama-server, each reviewing the complete 22,311-byte diff:
+
+| `reviewers[].model` | server | verdict | findings | complete |
+|---|---|---|---|---|
+| `tydeus-reviewer` | `192.168.207.73:8005` | **approve** | 0 | true |
+| `cerberus-reviewer` | `192.168.207.96:8080` | **approve** | 0 | true |
+
+`ok_models: 1`, `failed_models: 0`, `filtered_findings: []` on both; the
+`tydeus-reviewer` run chunked the diff across 5 calls and the
+`cerberus-reviewer` run took it whole, so the full delta was read either way.
+
 `freebuff/FB121-20261102-r2` is worth landing as a **record**, not as a
 source fix. What it carries against `master` is this verification document
 plus the two hygiene changes described above; it carries no Rust change.
