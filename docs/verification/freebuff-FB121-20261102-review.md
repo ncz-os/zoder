@@ -1,5 +1,12 @@
 # freebuff/FB121-20261102 — review and landing record (FB121 collector, 2026-11-04)
 
+> **Current status (2026-11-21):** read *Supersession on current `master`*
+> below before the sections that follow. Since this record was first written,
+> **F5.2 and F5.5 landed on `master`** by other routes (ZD-03, ZD-21); only
+> **F4r** is still unlanded. Statements further down that describe F5.2/F5.5
+> as outstanding are scoped to the reviewed tree `75b95671` and to `r2`, not
+> to `master`.
+
 Branch: `freebuff/FB121-20261102`. Tip reviewed here:
 `75b956710c59fbfefac908f31eb59cc0180fe644` (merge of `origin/master`
 `608332f4` into the branch, on top of the three FB121 commits `1f2cbca0`,
@@ -35,6 +42,38 @@ verified on it. Every line citation in the table is likewise a citation into
 `75b95671`, not into `r2` (on `r2`, `agentic.rs:10756` and
 `acp-client/src/lib.rs:6024` are unrelated lines).
 
+## Supersession on current `master` (corrected 2026-11-21)
+
+The paragraph above is accurate about *how* the three fixes were delivered on
+`r2`, but it must not be read as "F5.2 and F5.5 are outstanding work". Two of
+the three items are **already on `master`**, delivered independently of FB121
+and with equivalent code and their own regression tests. Only F4r is genuinely
+unlanded.
+
+| Item | On `master`? | Evidence (`origin/master` `4fd67766`) |
+|---|---|---|
+| **F4r** | **No — still a live defect** | `review_gate_parse` (`agentic.rs:3298`) still returns `ReviewOutput` and fails an approve-shaped extraction closed; `GatedReview` appears on no ref except the FB121 branch lineage. |
+| **F5.2** | **Yes, equivalent fix** | `check_phase_runs(author_session_limit, author_failed, diff_is_empty)` (`agentic.rs:9816`) already skips the check for any failed author turn with an empty diff; introduced by `838da7d6` ("skip --check after any failed author turn that left no edits", ZD-03) with test `28c4e9ef`, and recorded in `docs/FAULT-TO-FIX.md`. |
+| **F5.5** | **Yes, equivalent fix** | `session_new_rejected(resuming, error)` (`acp-client/src/lib.rs:6157`) already distinguishes the two wordings; introduced by `4acf57ef` (ZD-21) with test `47a8b651`, and recorded in `docs/FAULT-TO-FIX.md`. |
+
+Consequently the legacy names this branch invented (`author_failed_with_empty_diff`,
+`session_new_reject_message`) are absent from `master` — not because the
+behaviour is missing, but because the behaviour landed under different names
+via the ZD-03/ZD-21 route. Verifying the *name* would have produced a false
+"unfixed" reading; the behaviour is what was checked.
+
+Evidence tests for the two landed items pass on the merged tree:
+
+```
+cargo test -p acp-client --lib fresh_session_new_rejection   # 2 passed
+cargo test -p zoder-cli --bins a_failed_author_with_an_empty_diff_skips_the_check  # 1 passed
+```
+
+The only FB121 source item that would still change `master` is **F4r** (the
+panel counting a fail-closed `request_changes` as a voting `Ok` slot). It is
+not carried on `r2`; bringing it over is a cherry-pick of `eda3b204`, which
+this record does not do.
+
 ## What the branch changes
 
 | Item | Files | Behaviour |
@@ -54,26 +93,38 @@ no conflict marker.
 On the continuation branch `r2`, master (`608332f4`) is likewise an ancestor;
 `r2` adds this record only.
 
-## Not superseded
+On **2026-11-21** `r2` was no longer current with master: it was 5 commits
+behind `origin/master` `4fd67766`. `origin/master` was merged in (`0f197361`,
+clean, no conflicts — `ort` strategy, no manual resolution needed), which also
+picked up `c80f457a`, the calendar-boundary fix for the one failing
+`budget::cap_trip_sets_host_cooldown` test. The record's own delta against
+master remains non-source: this Markdown file plus a `.gitignore` entry.
 
-The defects still reproduce on the reviewed tree; nothing on master already
-fixes them:
+## Not superseded — on the reviewed tree only
+
+The heading this section carried before 2026-11-21 said "nothing on master
+already fixes them". That was true of `master` at `608332f4` (the merge base)
+and is **no longer true** of current `master`; see *Supersession* above. What
+remains true, and is the point of the section, is that the defects reproduce
+on the reviewed tree `75b95671` — the tree these findings were adjudicated
+against — and that the record's analysis of them is not stale there:
 
 - The loop path was already strict (`run_loop_review_once` maps any
   non-structured reply to `reviewer_unavailable`), so F4r is panel-only, as
   the plan states. Before F4r the panel counted the fail-closed
-  `request_changes` as an `Ok` vote.
+  `request_changes` as an `Ok` vote. **Still unfixed on `master`.**
 - Before F5.2 the `--check` gate skipped only on `author_session_limit`
   (on the reviewed tip: `agentic.rs:10620`, `:10759`); any other author
   failure with an empty diff still ran the check. On the review side the
   session-limit arm is still its own branch (`:11096`), just ahead of the new
-  generalized arm.
+  generalized arm. **Landed on `master` as ZD-03 (`838da7d6`).**
 - Before F5.5 both drivers bailed with `session/new resume failed: {err}` on
-  a fresh `session/new`.
+  a fresh `session/new`. **Landed on `master` as ZD-21 (`4acf57ef`).**
 
 Because the three commits are absent from `r2`, all three items remain
 unfixed on `r2`; nothing on `r2` makes this record's analysis stale, and
-nothing in it should be read as "already fixed on `r2`".
+nothing in it should be read as "already fixed on `r2`". That statement is
+about `r2`, not about `master`.
 
 ## Findings disposition (each checked against source and tests)
 
@@ -120,6 +171,34 @@ they name no test at all, so the row's evidence does not transfer.
   comment, mnemos `await_holding_lock`, several agentic `needless_borrow`).
   No new clippy finding lands inside the branch's hunks.
 
+## Landing re-verification (2026-11-21, merged head `0f197361`)
+
+This collector pass re-ran the suite against current `origin/master`
+(`4fd67766`) after merging it into the branch. Toolchain on this host is
+`cargo`/`rustc` **1.98.1** (no `rustup`, no `rustfmt`, no `cargo-clippy`
+component installed), so the `rustfmt --check` and `cargo clippy` items above
+could **not** be re-executed here; that is recorded under *Unverified*, not
+claimed as clean.
+
+Full workspace suite, `cargo test --workspace --no-fail-fast`, 33 suites:
+
+| tree | passed | failed | ignored | exit |
+|---|---|---|---|---|
+| pre-merge r2 (`267ad5e6`) | 2715 | **1** | 7 | 101 |
+| post-merge r2 (`0f197361`) | 2716 | **0** | 7 | 0 |
+
+The single pre-merge failure was
+`budget::cap_trip_sets_host_cooldown::daily_and_weekly_trips_set_windowed_host_cooldown`
+(`crates/zoder-core/src/budget.rs`). It is **not** flaky and **not** caused by
+this branch: the test pins `now` to 2026-11-18 but read the marker back with
+the wall-clock `read_cooldown`, so once that instant's UTC midnight passed the
+marker filtered out and the assertion failed on a calendar boundary. `master`
+already fixed exactly this in `c80f457a` ("read the host cooldown at the
+pinned instant in the windowed trip test"), which the branch lacked because it
+was cut from `608332f4`. Merging `origin/master` resolves it; the test class
+passes 12/12 on the merged tree. This is the concrete reason the merge in the
+task's step 2 was required rather than optional.
+
 ## Review
 
 Two non-author models reviewed the change on `75b95671`; neither is the
@@ -156,10 +235,19 @@ not certify `r2`: `r2` does not contain the reviewed code.
   reviewed tip; the build and test run there used the host's `cargo` 1.97.1,
   which satisfies the pin's components but is a newer compiler than the
   pinned one. The `r2` runs above did use the pinned 1.96.1.
-- The three FB121 source items (F4r, F5.2, F5.5) are **not landed** on `r2`.
-  Re-applying them is out of scope for a record-only continuation; they must
-  be brought over by cherry-picking `eda3b204`, `e7e252ba` and `1f2cbca0`
-  onto a branch that should carry them.
+- The three FB121 source items are **not landed** on `r2`. As corrected
+  above, F5.2 and F5.5 are already on `master` via ZD-03/ZD-21; only **F4r**
+  remains unlanded anywhere. Bringing it over requires cherry-picking
+  `eda3b204`, which a record-only continuation does not do.
+- **Not re-executed on 2026-11-21:** `rustfmt --check` and
+  `cargo clippy -D warnings`. This host has no `rustup`, no `rustfmt` and no
+  clippy component, so neither can be run at all — the earlier "clean"
+  findings above stand on the 2026-11-04/15 runs, not on this pass. This pass
+  changes no Rust file, so there is no new formatting or lint surface.
+- The after-run counts on the merged head are recorded in the section below;
+  the merge brought in master commits outside FB121's scope, so a small count
+  delta versus the pre-merge run is expected and is not attributable to this
+  branch's own (docs-only) delta.
 
 ## Landing re-verification (2026-11-15, head 0f66ddb9)
 
@@ -190,3 +278,25 @@ Structured non-author review of the merged head:
 reviewers[].model `tydeus-reviewer`, verdict **approve**, 0 findings,
 complete. (The default cerberus-reviewer panel timed out twice on this
 host and is recorded as unverified, not as a verdict.)
+
+## Collector verdict (2026-11-21)
+
+`freebuff/FB121-20261102-r2` is worth landing as a **record**, not as a
+source fix. What it carries against `master` is this verification document
+plus the two hygiene changes described above; it carries no Rust change.
+
+- **F5.2 and F5.5 are already on `master`** under the ZD-03 (`838da7d6`) and
+  ZD-21 (`4acf57ef`) commits, with their own regression tests passing. Landing
+  `r2` therefore does not duplicate or lose that work — it simply does not
+  touch it.
+- **F4r is genuinely unlanded** on every branch except the FB121 lineage. It
+  is the one item a future pass could still recover, by cherry-picking
+  `eda3b204` onto a branch that is meant to carry source changes. Doing so is
+  explicitly out of scope here: this job lands or declines `r2`, and `r2`
+  does not contain F4r.
+- The one failing test on the pre-merge head was master's own
+  calendar-boundary bug (`c80f457a`), fixed by merging master in. It was not
+  FB121's and was not papered over.
+
+Nothing was changed in correct code to make a claim true, and no source file
+was touched. The branch head after this pass contains no accident artifacts.
