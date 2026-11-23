@@ -142,7 +142,9 @@ fn concurrent_writers_never_interleave_a_partial_line() {
         }
     });
     // Every line is whole and parses: an interleaved partial line would
-    // be skipped by the lenient reader and shrink this count.
+    // be skipped by the lenient reader and shrink this count. What keeps
+    // the appends from interleaving is the exclusive sidecar lock held
+    // across the seek/write in `record`, not the single-buffer write.
     assert_eq!(led.entries().unwrap().len(), 8 * 25);
 }
 
