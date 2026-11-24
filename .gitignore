@@ -68,6 +68,12 @@ bench/raw/
 # zoder review scratch (2026-11-11: a worker WIP commit landed .zoder-scratch/ in master)
 .zoder-scratch/
 
+# Per-job hive worker logs (test-run and phase exit codes). Same class of
+# accident as .zoder-scratch/ above: a crashed run's "preserve uncommitted
+# work" WIP commit landed nine .hivelogs/*.exit files on the FB121-r2 head
+# (2026-11-18). Local run output, never a source artifact.
+/.hivelogs/
+
 # Root-level planning and review notes are not public artifacts.
 /PLAN-*.md
 /REFRESH-*.md
