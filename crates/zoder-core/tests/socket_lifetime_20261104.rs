@@ -10,10 +10,12 @@
 //! * an entry that changed identity between probe and removal is never
 //!   unlinked, which is what makes concurrent cleanups safe;
 //! * four concurrent readers of the shared ledger file cannot corrupt each
-//!   other's view and no write is lost: every `entries_readonly` call is a
-//!   whole, parseable snapshot or a structured error (the strict reader
-//!   fails closed on a torn trailing line rather than skipping it), never
-//!   a panic, a hang, or more rows than were written;
+//!   other's view and no write is lost: because `record` appends a whole row
+//!   (and its newline) in one `write_all` under the exclusive lock, every
+//!   `entries_readonly` call is a whole, parseable snapshot that never exceeds
+//!   the number of rows written, and once the writer has joined the strict
+//!   read returns exactly every row. A regression that let a partial line reach
+//!   the file would surface as an error or an over-count;
 //! * a permission-denied path and an over-long path produce the structured
 //!   `PossiblyAlive` outcome with a non-empty reason rather than a panic
 //!   (the over-long limit itself is undocumented; see PLAN-FB178).
@@ -260,7 +262,8 @@ async fn concurrent_readers_of_the_shared_ledger_see_whole_snapshots() {
     let writes = 200usize;
     let readers = 4usize;
     let done = Arc::new(AtomicBool::new(false));
-    let torn = Arc::new(AtomicUsize::new(0));
+    let overfull = Arc::new(AtomicUsize::new(0));
+    let snapshots = Arc::new(AtomicUsize::new(0));
 
     let writer = {
         let led = Arc::clone(&led);
@@ -277,24 +280,24 @@ async fn concurrent_readers_of_the_shared_ledger_see_whole_snapshots() {
     for _ in 0..readers {
         let led = Arc::clone(&led);
         let done = Arc::clone(&done);
-        let torn = Arc::clone(&torn);
+        let overfull = Arc::clone(&overfull);
+        let snapshots = Arc::clone(&snapshots);
         handles.push(std::thread::spawn(move || {
             while !done.load(Ordering::SeqCst) {
-                match led.entries_readonly() {
-                    // A snapshot must be whole: the strict reader fails
-                    // closed (Err) on a torn trailing line rather than
-                    // skipping it, so a racing append surfaces as a
-                    // structured error, never as extra rows.
-                    Ok(entries) => {
-                        if entries.len() > writes {
-                            torn.fetch_add(1, Ordering::SeqCst);
-                        }
-                    }
-                    // A structured error is allowed (the reader may race a
-                    // concurrent append and see a torn trailing line); a
-                    // panic is not, and neither is a hang — this loop is
-                    // bounded by the writer finishing.
-                    Err(_) => {}
+                // Every successful read is a WHOLE snapshot of a file that is
+                // only ever appended to a line at a time (`record` serialises
+                // the row and its newline into one `write_all` under the
+                // exclusive lock), so a reader must never see more rows than
+                // have been written, and must never fail: there is no torn
+                // tail to fail closed on. A regression that let a partial line
+                // reach the file surfaces here, as either an Err (fail-closed)
+                // or an over-count — both are defects, not flakes.
+                let entries = led
+                    .entries_readonly()
+                    .expect("a concurrent reader never sees a torn row");
+                snapshots.fetch_add(1, Ordering::SeqCst);
+                if entries.len() > writes {
+                    overfull.fetch_add(1, Ordering::SeqCst);
                 }
             }
         }));
@@ -306,15 +309,21 @@ async fn concurrent_readers_of_the_shared_ledger_see_whole_snapshots() {
     }
 
     assert_eq!(
-        torn.load(Ordering::SeqCst),
+        overfull.load(Ordering::SeqCst),
         0,
         "a reader saw more rows than were written"
     );
+    // Prove the readers actually ran (a loop that never iterated would pass the
+    // assertion above vacuously); the writer took long enough that at least one
+    // read completed on every platform.
+    assert!(
+        snapshots.load(Ordering::SeqCst) > 0,
+        "the concurrent readers must have taken at least one snapshot"
+    );
     // The writer has finished AND joined, so every `record` call has returned
-    // and the file holds every row. No race can be pending here, so the
-    // strict read must be an Ok with exactly `writes` rows: an Err (a torn
-    // trailing line) or a short read would mean `record` is not atomic under
-    // contention -- the bug this test exists to catch, not a flake to absorb.
+    // and the file holds every row. The strict read must therefore be an Ok
+    // with exactly `writes` rows: an Err or a short read would mean `record`
+    // is not atomic under contention -- the bug this test exists to catch.
     let final_entries = led
         .entries_readonly()
         .expect("the writer has joined: the ledger must be whole");
@@ -401,17 +410,21 @@ async fn an_over_long_socket_path_gives_a_structured_error() {
     let readiness = zoder_core::probe_ready(&socket, Duration::from_secs(1)).await;
     match readiness {
         DaemonReadiness::PossiblyAlive { ref reason } => {
+            // The reason must NAME the real cause: the kernel refused the
+            // over-long `sun_path` with `InvalidInput` before any lookup, so
+            // the explanation is the OS message, not a bare "unreachable".
             assert!(
-                !reason.is_empty(),
-                "the over-long path must be explained, not swallowed"
+                reason.contains("InvalidInput") || reason.contains("too long"),
+                "the over-long path's cause must be explained: {reason}"
             );
         }
         other => panic!("an over-long path must not read as stale: got {other:?}"),
     }
     let outcome = cleanup_stale_socket_if_dead(&socket).await;
-    // Not `Removed` (nothing here was cleaned up), and never the `NotRemoved`
-    // the dead-entry arm produces either: an unusable path never reached the
-    // removal code at all.
+    // The probe's verdict is passed through UNCHANGED: an unusable path never
+    // reaches the removal code, so the cleanup can never answer `Removed`
+    // (nothing was cleaned up) nor `NotRemoved` (a removal was never tried —
+    // that answer belongs to a short path that really is absent).
     match outcome {
         StaleSocketOutcome::PossiblyAlive { ref reason } => {
             assert!(
@@ -424,18 +437,11 @@ async fn an_over_long_socket_path_gives_a_structured_error() {
     assert!(!socket.exists());
 
     // The fixture trap recorded in PLAN-FB178: an over-long name is NOT the
-    // missing-entry state. The connect fails with `InvalidInput` before the
-    // kernel ever looks the name up, so the path's absence is never what the
-    // probe reports, and the cleanup must not answer `NotRemoved` either --
-    // that answer belongs to a short path that really is absent.
+    // missing-entry state; the connect failed on the name's length, not on its
+    // absence, so the path's identity was never a thing to look up.
     assert!(
         socket_identity(&socket).is_none(),
         "fixture: the over-long path must not exist"
-    );
-    assert_ne!(
-        outcome,
-        StaleSocketOutcome::NotRemoved,
-        "an unusable path is not the same state as an absent one"
     );
 }
 
@@ -462,5 +468,14 @@ fn a_ledger_file_with_a_crash_torn_tail_is_read_tolerantly() {
         entries.len(),
         1,
         "the partial line must be skipped, not fatal"
+    );
+    // The other half of the contract: `entries_readonly` is the STRICT,
+    // fail-closed reader, so the same torn tail must surface as an Err rather
+    // than be silently skipped. A budget/quota decision reading a ledger it
+    // cannot fully parse must refuse to answer, not guess.
+    let strict = led.entries_readonly();
+    assert!(
+        strict.is_err(),
+        "the strict reader must fail closed on a torn tail, not skip it: got {strict:?}"
     );
 }

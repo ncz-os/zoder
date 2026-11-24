@@ -2,6 +2,9 @@
 
 ## Files
 - CREATE `crates/zoder-core/tests/socket_lifetime_20261104.rs` (9 tests)
+- REGISTER it in `crates/zoder-core/Cargo.toml` with `required-features =
+  ["integration-tests"]`, matching every sibling integration test file (which
+  keeps it out of the default `cargo test` lint-gating run).
 - CREATE `PLAN-FB178.md`
 - No production code, no doc edits (`docs/CONCURRENCY.md` read only).
 
@@ -29,18 +32,22 @@
    unlinking a live listener's name. The live half is test 9.
 4. Missing entry → no panic, and never reported as `Removed` (nothing existed).
 5. Four reader threads reading `entries_readonly` while one writer records 200
-   rows: no reader panics or hangs (a racing reader may get the strict
-   reader's torn-line error, which is its documented fail-closed answer), no
-   reader sees more rows than were written, and — with the writer joined and
-   no race pending — the final strict read is `Ok` with exactly 200 rows, so
-   no write was lost.
+   rows: every read is a whole snapshot (the writer appends a full row in one
+   `write_all` under the exclusive lock, so readers never observe a torn tail
+   on this platform), at least one snapshot is taken (so the assertion cannot
+   pass by not looking), no reader sees more rows than were written, and — with
+   the writer joined — the final strict read is `Ok` with exactly 200 rows, so
+   no write was lost. A regression that let a partial line reach the file would
+   surface as an `Err` or an over-count.
 6. `chmod 000` parent dir → `PossiblyAlive` from the probe and not-removed from
    the cleanup. Skips honestly when running as root, where mode 000 is inert.
-7. Path of 200 chars → `PossiblyAlive` with a non-empty reason; cleanup never
-   reports `Removed` for an unusable path.
+7. Path of 200 chars → `PossiblyAlive` whose reason names the cause
+   (`InvalidInput` from the over-long `sun_path`); cleanup passes that verdict
+   through unchanged and never reports `Removed` or `NotRemoved` for an
+   unusable path, since the probe decision short-circuits before removal.
 8. Crash-mid-append partial trailing line → `entries()` still returns every
-   complete row, while `entries_readonly()` fails closed on it (the strict
-   reader's contract).
+   complete row, while `entries_readonly()` fails closed (Err) on it — both
+   halves of the reader contract are pinned.
 9. A listener that accepts connections but never answers the handshake is
    never removed, even when the caller holds its exact identity: the probe,
    not the identity check, is what saves a live daemon.

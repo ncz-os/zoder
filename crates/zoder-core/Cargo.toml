@@ -94,3 +94,7 @@ required-features = ["integration-tests"]
 name = "install_script"
 path = "tests/install_script.rs"
 required-features = ["integration-tests"]
+[[test]]
+name = "socket_lifetime_20261104"
+path = "tests/socket_lifetime_20261104.rs"
+required-features = ["integration-tests"]
