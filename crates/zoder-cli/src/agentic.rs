@@ -719,33 +719,16 @@ fn mark_reviewer_no_progress_undelivered(error: &mut zoder_core::ProviderError) 
     error.emitted = false;
 }
 
-fn reset_reviewer_attempt_activity(seen: &std::sync::atomic::AtomicBool) {
-    seen.store(false, std::sync::atomic::Ordering::Relaxed);
-}
-
-async fn reviewer_attempt<F: std::future::Future>(
-    seen: &std::sync::atomic::AtomicBool,
-    attempt: F,
-) -> F::Output {
-    reset_reviewer_attempt_activity(seen);
-    attempt.await
-}
-
 async fn reviewer_attempt_with_idle_watchdog<F: std::future::Future>(
     streaming: bool,
-    seen: &std::sync::atomic::AtomicBool,
     activity: std::sync::Arc<tokio::sync::Notify>,
     idle_for: std::time::Duration,
     attempt: F,
 ) -> Result<F::Output, ()> {
     if streaming {
-        Box::pin(reviewer_attempt(
-            seen,
-            Box::pin(no_progress_watchdog(attempt, activity, idle_for)),
-        ))
-        .await
+        Box::pin(no_progress_watchdog(attempt, activity, idle_for)).await
     } else {
-        Ok(Box::pin(reviewer_attempt(seen, attempt)).await)
+        Ok(Box::pin(attempt).await)
     }
 }
 
@@ -788,10 +771,8 @@ mod reviewer_watchdog_policy_tests {
     #[tokio::test]
     async fn non_stream_reviewer_is_not_cut_off_by_idle_budget() {
         let activity = std::sync::Arc::new(tokio::sync::Notify::new());
-        let seen = std::sync::atomic::AtomicBool::new(false);
         let result = reviewer_attempt_with_idle_watchdog(
             reviewer_stream_watchdog_enabled(false, None),
-            &seen,
             activity,
             std::time::Duration::from_millis(5),
             async {
@@ -807,7 +788,6 @@ mod reviewer_watchdog_policy_tests {
     async fn steady_reasoning_activity_keeps_stream_reviewer_alive() {
         let activity = std::sync::Arc::new(tokio::sync::Notify::new());
         let sender = activity.clone();
-        let seen = std::sync::atomic::AtomicBool::new(false);
         let notifier = tokio::spawn(async move {
             for _ in 0..3 {
                 tokio::time::sleep(std::time::Duration::from_millis(8)).await;
@@ -816,7 +796,6 @@ mod reviewer_watchdog_policy_tests {
         });
         let result = reviewer_attempt_with_idle_watchdog(
             reviewer_stream_watchdog_enabled(false, Some(true)),
-            &seen,
             activity,
             std::time::Duration::from_millis(15),
             async {
@@ -833,7 +812,6 @@ mod reviewer_watchdog_policy_tests {
     async fn keepalive_only_stream_still_expires_idle_watchdog() {
         let result = reviewer_attempt_with_idle_watchdog(
             reviewer_stream_watchdog_enabled(true, None),
-            &std::sync::atomic::AtomicBool::new(false),
             std::sync::Arc::new(tokio::sync::Notify::new()),
             std::time::Duration::from_millis(10),
             std::future::pending::<()>(),
@@ -869,31 +847,6 @@ mod reviewer_watchdog_policy_tests {
         assert_eq!(provider.attempts, 1);
     }
 
-    #[tokio::test]
-    async fn retry_attempt_does_not_inherit_prior_provider_activity() {
-        use std::sync::atomic::{AtomicBool, Ordering};
-        let seen = AtomicBool::new(false);
-        let mut provider = FakeProvider {
-            error: error(zoder_core::ErrKind::RateLimit, Some(429), "rate limited"),
-            attempts: 0,
-        };
-        let first = reviewer_attempt(&seen, async {
-            seen.store(true, Ordering::Relaxed); // attempt 1 streamed bytes
-            provider.stream_chat().await.unwrap_err()
-        })
-        .await;
-        assert!(reviewer_retry_same_model(&first, 0, 2));
-        let stalled_result = reviewer_attempt(&seen, async {
-            let mut stalled = error(zoder_core::ErrKind::Timeout, None, "no_progress: idle");
-            mark_reviewer_no_progress_undelivered(&mut stalled);
-            stalled
-        })
-        .await;
-        let stalled = stalled_result;
-        assert!(!stalled.emitted);
-        assert!(reviewer_retry_same_model(&stalled, 1, 2));
-    }
-
     #[test]
     fn reviewer_ledger_bound_is_fixed_and_capped_at_caller_deadline() {
         let _budget = crate::test_env::EnvGuard::set_var(
@@ -924,13 +877,6 @@ mod reviewer_watchdog_policy_tests {
             reviewer_ledger_lock_timeout(std::time::Duration::from_secs(90)),
             std::time::Duration::from_secs(90)
         );
-    }
-
-    #[test]
-    fn synthesized_no_progress_preserves_prior_provider_output() {
-        let mut error = zoder_core::ProviderError::default();
-        mark_reviewer_no_progress_undelivered(&mut error);
-        assert!(!error.emitted);
     }
 
     #[test]
@@ -2607,7 +2553,6 @@ async fn dispatch_reviewer_for_model(
     // `request_timeout_s` lets the slow one be given a real budget without
     // slowing failure detection for the others.
     let activity = std::sync::Arc::new(tokio::sync::Notify::new());
-    let provider_activity_seen = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let request_timeout_s =
         crate::provider_request_timeout_s_for_model(cli, &eng.cfg, Some(&eng.engine_models), model);
     let provider =
@@ -2615,8 +2560,7 @@ async fn dispatch_reviewer_for_model(
             Ok(p) => p
                 .with_wait_notices(!cli.quiet)
                 .with_request_stream(provider_cfg.stream)
-                .with_activity(activity.clone())
-                .with_activity_seen(provider_activity_seen.clone()),
+                .with_activity(activity.clone()),
             Err(e) => return Err(ReviewerError::fatal(format!("constructing provider: {e}"))),
         };
 
@@ -2724,8 +2668,6 @@ async fn dispatch_reviewer_for_model(
         Ok(()) => {}
     }
 
-    // Health-probe bytes are not reviewer-answer output.
-    reset_reviewer_attempt_activity(&provider_activity_seen);
     let mut attempt = 0u32;
     let mut server_failures = 0u32;
     let mut ledger_wait = std::time::Duration::ZERO;
@@ -2783,14 +2725,13 @@ async fn dispatch_reviewer_for_model(
             )));
         }
 
-        // Each attempt gets an independent emitted/activity bit. A retry after
-        // provider bytes must not inherit the prior attempt's output state.
+        // Each attempt gets a fresh idle watchdog; prior stream activity must
+        // not satisfy the next attempt's no-progress budget.
         let no_progress_timeout = no_progress_timeout_from_env();
         let provider_future = Box::pin(provider.stream_chat(&req, None));
         let provider_result: Result<zoder_core::ChatResult, zoder_core::ProviderError> =
             match Box::pin(reviewer_attempt_with_idle_watchdog(
                 reviewer_stream_watchdog_enabled(req.stream, provider_cfg.stream),
-                &provider_activity_seen,
                 activity.clone(),
                 no_progress_timeout,
                 provider_future,
@@ -8637,6 +8578,67 @@ fn tool_max_from_value(raw: Option<&str>) -> std::time::Duration {
 mod tool_pending_watchdog_tests {
     use super::*;
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn no_progress_drop_kills_and_reaps_spawned_engine_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let grandchild_file = dir.path().join("grandchild.pid");
+        let command = format!(
+            "sleep 60 & echo $! > '{}' ; wait",
+            grandchild_file.display()
+        );
+        let transport = zoder_core::engine_rpc::connect_transport(
+            &zoder_core::engine_rpc::EngineTransport::Stdio {
+                command: "sh".into(),
+                args: vec!["-c".into(), command],
+                env: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+        let child_pid = transport.child.as_ref().unwrap().id().unwrap();
+        let grandchild_pid = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                if let Ok(pid) = std::fs::read_to_string(&grandchild_file) {
+                    if let Ok(pid) = pid.trim().parse::<u32>() {
+                        break pid;
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("fake engine should start its tool child");
+
+        let dispatch = async move {
+            let _transport = transport;
+            std::future::pending::<()>().await;
+        };
+        let result = no_progress_watchdog_with_tool_state_and_limit(
+            dispatch,
+            std::sync::Arc::new(tokio::sync::Notify::new()),
+            std::time::Duration::from_millis(10),
+            None,
+            std::time::Duration::ZERO,
+            None,
+        )
+        .await;
+        assert!(result.is_err(), "the stalled dispatch must hit no_progress");
+
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                let child_alive = unsafe { libc::kill(child_pid as i32, 0) } == 0;
+                let grandchild_alive = unsafe { libc::kill(grandchild_pid as i32, 0) } == 0;
+                if !child_alive && !grandchild_alive {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("no_progress must kill and reap the engine and tool child");
+    }
+
     #[tokio::test]
     async fn completed_tool_result_wakes_watchdog_then_stall_expires() {
         let notify = std::sync::Arc::new(tokio::sync::Notify::new());
@@ -10719,6 +10721,7 @@ fn loop_teardown_reason(
                 | crate::failure::FailureCode::AuthorFailed
                 | crate::failure::FailureCode::AuthorTimeout
                 | crate::failure::FailureCode::CancelUnconfirmed
+                | crate::failure::FailureCode::NoProgress
                 | crate::failure::FailureCode::EngineUnreachable
         ) {
             return code.code().to_string();
@@ -18100,6 +18103,7 @@ not run to max_iters"
             FailureCode::AuthorFailed,
             FailureCode::AuthorTimeout,
             FailureCode::CancelUnconfirmed,
+            FailureCode::NoProgress,
             FailureCode::EngineUnreachable,
         ] {
             assert_eq!(

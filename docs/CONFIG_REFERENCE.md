@@ -167,6 +167,8 @@ no fleet addresses, no keys.
   (`main.rs:effective_request_timeout_s_for_model`).
 - `ZODER_QUEUE_TIMEOUT_S`: bound on waiting for a provider turn
   (`config.rs:Provider` queue docs).
+- Provider `Retry-After` values are honored up to 60 seconds; the normal retry
+  budget and provider ladder handle further failures after that wait.
 - `ZODER_NO_PROGRESS_S`: loop idle watchdog in seconds (default 600); `0`
   disables the watchdog. A run is idle when no provider bytes or tool/child
   activity arrives (`agentic.rs`, `main.rs`).

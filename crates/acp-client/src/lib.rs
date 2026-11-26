@@ -18,6 +18,9 @@
 //! the shared ledger the dashboard reads; the caller reconciles exact `cost_usd`
 //! via `engine_cost::fetch_engine_cost` (a windowed `cost/query`). Token counts
 //! surfaced here (from `context_usage`) are best-effort for live display.
+//!
+//! Event contract: drivers forward `AgentEvent::Thought` regardless of
+//! `show_reasoning`; consumers decide whether to display or persist it.
 
 pub mod session_store;
 
@@ -404,15 +407,18 @@ impl std::fmt::Debug for EngineTransport {
 }
 
 /// A live, connected ACP transport: a byte-stream reader + writer. For
-/// [`EngineTransport::Stdio`] the [`Child`] handle is retained so the spawned
-/// process can be reaped on timeout/error by the driver (NOT killed mid-turn
-/// just because the struct is dropped — the driver owns the lifecycle). For
+/// [`EngineTransport::Stdio`] the [`Child`] handle is retained for async reap
+/// on normal exits. Dropping a cancelled dispatch synchronously kills the
+/// process group, and Tokio reaps the direct child. For
 /// [`EngineTransport::UnixSocket`] it's `None`. The reader/writer halves are
 /// exposed by value and are the only handles the JSON-RPC layer usually
 /// touches.
 pub struct ConnectedTransport {
     pub reader: TransportReader,
     pub writer: TransportWriter,
+    /// Synchronously kills the child's process group if its owning future is
+    /// dropped before the normal async reap path runs.
+    process_group_guard: Option<ChildProcessGroupGuard>,
     /// Spawned stdio engine, retained so the driver can reap it on timeout /
     /// error. `None` for [`EngineTransport::UnixSocket`]. The driver MUST
     /// call [`Self::kill_child`] (or take and wait on it) on every exit path
@@ -431,6 +437,34 @@ pub struct ConnectedTransport {
     /// group even if the direct child has already been reaped by the OS by the
     /// time we call `kill_child`.
     pub pgid: Option<i32>,
+}
+
+struct ChildProcessGroupGuard {
+    pgid: Option<i32>,
+    armed: bool,
+}
+
+impl ChildProcessGroupGuard {
+    fn new(pgid: Option<i32>) -> Self {
+        Self { pgid, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ChildProcessGroupGuard {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if self.armed {
+            if let Some(pgid) = self.pgid {
+                // The direct child's Tokio handle is configured to reap on
+                // drop; kill descendants here if the dispatch future vanished.
+                unsafe { libc::kill(-pgid, libc::SIGKILL) };
+            }
+        }
+    }
 }
 
 impl ConnectedTransport {
@@ -454,6 +488,9 @@ impl ConnectedTransport {
     /// On non-Unix targets (no process groups) we fall back to a single-pid
     /// `start_kill()`.
     pub async fn kill_child(&mut self) {
+        if let Some(guard) = &mut self.process_group_guard {
+            guard.disarm();
+        }
         if let Some(mut child) = self.child.take() {
             #[cfg(unix)]
             {
@@ -643,6 +680,7 @@ pub async fn connect_transport(transport: &EngineTransport) -> anyhow::Result<Co
             Ok(ConnectedTransport {
                 reader: TransportReader::Unix(reader),
                 writer: TransportWriter::Unix(writer),
+                process_group_guard: None,
                 child: None,
                 pgid: None,
             })
@@ -653,7 +691,7 @@ pub async fn connect_transport(transport: &EngineTransport) -> anyhow::Result<Co
                 .stdin(std::process::Stdio::piped())
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::inherit())
-                .kill_on_drop(false);
+                .kill_on_drop(true);
             // Detach the engine into its own process group so the driver can
             // SIGKILL the WHOLE subtree on timeout/error — goose forks its tool
             // subprocesses (shell / build commands) as grandchildren, and a
@@ -692,6 +730,7 @@ pub async fn connect_transport(transport: &EngineTransport) -> anyhow::Result<Co
             Ok(ConnectedTransport {
                 reader: TransportReader::ChildStdout(stdout),
                 writer: TransportWriter::ChildStdin(stdin),
+                process_group_guard: Some(ChildProcessGroupGuard::new(pgid)),
                 // Retain the Child so the driver can reap it on timeout / error.
                 child: Some(child),
                 // Group kill target for `kill_child` (see field docs).
@@ -5695,6 +5734,13 @@ where
                 // `tool_calls` counter and the ToolCall event stream must
                 // agree on "one logical call == one event" — otherwise the
                 // counter says 1 but the CLI shows 3 invocations.
+                if update
+                    .get("toolCallId")
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| pending_tool_names.contains_key(id))
+                {
+                    continue;
+                }
                 tool_calls += 1;
                 // IDLE WATCHDOG: a tool call is pending → the engine is
                 // executing something and no events reach the client until
@@ -10220,6 +10266,63 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn goose_tool_pending_bookkeeping_is_idempotent_by_call_id() {
+        let update_call = |id: &str, status: &str| {
+            update(
+                "goose-test-session-1",
+                serde_json::json!({
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": id,
+                    "title": "shared-tool",
+                    "kind": "shell",
+                    "status": status
+                }),
+            )
+        };
+        let terminal = |id: &str| {
+            update(
+                "goose-test-session-1",
+                serde_json::json!({
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": id,
+                    "status": "completed"
+                }),
+            )
+        };
+        let outbound = vec![
+            update_call("call-1", "pending"),
+            update_call("call-1", "pending"), // duplicate call id
+            update_call("call-2", "pending"),
+            update(
+                "goose-test-session-1",
+                serde_json::json!({
+                    "sessionUpdate": "tool_result_update",
+                    "name": "shared-tool"
+                }),
+            ),
+            terminal("call-1"),
+            terminal("call-2"),
+        ];
+        let (_, run, events) = drive_against_mock(outbound, false, ApprovalPolicy::Allowlist).await;
+        assert_eq!(run.tool_calls, 2);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, AgentEvent::ToolCall { .. }))
+                .count(),
+            2
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, AgentEvent::ToolResult { .. }))
+                .count(),
+            2,
+            "no-id result must consume one matching call id so its later update is ignored"
+        );
+    }
+
+    #[tokio::test]
     async fn goose_drive_tool_call_update_does_not_increment_tool_calls() {
         // Companion to the test above: even if the fix is reduced to
         // "never emit ToolCall for tool_call_update" but accidentally
@@ -10976,6 +11079,7 @@ mod tests {
         let mut conn = ConnectedTransport {
             reader: TransportReader::ChildStdout(stdout),
             writer: TransportWriter::ChildStdin(stdin),
+            process_group_guard: Some(ChildProcessGroupGuard::new(Some(pid as i32))),
             child: Some(child),
             pgid: Some(pid as i32),
         };
@@ -11047,6 +11151,7 @@ mod tests {
         let mut conn = ConnectedTransport {
             reader: TransportReader::ChildStdout(stdout),
             writer: TransportWriter::ChildStdin(stdin),
+            process_group_guard: Some(ChildProcessGroupGuard::new(Some(parent_pid as i32))),
             child: Some(child),
             // As the production spawn does: the child leads its own group, so
             // its pid is the pgid.
@@ -11154,6 +11259,7 @@ mod tests {
         let mut conn = ConnectedTransport {
             reader: TransportReader::ChildStdout(stdout),
             writer: TransportWriter::ChildStdin(stdin),
+            process_group_guard: Some(ChildProcessGroupGuard::new(Some(pid as i32))),
             child: Some(child),
             pgid: Some(pid as i32),
         };
@@ -11222,6 +11328,7 @@ mod tests {
         let mut conn2 = ConnectedTransport {
             reader: TransportReader::ChildStdout(stdout2),
             writer: TransportWriter::ChildStdin(stdin2),
+            process_group_guard: Some(ChildProcessGroupGuard::new(Some(pid2 as i32))),
             child: Some(child2),
             pgid: Some(pid2 as i32),
         };
@@ -14440,6 +14547,7 @@ done
         let mut conn = ConnectedTransport {
             reader: TransportReader::ChildStdout(stdout),
             writer: TransportWriter::ChildStdin(stdin),
+            process_group_guard: Some(ChildProcessGroupGuard::new(Some(pid as i32))),
             child: Some(child),
             pgid: Some(pid as i32),
         };
@@ -14492,6 +14600,7 @@ done
         let mut conn = ConnectedTransport {
             reader: TransportReader::ChildStdout(stdout),
             writer: TransportWriter::ChildStdin(stdin),
+            process_group_guard: Some(ChildProcessGroupGuard::new(Some(pid as i32))),
             child: Some(child),
             pgid: Some(pid as i32),
         };
