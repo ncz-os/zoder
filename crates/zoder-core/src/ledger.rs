@@ -1139,6 +1139,13 @@ const LOCK_BACKOFF_START: Duration = Duration::from_millis(5);
 /// Backoff ceiling: 100 ms, reached after five doublings.
 const LOCK_BACKOFF_MAX: Duration = Duration::from_millis(100);
 
+/// Return the effective lock budget for a caller-bounded ledger operation.
+/// The caller's deadline remains a hard ceiling even when the configured
+/// ledger lock budget opts out of its own bound.
+pub fn bounded_ledger_lock_timeout(caller_bound: Duration) -> Duration {
+    ledger_lock_budget().map_or(caller_bound, |configured| configured.min(caller_bound))
+}
+
 /// The configured ledger lock budget. `None` means unbounded.
 fn ledger_lock_budget() -> Option<Duration> {
     let raw = std::env::var(LEDGER_LOCK_TIMEOUT_ENV).unwrap_or_default();
@@ -1497,9 +1504,7 @@ impl Ledger {
         &self,
         lock_timeout: Duration,
     ) -> anyhow::Result<BillableReservation> {
-        let budget =
-            ledger_lock_budget().map_or(lock_timeout, |configured| configured.min(lock_timeout));
-        self.reserve_billable_with_budget(Some(budget))
+        self.reserve_billable_with_budget(Some(bounded_ledger_lock_timeout(lock_timeout)))
     }
 
     fn reserve_billable_with_budget(

@@ -63,6 +63,16 @@ use zoder_core::{
 };
 use zoder_mcp_server::{run_server, RoutingContext as McpRoutingContext};
 
+fn agent_event_has_watchdog_activity(ev: &AgentEvent) -> bool {
+    match ev {
+        AgentEvent::Text(text) | AgentEvent::Thought(text) => !text.trim().is_empty(),
+        AgentEvent::ToolCall { .. } | AgentEvent::ToolResult { .. } => true,
+        AgentEvent::Approval { .. } | AgentEvent::Usage { .. } | AgentEvent::Utilization { .. } => {
+            false
+        }
+    }
+}
+
 /// Serialize an AgentEvent to a JSONL line (one JSON object per line).
 /// Returns None if the event should not be serialized (e.g., empty events).
 fn agent_event_to_jsonl(ev: &AgentEvent) -> Option<String> {
@@ -13712,26 +13722,20 @@ pub(crate) async fn agentic_turn(
             None
         };
         let activity_for_events = activity.clone();
-        let tool_pending = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let tool_pending = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let tool_pending_for_events = tool_pending.clone();
         let dispatch = run_agent_dispatch(engine_kind, &chain_opts, |ev| {
             if let Some(activity) = &activity_for_events {
-                if matches!(
-                    ev,
-                    AgentEvent::Text(_)
-                        | AgentEvent::Thought(_)
-                        | AgentEvent::ToolCall { .. }
-                        | AgentEvent::ToolResult { .. }
-                ) {
+                if agent_event_has_watchdog_activity(&ev) {
                     activity.notify_one();
                 }
             }
             match ev {
                 AgentEvent::ToolCall { .. } => {
-                    tool_pending_for_events.store(true, std::sync::atomic::Ordering::Relaxed)
+                    agentic::tool_activity_started(&tool_pending_for_events)
                 }
                 AgentEvent::ToolResult { .. } => {
-                    tool_pending_for_events.store(false, std::sync::atomic::Ordering::Relaxed)
+                    agentic::tool_activity_finished(&tool_pending_for_events)
                 }
                 _ => {}
             }
@@ -24844,6 +24848,19 @@ mod substitution_visibility_tests {
 mod events_file_tests {
     //! Tests for the --events-file JSONL event stream feature.
     use super::*;
+
+    #[test]
+    fn whitespace_only_text_and_thought_are_not_watchdog_activity() {
+        assert!(!agent_event_has_watchdog_activity(&AgentEvent::Text(
+            "  \n\t".into()
+        )));
+        assert!(!agent_event_has_watchdog_activity(&AgentEvent::Thought(
+            String::new()
+        )));
+        assert!(agent_event_has_watchdog_activity(&AgentEvent::Text(
+            "answer".into()
+        )));
+    }
 
     #[test]
     fn agent_event_to_jsonl_text_produces_valid_json() {

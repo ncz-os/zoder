@@ -306,6 +306,8 @@ impl FailureCode {
     }
 
     /// The process exit code for this failure.
+    /// `NoProgress` uses reserved watchdog code 70 while remaining Transient,
+    /// so callers can retry it under the ordinary transient retry policy.
     pub(crate) const fn exit_code(self) -> i32 {
         if matches!(self, FailureCode::NoProgress) {
             70
@@ -776,6 +778,19 @@ fn classify_message_code(lower: &str) -> Option<FailureCode> {
         return Some(FailureCode::DiffTooLarge);
     }
 
+    // The engine never confirmed a cancel: the worktree may be tainted.
+    if has_word(lower, "author cancellation unconfirmed")
+        || has_word(lower, "cancel not confirmed")
+        || has_word(lower, "cancellation deadline expired")
+    {
+        return Some(FailureCode::CancelUnconfirmed);
+    }
+    // no_progress is wrapped by reviewer and loop context, so match its
+    // explicit marker token anywhere, while keeping cancel-unconfirmed more specific.
+    if has_word(lower, "no_progress:") {
+        return Some(FailureCode::NoProgress);
+    }
+
     // The review completed and blocked the change.
     if has_word(lower, "review blocked") || has_word(lower, "requests changes") {
         return Some(FailureCode::ReviewBlocked);
@@ -791,14 +806,6 @@ fn classify_message_code(lower: &str) -> Option<FailureCode> {
         return Some(FailureCode::ReviewersUnavailable);
     }
 
-    // The engine never confirmed a cancel: the worktree may be tainted.
-    if has_word(lower, "author cancellation unconfirmed")
-        || has_word(lower, "cancel not confirmed")
-        || has_word(lower, "cancellation deadline expired")
-    {
-        return Some(FailureCode::CancelUnconfirmed);
-    }
-
     // The author turn hit its wall-clock budget, or failed outright.
     if has_word(lower, "author turn timed out") || has_word(lower, "author timeout") {
         return Some(FailureCode::AuthorTimeout);
@@ -808,10 +815,6 @@ fn classify_message_code(lower: &str) -> Option<FailureCode> {
         || has_word(lower, "author failed")
     {
         return Some(FailureCode::AuthorFailed);
-    }
-
-    if lower.trim_start().starts_with("no_progress:") {
-        return Some(FailureCode::NoProgress);
     }
 
     // The run was refused by policy.
@@ -1067,6 +1070,16 @@ mod tests {
             assert_eq!(FailureClass::from_str_exact(c.as_str()), Some(*c));
         }
         assert_eq!(FailureClass::from_str_exact("fatal"), None);
+    }
+
+    #[test]
+    fn wrapped_no_progress_is_classified_before_review_incomplete_with_exit_70() {
+        let message = "review incomplete: reviewer glm: no_progress: idle";
+        let (code, _) = classify_message(message).expect("wrapped no_progress is recognized");
+        let classified = ClassifiedFailure::new(code, message);
+        assert_eq!(code, FailureCode::NoProgress);
+        assert_eq!(classified.class(), FailureClass::Transient);
+        assert_eq!(classified.exit_code(), 70);
     }
 
     #[test]
@@ -1644,6 +1657,14 @@ mod tests {
                 FailureCode::AuthorTimeout,
             ),
             ("no_progress: idle", FailureCode::NoProgress),
+            (
+                "no_progress: idle; author cancellation unconfirmed",
+                FailureCode::CancelUnconfirmed,
+            ),
+            (
+                "review incomplete: reviewer glm: no_progress: idle",
+                FailureCode::NoProgress,
+            ),
             ("author turn did not finish", FailureCode::AuthorFailed),
             (
                 "loop author turn violated free policy (use --allow-paid to permit)",

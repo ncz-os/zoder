@@ -692,6 +692,11 @@ impl ReviewerError {
     }
 }
 
+fn reviewer_ledger_lock_timeout(caller_deadline: std::time::Duration) -> std::time::Duration {
+    std::time::Duration::from_secs_f64(zoder_core::ledger::DEFAULT_LEDGER_LOCK_TIMEOUT_SECS)
+        .min(caller_deadline)
+}
+
 fn reviewer_retry_same_model(
     error: &zoder_core::ProviderError,
     attempt: u32,
@@ -766,6 +771,43 @@ mod reviewer_watchdog_policy_tests {
         let balance = provider.stream_chat().await.unwrap_err();
         assert!(!reviewer_retry_same_model(&balance, 0, 3));
         assert_eq!(provider.attempts, 1);
+    }
+
+    #[tokio::test]
+    async fn retry_attempt_does_not_inherit_prior_provider_activity() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let seen = AtomicBool::new(false);
+        let mut provider = FakeProvider {
+            error: error(zoder_core::ErrKind::RateLimit, Some(429), "rate limited"),
+            attempts: 0,
+        };
+        seen.store(true, Ordering::Relaxed); // attempt 1 streamed bytes
+        let first = provider.stream_chat().await.unwrap_err();
+        assert!(reviewer_retry_same_model(&first, 0, 2));
+        seen.store(false, Ordering::Relaxed); // reset at attempt 2 start
+        let mut stalled = error(zoder_core::ErrKind::Timeout, None, "no_progress: idle");
+        mark_synthesized_no_progress_emitted(&mut stalled, seen.load(Ordering::Relaxed));
+        assert!(!stalled.emitted);
+        assert!(reviewer_retry_same_model(&stalled, 1, 2));
+    }
+
+    #[test]
+    fn reviewer_ledger_bound_ignores_no_progress_timeout_and_caps_at_caller_deadline() {
+        let _zero = crate::test_env::EnvGuard::set_var("ZODER_NO_PROGRESS_S", Some("0"));
+        assert_eq!(
+            reviewer_ledger_lock_timeout(std::time::Duration::from_secs(90)),
+            std::time::Duration::from_secs(30)
+        );
+        drop(_zero);
+        let _large = crate::test_env::EnvGuard::set_var("ZODER_NO_PROGRESS_S", Some("86400"));
+        assert_eq!(
+            reviewer_ledger_lock_timeout(std::time::Duration::from_secs(90)),
+            std::time::Duration::from_secs(30)
+        );
+        assert_eq!(
+            reviewer_ledger_lock_timeout(std::time::Duration::from_secs(10)),
+            std::time::Duration::from_secs(10)
+        );
     }
 
     #[test]
@@ -2450,22 +2492,17 @@ async fn dispatch_reviewer_for_model(
     // slowing failure detection for the others.
     let activity = std::sync::Arc::new(tokio::sync::Notify::new());
     let provider_activity_seen = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let provider = match OpenAiProvider::new_with_request_timeout_s(
-        provider_cfg,
-        Some(crate::provider_request_timeout_s_for_model(
-            cli,
-            &eng.cfg,
-            Some(&eng.engine_models),
-            model,
-        )),
-    ) {
-        Ok(p) => p
-            .with_wait_notices(!cli.quiet)
-            .with_request_stream(provider_cfg.stream)
-            .with_activity(activity.clone())
-            .with_activity_seen(provider_activity_seen.clone()),
-        Err(e) => return Err(ReviewerError::fatal(format!("constructing provider: {e}"))),
-    };
+    let request_timeout_s =
+        crate::provider_request_timeout_s_for_model(cli, &eng.cfg, Some(&eng.engine_models), model);
+    let provider =
+        match OpenAiProvider::new_with_request_timeout_s(provider_cfg, Some(request_timeout_s)) {
+            Ok(p) => p
+                .with_wait_notices(!cli.quiet)
+                .with_request_stream(provider_cfg.stream)
+                .with_activity(activity.clone())
+                .with_activity_seen(provider_activity_seen.clone()),
+            Err(e) => return Err(ReviewerError::fatal(format!("constructing provider: {e}"))),
+        };
 
     // Gated models are never queried blindly: a cached or freshly probed health
     // check gates the first query, and an open breaker skips the model so the
@@ -2571,6 +2608,8 @@ async fn dispatch_reviewer_for_model(
         Ok(()) => {}
     }
 
+    // Health-probe bytes are not reviewer-answer output.
+    provider_activity_seen.store(false, std::sync::atomic::Ordering::Relaxed);
     let mut attempt = 0u32;
     let mut server_failures = 0u32;
     let mut ledger_wait = std::time::Duration::ZERO;
@@ -2582,8 +2621,9 @@ async fn dispatch_reviewer_for_model(
         // its unknown-cost row before the retry proceeds.
         let reservation_path = ledger_path.clone();
         let reserve_started = std::time::Instant::now();
-        let reservation_timeout =
-            no_progress_timeout_from_env().max(std::time::Duration::from_secs(1));
+        let reservation_timeout = zoder_core::ledger::bounded_ledger_lock_timeout(
+            reviewer_ledger_lock_timeout(std::time::Duration::from_secs(request_timeout_s)),
+        );
         let reserved = tokio::task::spawn_blocking(move || {
             Ledger::new(&reservation_path).reserve_billable_bounded(reservation_timeout)
         })
@@ -2593,7 +2633,7 @@ async fn dispatch_reviewer_for_model(
             Ok(Ok(r)) => r,
             Ok(Err(e)) => {
                 return Err(ReviewerError::fatal(format!(
-                    "reserving ledger entry before reviewer dispatch: {e}"
+                    "reserving ledger entry before reviewer dispatch (lock bound {reservation_timeout:?}): {e}"
                 )));
             }
             Err(e) => {
@@ -2609,6 +2649,9 @@ async fn dispatch_reviewer_for_model(
             )));
         }
 
+        // Each attempt gets an independent emitted/activity bit. A retry after
+        // provider bytes must not inherit the prior attempt's output state.
+        provider_activity_seen.store(false, std::sync::atomic::Ordering::Relaxed);
         let provider_result = match no_progress_watchdog(
             provider.stream_chat(&req, None),
             activity.clone(),
@@ -8314,6 +8357,18 @@ pub(crate) struct AuthorPhaseError {
 
 /// Runs a future until it completes or its externally signalled activity has
 /// been idle for `idle_for`. Each notification starts a fresh idle window.
+pub(crate) fn tool_activity_started(pending: &std::sync::atomic::AtomicUsize) {
+    pending.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(crate) fn tool_activity_finished(pending: &std::sync::atomic::AtomicUsize) {
+    let _ = pending.fetch_update(
+        std::sync::atomic::Ordering::Relaxed,
+        std::sync::atomic::Ordering::Relaxed,
+        |count| Some(count.saturating_sub(1)),
+    );
+}
+
 pub(crate) async fn no_progress_watchdog<F: std::future::Future>(
     future: F,
     activity: std::sync::Arc<tokio::sync::Notify>,
@@ -8326,7 +8381,7 @@ pub(crate) async fn no_progress_watchdog_with_tool_state<F: std::future::Future>
     future: F,
     activity: std::sync::Arc<tokio::sync::Notify>,
     idle_for: std::time::Duration,
-    tool_pending: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    tool_pending: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
 ) -> Result<F::Output, ()> {
     if idle_for.is_zero() {
         return Ok(future.await);
@@ -8336,7 +8391,7 @@ pub(crate) async fn no_progress_watchdog_with_tool_state<F: std::future::Future>
     loop {
         if tool_pending
             .as_ref()
-            .is_some_and(|p| p.load(std::sync::atomic::Ordering::Relaxed))
+            .is_some_and(|p| p.load(std::sync::atomic::Ordering::Relaxed) > 0)
         {
             tokio::select! {
                 result = &mut future => return Ok(result),
@@ -10238,6 +10293,7 @@ fn loop_failure(
             code,
             crate::failure::FailureCode::AuthorTimeout
                 | crate::failure::FailureCode::CancelUnconfirmed
+                | crate::failure::FailureCode::NoProgress
         )
     });
     let class = if let Some(code) = watchdog_code {
@@ -13626,14 +13682,14 @@ mod tests {
 
     #[tokio::test]
     async fn watchdog_is_suspended_while_tool_call_is_pending() {
-        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::atomic::{AtomicUsize, Ordering};
         let activity = std::sync::Arc::new(tokio::sync::Notify::new());
-        let pending = std::sync::Arc::new(AtomicBool::new(true));
+        let pending = std::sync::Arc::new(AtomicUsize::new(1));
         let work_pending = pending.clone();
         let work_activity = activity.clone();
         let work = async move {
             tokio::time::sleep(std::time::Duration::from_millis(45)).await;
-            work_pending.store(false, Ordering::Relaxed);
+            work_pending.store(0, Ordering::Relaxed);
             work_activity.notify_one();
             9
         };
@@ -13646,6 +13702,18 @@ mod tests {
         .await
         .expect("pending tool activity suspends idle timeout");
         assert_eq!(result, 9);
+    }
+
+    #[test]
+    fn overlapping_tool_results_leave_remaining_call_pending() {
+        let pending = std::sync::atomic::AtomicUsize::new(0);
+        tool_activity_started(&pending);
+        tool_activity_started(&pending);
+        tool_activity_finished(&pending);
+        assert_eq!(pending.load(std::sync::atomic::Ordering::Relaxed), 1);
+        tool_activity_finished(&pending);
+        tool_activity_finished(&pending); // stray/duplicate result floors at zero
+        assert_eq!(pending.load(std::sync::atomic::Ordering::Relaxed), 0);
     }
 
     #[test]
