@@ -1296,6 +1296,8 @@ struct Delta {
     reasoning_content: Option<String>,
     #[serde(default)]
     reasoning: Option<String>,
+    #[serde(default)]
+    tool_calls: Option<Vec<serde_json::Value>>,
 }
 
 /// Non-streaming chat-completion response shape (subset we consume).
@@ -3560,6 +3562,21 @@ the model spent the whole {}-token budget before producing any content",
                         saw_length_finish = true;
                     }
                     let StreamChoice { delta, .. } = choice;
+                    let meaningful_text = [
+                        delta.content.as_deref(),
+                        delta.reasoning_content.as_deref(),
+                        delta.reasoning.as_deref(),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .any(|text| text.chars().any(|c| !c.is_whitespace()));
+                    let meaningful_tool = delta
+                        .tool_calls
+                        .as_ref()
+                        .is_some_and(|calls| !calls.is_empty());
+                    if meaningful_text || meaningful_tool {
+                        self.note_activity();
+                    }
                     // Arm the idle guard on the first non-empty delta of any
                     // kind — answer content or reasoning. See
                     // `saw_generation`; this is what closes the
@@ -4032,6 +4049,21 @@ the model spent the whole {}-token budget before producing any content",
                                 .and_then(|d| d.get("text"))
                                 .and_then(|t| t.as_str())
                                 .unwrap_or_default();
+                            let delta = val.get("delta");
+                            let thinking = delta
+                                .and_then(|d| d.get("thinking"))
+                                .and_then(|v| v.as_str())
+                                .unwrap_or_default();
+                            let input_json = delta
+                                .and_then(|d| d.get("partial_json"))
+                                .and_then(|v| v.as_str())
+                                .unwrap_or_default();
+                            if [piece, thinking, input_json]
+                                .into_iter()
+                                .any(|text| text.chars().any(|c| !c.is_whitespace()))
+                            {
+                                self.note_activity();
+                            }
                             if !piece.is_empty() {
                                 self.note_meaningful_activity(piece);
                                 saw_text = true;

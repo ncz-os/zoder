@@ -783,6 +783,10 @@ pub struct BillableReservation {
     ts_utc: DateTime<Utc>,
     owner_lock: Option<File>,
     owner_lock_path: PathBuf,
+    /// Caller-bounded ledger lock budget shared by arm/reconcile/drop after
+    /// reservation. `None` preserves the configured unbounded mode for legacy
+    /// synchronous callers; async dispatches use `reserve_billable_bounded`.
+    lock_timeout: Option<Duration>,
 }
 
 const RESERVATION_PROVIDER: &str = "__zoder_reservation__";
@@ -869,7 +873,7 @@ impl BillableReservation {
             anyhow::bail!("billable reservation is already armed");
         }
         let lock = open_lock_file(&self.lock_path)?;
-        lock_exclusive_bounded(&lock, &self.lock_path)?;
+        self.lock_for_operation(&lock)?;
         let mut file = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -951,7 +955,7 @@ impl BillableReservation {
         line[..json.len()].copy_from_slice(&json);
         line[self.slot_bytes - 1] = b'\n';
         let lock = open_lock_file(&self.lock_path)?;
-        lock_exclusive_bounded(&lock, &self.lock_path)?;
+        self.lock_for_operation(&lock)?;
         let mut file = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -988,7 +992,7 @@ impl BillableReservation {
         line[..json.len()].copy_from_slice(&json);
         line[self.slot_bytes - 1] = b'\n';
         let lock = open_lock_file(&self.lock_path)?;
-        lock_exclusive_bounded(&lock, &self.lock_path)?;
+        self.lock_for_operation(&lock)?;
         let mut file = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -1008,6 +1012,14 @@ impl BillableReservation {
         // the slot into an unknown-cost row instead of leaving it armed.
         self.reconciled = true;
         Ok(())
+    }
+
+    fn lock_for_operation(&self, lock: &File) -> anyhow::Result<()> {
+        if let Some(timeout) = self.lock_timeout {
+            lock_exclusive_with_timeout(lock, &self.lock_path, timeout)
+        } else {
+            lock_exclusive_bounded(lock, &self.lock_path)
+        }
     }
 }
 
@@ -1080,7 +1092,7 @@ impl Drop for BillableReservation {
             // (`self.owner_lock.take()`), which is that scan's precondition.
             // Never panic, never wait past the budget.
             if let Ok(lock) = open_lock_file(&self.lock_path) {
-                match lock_exclusive_bounded(&lock, &self.lock_path) {
+                match self.lock_for_operation(&lock) {
                     Ok(()) => {
                         if let Ok(mut file) = std::fs::OpenOptions::new()
                             .read(true)
@@ -1613,6 +1625,7 @@ impl Ledger {
             ts_utc: pending.ts_utc,
             owner_lock: Some(owner_lock),
             owner_lock_path,
+            lock_timeout,
         })
     }
 
@@ -4875,6 +4888,22 @@ mod lock_deadline_tests {
             ledger
                 .record(&row())
                 .expect("an absurd budget must still record");
+        });
+    }
+
+    #[test]
+    fn bounded_reservation_carries_caller_lock_budget_into_arm_and_drop() {
+        with_budget(0.0, || {
+            let dir = tempfile::tempdir().unwrap();
+            let ledger = Ledger::new(&dir.path().join("ledger.jsonl"));
+            let caller_bound = Duration::from_millis(40);
+            let reservation = ledger.reserve_billable_bounded(caller_bound).unwrap();
+            assert_eq!(
+                reservation.lock_timeout,
+                Some(caller_bound),
+                "ZODER_LEDGER_LOCK_TIMEOUT_S=0 must not make later reservation operations unbounded"
+            );
+            drop(reservation);
         });
     }
 
