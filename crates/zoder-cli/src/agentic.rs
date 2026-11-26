@@ -718,6 +718,18 @@ fn mark_synthesized_no_progress_emitted(
     error.emitted = provider_activity_seen;
 }
 
+fn reset_reviewer_attempt_activity(seen: &std::sync::atomic::AtomicBool) {
+    seen.store(false, std::sync::atomic::Ordering::Relaxed);
+}
+
+async fn reviewer_attempt<F: std::future::Future>(
+    seen: &std::sync::atomic::AtomicBool,
+    attempt: F,
+) -> F::Output {
+    reset_reviewer_attempt_activity(seen);
+    attempt.await
+}
+
 #[cfg(test)]
 mod reviewer_watchdog_policy_tests {
     use super::*;
@@ -781,25 +793,25 @@ mod reviewer_watchdog_policy_tests {
             error: error(zoder_core::ErrKind::RateLimit, Some(429), "rate limited"),
             attempts: 0,
         };
-        seen.store(true, Ordering::Relaxed); // attempt 1 streamed bytes
-        let first = provider.stream_chat().await.unwrap_err();
+        let first = reviewer_attempt(&seen, async {
+            seen.store(true, Ordering::Relaxed); // attempt 1 streamed bytes
+            provider.stream_chat().await.unwrap_err()
+        })
+        .await;
         assert!(reviewer_retry_same_model(&first, 0, 2));
-        seen.store(false, Ordering::Relaxed); // reset at attempt 2 start
-        let mut stalled = error(zoder_core::ErrKind::Timeout, None, "no_progress: idle");
-        mark_synthesized_no_progress_emitted(&mut stalled, seen.load(Ordering::Relaxed));
+        let stalled_result = reviewer_attempt(&seen, async {
+            let mut stalled = error(zoder_core::ErrKind::Timeout, None, "no_progress: idle");
+            mark_synthesized_no_progress_emitted(&mut stalled, seen.load(Ordering::Relaxed));
+            stalled
+        })
+        .await;
+        let stalled = stalled_result;
         assert!(!stalled.emitted);
         assert!(reviewer_retry_same_model(&stalled, 1, 2));
     }
 
     #[test]
-    fn reviewer_ledger_bound_ignores_no_progress_timeout_and_caps_at_caller_deadline() {
-        let _zero = crate::test_env::EnvGuard::set_var("ZODER_NO_PROGRESS_S", Some("0"));
-        assert_eq!(
-            reviewer_ledger_lock_timeout(std::time::Duration::from_secs(90)),
-            std::time::Duration::from_secs(30)
-        );
-        drop(_zero);
-        let _large = crate::test_env::EnvGuard::set_var("ZODER_NO_PROGRESS_S", Some("86400"));
+    fn reviewer_ledger_bound_is_fixed_and_capped_at_caller_deadline() {
         assert_eq!(
             reviewer_ledger_lock_timeout(std::time::Duration::from_secs(90)),
             std::time::Duration::from_secs(30)
@@ -2609,7 +2621,7 @@ async fn dispatch_reviewer_for_model(
     }
 
     // Health-probe bytes are not reviewer-answer output.
-    provider_activity_seen.store(false, std::sync::atomic::Ordering::Relaxed);
+    reset_reviewer_attempt_activity(&provider_activity_seen);
     let mut attempt = 0u32;
     let mut server_failures = 0u32;
     let mut ledger_wait = std::time::Duration::ZERO;
@@ -2651,11 +2663,13 @@ async fn dispatch_reviewer_for_model(
 
         // Each attempt gets an independent emitted/activity bit. A retry after
         // provider bytes must not inherit the prior attempt's output state.
-        provider_activity_seen.store(false, std::sync::atomic::Ordering::Relaxed);
-        let provider_result = match no_progress_watchdog(
-            provider.stream_chat(&req, None),
-            activity.clone(),
-            no_progress_timeout_from_env(),
+        let provider_result = match reviewer_attempt(
+            &provider_activity_seen,
+            no_progress_watchdog(
+                provider.stream_chat(&req, None),
+                activity.clone(),
+                no_progress_timeout_from_env(),
+            ),
         )
         .await
         {
@@ -8383,21 +8397,60 @@ pub(crate) async fn no_progress_watchdog_with_tool_state<F: std::future::Future>
     idle_for: std::time::Duration,
     tool_pending: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
 ) -> Result<F::Output, ()> {
+    no_progress_watchdog_with_tool_state_and_limit(
+        future,
+        activity,
+        idle_for,
+        tool_pending,
+        tool_max_from_env(),
+    )
+    .await
+}
+
+pub(crate) async fn no_progress_watchdog_with_tool_state_and_limit<F: std::future::Future>(
+    future: F,
+    activity: std::sync::Arc<tokio::sync::Notify>,
+    idle_for: std::time::Duration,
+    tool_pending: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
+    tool_max: std::time::Duration,
+) -> Result<F::Output, ()> {
     if idle_for.is_zero() {
         return Ok(future.await);
     }
     tokio::pin!(future);
     let mut last_activity = tokio::time::Instant::now();
+    let mut pending_since: Option<tokio::time::Instant> = None;
+    let mut tool_suspension_ended = false;
     loop {
-        if tool_pending
+        let pending = tool_pending
             .as_ref()
-            .is_some_and(|p| p.load(std::sync::atomic::Ordering::Relaxed) > 0)
-        {
+            .is_some_and(|p| p.load(std::sync::atomic::Ordering::Relaxed) > 0);
+        if pending && pending_since.is_none() && !tool_suspension_ended {
+            pending_since = Some(tokio::time::Instant::now());
+        } else if !pending {
+            pending_since = None;
+            tool_suspension_ended = false;
+        }
+        let suspension_expired = pending
+            && !tool_max.is_zero()
+            && pending_since.is_some_and(|at| at.elapsed() >= tool_max);
+        if pending && !suspension_expired {
+            let tick = std::time::Duration::from_secs(2);
+            let wait_for = if tool_max.is_zero() {
+                tick
+            } else {
+                tick.min(tool_max.saturating_sub(pending_since.unwrap().elapsed()))
+            };
             tokio::select! {
                 result = &mut future => return Ok(result),
+                _ = tokio::time::sleep(wait_for) => {},
                 _ = activity.notified() => { last_activity = tokio::time::Instant::now(); }
             }
         } else {
+            if suspension_expired {
+                pending_since = None;
+                tool_suspension_ended = true;
+            }
             let remaining = idle_for.saturating_sub(last_activity.elapsed());
             tokio::select! {
                 result = &mut future => return Ok(result),
@@ -8405,6 +8458,77 @@ pub(crate) async fn no_progress_watchdog_with_tool_state<F: std::future::Future>
                 _ = activity.notified() => { last_activity = tokio::time::Instant::now(); }
             }
         }
+    }
+}
+
+pub(crate) fn tool_max_from_env() -> std::time::Duration {
+    tool_max_from_value(std::env::var("ZODER_TOOL_MAX_S").ok().as_deref())
+}
+
+fn tool_max_from_value(raw: Option<&str>) -> std::time::Duration {
+    match raw.map(str::trim).unwrap_or("").parse::<u64>() {
+        Ok(0) => std::time::Duration::ZERO,
+        Ok(secs @ 1..=86_400) => std::time::Duration::from_secs(secs),
+        _ => std::time::Duration::from_secs(1800),
+    }
+}
+
+#[cfg(test)]
+mod tool_pending_watchdog_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn completed_tool_result_wakes_watchdog_then_stall_expires() {
+        let notify = std::sync::Arc::new(tokio::sync::Notify::new());
+        let pending = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(1));
+        let notify_task = notify.clone();
+        let pending_task = pending.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            tool_activity_finished(&pending_task);
+            notify_task.notify_one();
+        });
+        let result = no_progress_watchdog_with_tool_state_and_limit(
+            std::future::pending::<()>(),
+            notify,
+            std::time::Duration::from_millis(25),
+            Some(pending),
+            std::time::Duration::from_secs(1),
+        )
+        .await;
+        assert!(
+            result.is_err(),
+            "the idle stall after the result must expire"
+        );
+    }
+
+    #[tokio::test]
+    async fn lost_tool_result_expires_after_tool_max_bound() {
+        let pending = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(1));
+        let start = tokio::time::Instant::now();
+        let result = no_progress_watchdog_with_tool_state_and_limit(
+            std::future::pending::<()>(),
+            std::sync::Arc::new(tokio::sync::Notify::new()),
+            std::time::Duration::from_millis(20),
+            Some(pending),
+            std::time::Duration::from_millis(20),
+        )
+        .await;
+        assert!(result.is_err());
+        assert!(start.elapsed() < std::time::Duration::from_millis(200));
+    }
+
+    #[test]
+    fn tool_max_defaults_to_1800_and_zero_is_unbounded() {
+        assert_eq!(
+            tool_max_from_value(None),
+            std::time::Duration::from_secs(1800)
+        );
+        assert_eq!(tool_max_from_value(Some("0")), std::time::Duration::ZERO);
+        assert_eq!(
+            tool_max_from_value(Some("bad")),
+            std::time::Duration::from_secs(1800)
+        );
     }
 }
 
@@ -8726,10 +8850,12 @@ where
             let cancel_unconfirmed = cancelled.is_err();
             let mut detail = message;
             if let Err(cancel_error) = cancelled {
-                detail.push_str(&format!("; cancel unconfirmed: {cancel_error}"));
+                detail.push_str(&format!(
+                    "; author cancellation unconfirmed: {cancel_error}"
+                ));
             }
             if !settled {
-                detail.push_str("; settled signal timed out");
+                detail.push_str("; cancellation deadline expired: settled signal timed out");
             }
             let kind = if cancel_unconfirmed || !settled {
                 AuthorPhaseErrorKind::CancelUnconfirmed

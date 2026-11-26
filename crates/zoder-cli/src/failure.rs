@@ -785,15 +785,15 @@ fn classify_message_code(lower: &str) -> Option<FailureCode> {
     {
         return Some(FailureCode::CancelUnconfirmed);
     }
-    // no_progress is wrapped by reviewer and loop context, so match its
-    // explicit marker token anywhere, while keeping cancel-unconfirmed more specific.
-    if has_word(lower, "no_progress:") {
-        return Some(FailureCode::NoProgress);
-    }
-
     // The review completed and blocked the change.
     if has_word(lower, "review blocked") || has_word(lower, "requests changes") {
         return Some(FailureCode::ReviewBlocked);
+    }
+
+    // no_progress is wrapped by reviewer and loop context, so match its
+    // explicit marker token anywhere, after more specific review/cancel outcomes.
+    if has_word(lower, "no_progress:") {
+        return Some(FailureCode::NoProgress);
     }
 
     // No reviewer produced a verdict.
@@ -1660,6 +1660,18 @@ mod tests {
             (
                 "no_progress: idle; author cancellation unconfirmed",
                 FailureCode::CancelUnconfirmed,
+            ),
+            (
+                "no_progress: idle; author cancellation unconfirmed: cancel transport failed",
+                FailureCode::CancelUnconfirmed,
+            ),
+            (
+                "no_progress: idle; cancellation deadline expired: settled signal timed out",
+                FailureCode::CancelUnconfirmed,
+            ),
+            (
+                "review blocked: provider output quoted `no_progress: idle`",
+                FailureCode::ReviewBlocked,
             ),
             (
                 "review incomplete: reviewer glm: no_progress: idle",

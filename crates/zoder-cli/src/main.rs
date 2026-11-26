@@ -73,6 +73,18 @@ fn agent_event_has_watchdog_activity(ev: &AgentEvent) -> bool {
     }
 }
 
+fn update_tool_pending_for_event(
+    ev: &AgentEvent,
+    pending: &std::sync::atomic::AtomicUsize,
+) -> bool {
+    match ev {
+        AgentEvent::ToolCall { .. } => agentic::tool_activity_started(pending),
+        AgentEvent::ToolResult { .. } => agentic::tool_activity_finished(pending),
+        _ => {}
+    }
+    agent_event_has_watchdog_activity(ev)
+}
+
 /// Serialize an AgentEvent to a JSONL line (one JSON object per line).
 /// Returns None if the event should not be serialized (e.g., empty events).
 fn agent_event_to_jsonl(ev: &AgentEvent) -> Option<String> {
@@ -13726,18 +13738,11 @@ pub(crate) async fn agentic_turn(
         let tool_pending_for_events = tool_pending.clone();
         let dispatch = run_agent_dispatch(engine_kind, &chain_opts, |ev| {
             if let Some(activity) = &activity_for_events {
-                if agent_event_has_watchdog_activity(&ev) {
+                if update_tool_pending_for_event(&ev, &tool_pending_for_events) {
                     activity.notify_one();
                 }
-            }
-            match ev {
-                AgentEvent::ToolCall { .. } => {
-                    agentic::tool_activity_started(&tool_pending_for_events)
-                }
-                AgentEvent::ToolResult { .. } => {
-                    agentic::tool_activity_finished(&tool_pending_for_events)
-                }
-                _ => {}
+            } else {
+                update_tool_pending_for_event(&ev, &tool_pending_for_events);
             }
             // Write event to JSONL file if configured
             if let Some(ref mut writer) = events_writer {
@@ -13792,11 +13797,12 @@ pub(crate) async fn agentic_turn(
             }
         });
         let dispatched = if let Some(activity) = activity.clone() {
-            match agentic::no_progress_watchdog_with_tool_state(
+            match agentic::no_progress_watchdog_with_tool_state_and_limit(
                 dispatch,
                 activity,
                 agentic::no_progress_timeout_from_env(),
                 Some(tool_pending),
+                agentic::tool_max_from_env(),
             )
             .await
             {
@@ -24860,6 +24866,18 @@ mod events_file_tests {
         assert!(agent_event_has_watchdog_activity(&AgentEvent::Text(
             "answer".into()
         )));
+    }
+
+    #[test]
+    fn overlapping_tool_results_leave_remaining_call_pending() {
+        let pending = std::sync::atomic::AtomicUsize::new(0);
+        update_tool_pending_for_event(&AgentEvent::ToolCall { name: "a".into() }, &pending);
+        update_tool_pending_for_event(&AgentEvent::ToolCall { name: "b".into() }, &pending);
+        assert!(update_tool_pending_for_event(
+            &AgentEvent::ToolResult { name: "a".into() },
+            &pending
+        ));
+        assert_eq!(pending.load(std::sync::atomic::Ordering::Relaxed), 1);
     }
 
     #[test]

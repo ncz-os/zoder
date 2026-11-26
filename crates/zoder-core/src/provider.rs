@@ -2109,6 +2109,15 @@ impl OpenAiProvider {
         }
     }
 
+    fn note_meaningful_activity(&self, text: &str) -> bool {
+        if text.chars().any(|c| !c.is_whitespace()) {
+            self.note_activity();
+            true
+        } else {
+            false
+        }
+    }
+
     /// Set the time-to-first-token budget (see `first_token_timeout_s` in
     /// provider config). Replaces the value resolved from the config.
     pub fn with_first_token_timeout_s(mut self, secs: Option<u64>) -> Self {
@@ -2334,7 +2343,6 @@ impl OpenAiProvider {
             let Some(chunk) = next else {
                 break;
             };
-            self.note_activity();
             let chunk = chunk.map_err(classify_reqwest)?;
             if body.len().saturating_add(chunk.len()) > MAX_RESPONSE_BYTES {
                 return Err(ProviderError::new(
@@ -3365,7 +3373,6 @@ the model spent the whole {}-token budget before producing any content",
             let Some(chunk) = next else {
                 break;
             };
-            self.note_activity();
             let bytes = chunk.map_err(|e| {
                 let mut pe = classify_reqwest(e);
                 pe.emitted = emitted;
@@ -3597,6 +3604,7 @@ the model spent the whole {}-token budget before producing any content",
                         // a newline.
                         if piece.chars().any(|c| !c.is_whitespace()) {
                             saw_content = true;
+                            self.note_meaningful_activity(&piece);
                         }
                         chunk_count += 1;
                         content.push_str(&piece);
@@ -3872,7 +3880,6 @@ the model spent the whole {}-token budget before producing any content",
             let Some(chunk) = next else {
                 break;
             };
-            self.note_activity();
             let bytes = chunk.map_err(|e| {
                 let mut pe = classify_reqwest(e);
                 pe.emitted = emitted;
@@ -4026,6 +4033,7 @@ the model spent the whole {}-token budget before producing any content",
                                 .and_then(|t| t.as_str())
                                 .unwrap_or_default();
                             if !piece.is_empty() {
+                                self.note_meaningful_activity(piece);
                                 saw_text = true;
                                 if content.len().saturating_add(piece.len()) > MAX_CONTENT_BYTES {
                                     return Err(fail(
@@ -4289,7 +4297,6 @@ the model spent the whole {}-token budget before producing any content",
             let Some(chunk) = next else {
                 break;
             };
-            self.note_activity();
             let bytes = chunk.map_err(|e| {
                 let mut pe = classify_reqwest(e);
                 pe.emitted = emitted;
@@ -4426,6 +4433,11 @@ the model spent the whole {}-token budget before producing any content",
                     // summary, function-call arguments) proves generation
                     // has begun, so the idle guard arms on it.
                     if event_type.is_some_and(|t| t.ends_with(".delta")) {
+                        let delta = val
+                            .get("delta")
+                            .and_then(|delta| delta.as_str())
+                            .unwrap_or_default();
+                        self.note_meaningful_activity(delta);
                         if !saw_generation {
                             telemetry.first_token_ms =
                                 Some((headers_wait + loop_started.elapsed()).as_millis() as u64);
@@ -6492,6 +6504,19 @@ mod usage_frame_tests {
         let result = provider_at(&uri).stream_chat(&request(true), None).await;
         task.await.unwrap();
         result
+    }
+
+    #[test]
+    fn keepalives_and_whitespace_do_not_count_as_provider_activity() {
+        let provider = provider_at("http://127.0.0.1:1");
+        let seen = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let provider = provider.with_activity_seen(seen.clone());
+        assert!(!provider.note_meaningful_activity(" \n\t"));
+        assert!(!seen.load(std::sync::atomic::Ordering::Relaxed));
+        // SSE comments and other keepalives do not call the parsed-delta
+        // activity hook; only a non-whitespace content/tool delta does.
+        assert!(provider.note_meaningful_activity("text delta"));
+        assert!(seen.load(std::sync::atomic::Ordering::Relaxed));
     }
 
     #[tokio::test]
