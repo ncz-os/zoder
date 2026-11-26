@@ -990,13 +990,15 @@ pub fn backoff_delay(
     let jitter = rand::thread_rng().gen_range(0.8..1.2);
     let mut delay = Duration::from_millis((capped as f64 * jitter) as u64);
     if let Some(floor) = overload_floor {
-        if floor > delay {
-            delay = floor;
+        let bounded = floor.min(Duration::from_secs(MAX_RETRY_AFTER_SECS));
+        if bounded > delay {
+            delay = bounded;
         }
     }
     if let Some(ra) = retry_after {
-        if ra > delay {
-            delay = ra;
+        let bounded = ra.min(Duration::from_secs(MAX_RETRY_AFTER_SECS));
+        if bounded > delay {
+            delay = bounded;
         }
     }
     delay
@@ -4796,6 +4798,25 @@ mod tests {
         assert!(d >= Duration::from_secs(9));
         // No floor (standalone default): attempt 0 stays sub-second.
         assert!(backoff_delay(0, None, None) < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn retry_after_cannot_pin_a_review_attempt_beyond_one_minute() {
+        // ProviderError can be constructed by adapters and test providers,
+        // bypassing retry_after_value's parser cap. Keep the actual sleep
+        // bounded at the common backoff boundary too.
+        assert!(
+            backoff_delay(0, Some(Duration::from_secs(86_400)), None)
+                <= Duration::from_secs(MAX_RETRY_AFTER_SECS)
+        );
+    }
+
+    #[test]
+    fn overload_floor_cannot_pin_a_review_attempt_beyond_one_minute() {
+        assert!(
+            backoff_delay(0, None, Some(Duration::from_secs(86_400)))
+                <= Duration::from_secs(MAX_RETRY_AFTER_SECS)
+        );
     }
 
     #[test]

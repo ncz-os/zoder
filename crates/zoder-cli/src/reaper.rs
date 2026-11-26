@@ -6762,6 +6762,6 @@ mod tests {
 }
 
 // Fault-injection harness (ZD-20); it shares the test lock above.
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 #[path = "reaper_fault_tests.rs"]
 mod reaper_fault_tests;

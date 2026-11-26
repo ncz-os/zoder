@@ -7736,7 +7736,7 @@ Explain the root cause and the fix when done.\n\nTask: {task_txt}"
     // the fix for the DB2 field test where `rescue` timed out at 600s with
     // nothing to show for it.
     let engine_kind = crate::resolve_engine_kind(cli)?;
-    let t = crate::agentic_turn(cli, engine_kind, prompt, None, !cli.json, None).await?;
+    let t = crate::agentic_turn(cli, engine_kind, prompt, None, !cli.json, None, None).await?;
     // The session was already recorded when the engine minted it (see
     // `reaper::note_session`), which is what lets a SIGTERM mid-turn cancel it.
 
@@ -8115,6 +8115,8 @@ pub(crate) enum AuthorPhaseErrorKind {
     /// The watchdog fired and the daemon never confirmed the cancel: the turn
     /// may still be running, so its tree is not a finished turn.
     CancelUnconfirmed,
+    /// The turn produced no provider or tool activity for the configured idle budget.
+    NoProgress,
 }
 
 impl AuthorPhaseErrorKind {
@@ -8124,6 +8126,7 @@ impl AuthorPhaseErrorKind {
             AuthorPhaseErrorKind::Failed { .. } => "failed",
             AuthorPhaseErrorKind::TimedOut => "timed_out",
             AuthorPhaseErrorKind::CancelUnconfirmed => "cancel_unconfirmed",
+            AuthorPhaseErrorKind::NoProgress => "no_progress",
         }
     }
 
@@ -8141,6 +8144,7 @@ impl AuthorPhaseErrorKind {
             AuthorPhaseErrorKind::CancelUnconfirmed => {
                 crate::failure::FailureCode::CancelUnconfirmed
             }
+            AuthorPhaseErrorKind::NoProgress => crate::failure::FailureCode::NoProgress,
         }
     }
 
@@ -8150,6 +8154,7 @@ impl AuthorPhaseErrorKind {
             AuthorPhaseErrorKind::Failed { timed_out: false },
             AuthorPhaseErrorKind::TimedOut,
             AuthorPhaseErrorKind::CancelUnconfirmed,
+            AuthorPhaseErrorKind::NoProgress,
         ]
         .into_iter()
         .find(|kind| kind.as_str() == name)
@@ -8166,12 +8171,42 @@ pub(crate) struct AuthorPhaseError {
     pub(crate) message: String,
 }
 
+/// Runs a future until it completes or its externally signalled activity has
+/// been idle for `idle_for`. Each notification starts a fresh idle window.
+pub(crate) async fn no_progress_watchdog<F: std::future::Future>(
+    future: F,
+    activity: std::sync::Arc<tokio::sync::Notify>,
+    idle_for: std::time::Duration,
+) -> Result<F::Output, ()> {
+    tokio::pin!(future);
+    loop {
+        tokio::select! {
+            result = &mut future => return Ok(result),
+            _ = tokio::time::sleep(idle_for) => return Err(()),
+            _ = activity.notified() => {}
+        }
+    }
+}
+
+pub(crate) fn no_progress_timeout_from_env() -> std::time::Duration {
+    std::env::var("ZODER_NO_PROGRESS_S")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|v| *v > 0)
+        .map(std::time::Duration::from_secs)
+        .unwrap_or(std::time::Duration::from_secs(600))
+}
+
 impl AuthorPhaseError {
     /// A turn error, passed through verbatim.
     fn failed(message: String) -> Self {
         Self {
-            kind: AuthorPhaseErrorKind::Failed {
-                timed_out: text_reads_as_timeout(&message),
+            kind: if message.contains("no_progress:") {
+                AuthorPhaseErrorKind::NoProgress
+            } else {
+                AuthorPhaseErrorKind::Failed {
+                    timed_out: text_reads_as_timeout(&message),
+                }
             },
             message,
         }
@@ -11000,6 +11035,7 @@ validation command and make it pass.\n\n{feedback}\n\nOriginal task (for referen
         ));
         let session_id_for_cancel = active_session.clone();
         let session_tracker = active_session.clone();
+        let activity = std::sync::Arc::new(tokio::sync::Notify::new());
         let turn = match author_phase_with_cancel(
             loop_timeout_secs,
             cli.quiet,
@@ -11012,6 +11048,7 @@ validation command and make it pass.\n\n{feedback}\n\nOriginal task (for referen
                     continuity.clone(),
                     false,
                     None,
+                    Some(activity),
                 ),
             ),
             async move {
@@ -11479,6 +11516,7 @@ pick a faster model with `-m` for the loop. Preserving partial edits and continu
                 },
                 "author_cancel_unconfirmed": cancel_unconfirmed,
                 "author_error_kind": author_err_kind.map(AuthorPhaseErrorKind::as_str),
+                "no_progress": author_err_kind == Some(AuthorPhaseErrorKind::NoProgress),
                 "tool_calls": turn.as_ref().map(|t| t.run.tool_calls).unwrap_or(0),
                 "diff_lines": diff_lines,
                 "substance": format!("{:?}", diff_substance),
@@ -12022,6 +12060,7 @@ or comment together with an explicit statement that no blocking defect exists.\n
             "author_model": author_model,
             "author_error": author_error,
             "author_error_kind": author_err_kind.map(AuthorPhaseErrorKind::as_str),
+            "no_progress": author_err_kind == Some(AuthorPhaseErrorKind::NoProgress),
             "reviewer_model": reviewer_model,
             "tool_calls": tool_calls,
             "author_outcome": author_outcome,
@@ -12548,6 +12587,7 @@ where>` and stop; otherwise keep editing until the check passes.\n\n",
         // budget fact, not a verdict about the work.
         "deadline_secs": deadline_secs,
         "deadline_reached": deadline_hit,
+        "no_progress": iterations.iter().any(|it| it["no_progress"] == true),
         // Present only for a run stopped by the free-policy gate: the reason
         // the loop stopped, carried in the document instead of being lost
         // with a mid-loop `bail!`.
@@ -13351,6 +13391,35 @@ pub(crate) fn cmd_cancel(_cli: &crate::Cli, job: Option<String>) -> anyhow::Resu
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn no_progress_watchdog_expires_a_stalled_attempt() {
+        let activity = std::sync::Arc::new(tokio::sync::Notify::new());
+        let result = no_progress_watchdog(
+            std::future::pending::<()>(),
+            activity,
+            std::time::Duration::from_millis(20),
+        )
+        .await;
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn no_progress_watchdog_allows_steady_slow_activity() {
+        let activity = std::sync::Arc::new(tokio::sync::Notify::new());
+        let sender = activity.clone();
+        let work = async move {
+            for _ in 0..4 {
+                tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+                sender.notify_one();
+            }
+            42
+        };
+        let result = no_progress_watchdog(work, activity, std::time::Duration::from_millis(25))
+            .await
+            .expect("steady progress must reset idle timeout");
+        assert_eq!(result, 42);
+    }
 
     /// Load the engine for a test that drives the review path directly.
     /// `run_loop_review_once`, `complete_review_chunks` and the reviewer

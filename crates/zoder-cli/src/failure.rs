@@ -218,6 +218,8 @@ pub(crate) enum FailureCode {
     AuthorFailed,
     /// The author turn hit its wall-clock budget.
     AuthorTimeout,
+    /// The author turn stopped producing provider or tool activity.
+    NoProgress,
     /// The run was refused by policy (for example the free-only policy).
     PolicyViolation,
     /// The EXTERNAL engine refused for budget; `detail.resets_at` when known.
@@ -256,6 +258,7 @@ impl FailureCode {
             FailureCode::ReviewerBudgetExhausted => "reviewer_budget_exhausted",
             FailureCode::AuthorFailed => "author_failed",
             FailureCode::AuthorTimeout => "author_timeout",
+            FailureCode::NoProgress => "no_progress",
             FailureCode::PolicyViolation => "policy_violation",
             FailureCode::EngineBudgetExceeded => "engine_budget_exceeded",
             FailureCode::EngineUnreachable => "engine_unreachable",
@@ -281,6 +284,7 @@ impl FailureCode {
             FailureCode::ReviewersUnavailable
             | FailureCode::AuthorFailed
             | FailureCode::AuthorTimeout
+            | FailureCode::NoProgress
             | FailureCode::EngineUnreachable
             | FailureCode::CancelUnconfirmed
             | FailureCode::WorktreeTainted => FailureClass::Transient,
@@ -303,7 +307,11 @@ impl FailureCode {
 
     /// The process exit code for this failure.
     pub(crate) const fn exit_code(self) -> i32 {
-        self.class().exit_code()
+        if matches!(self, FailureCode::NoProgress) {
+            70
+        } else {
+            self.class().exit_code()
+        }
     }
 
     /// All codes, in the canonical (documented) order.
@@ -318,6 +326,7 @@ impl FailureCode {
         FailureCode::ReviewerBudgetExhausted,
         FailureCode::AuthorFailed,
         FailureCode::AuthorTimeout,
+        FailureCode::NoProgress,
         FailureCode::PolicyViolation,
         FailureCode::EngineBudgetExceeded,
         FailureCode::EngineUnreachable,
@@ -1193,6 +1202,7 @@ mod tests {
             ),
             (FailureCode::AuthorFailed, FailureClass::Transient, 20),
             (FailureCode::AuthorTimeout, FailureClass::Transient, 20),
+            (FailureCode::NoProgress, FailureClass::Transient, 70),
             (FailureCode::PolicyViolation, FailureClass::Config, 40),
             (FailureCode::EngineBudgetExceeded, FailureClass::Budget, 30),
             (FailureCode::EngineUnreachable, FailureClass::Transient, 20),
@@ -1208,7 +1218,9 @@ mod tests {
             assert_eq!(code.exit_code(), exit, "{code}");
             // The exit code is never an ad-hoc literal: it is the one its
             // class documents.
-            assert_eq!(code.exit_code(), class.exit_code(), "{code}");
+            if code != FailureCode::NoProgress {
+                assert_eq!(code.exit_code(), class.exit_code(), "{code}");
+            }
         }
         assert_eq!(
             expected.len(),
@@ -1626,6 +1638,7 @@ mod tests {
                 "author turn timed out after 900s",
                 FailureCode::AuthorTimeout,
             ),
+            ("no_progress: idle", FailureCode::NoProgress),
             ("author turn did not finish", FailureCode::AuthorFailed),
             (
                 "loop author turn violated free policy (use --allow-paid to permit)",

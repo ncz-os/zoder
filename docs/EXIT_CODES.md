@@ -75,6 +75,7 @@ different failure.
 | `reviewer_budget_exhausted` | `config`    | 40   | The reviewer spent its whole output budget (twice) on hidden reasoning. Raise `max_tokens` or lower the reasoning effort. |
 | `author_failed`             | `transient` | 20   | The author turn failed outright (no in-place timeout).                                                     |
 | `author_timeout`            | `transient` | 20   | The author turn hit its wall-clock budget.                                                                 |
+| `no_progress`                | `transient` | 70   | No provider bytes or tool activity arrived within `ZODER_NO_PROGRESS_S`.                                   |
 | `policy_violation`          | `config`    | 40   | The run was refused by policy (for example the free-only policy).                                          |
 | `engine_budget_exceeded`    | `budget`    | 30   | The EXTERNAL engine refused for budget; `detail.resets_at` when known.                                     |
 | `engine_unreachable`        | `transient` | 20   | The agent engine (the `zeroclaw` daemon) could not be reached at all.                                      |
@@ -111,6 +112,8 @@ internal-class outcome: nothing to fix, nothing to retry).
   unclassified error.
 - `60` — infrastructure: the daemon is at session capacity. Cool down at
   fleet level (no retry-budget charge); do not hot-loop the invocation.
+- `70` — no progress: the author produced no provider bytes or tool activity
+  within the configured idle window; retry through the next model rung.
 - `75` — reserved for the oneshot refusal band. Never assigned to a review /
   loop code.
 - `78` — a zoder budget-cap decline on the oneshot (`exec`) path

@@ -12992,6 +12992,7 @@ pub(crate) async fn agentic_turn(
     continuity: Option<AgentSession>,
     stream_output: bool,
     events_file: Option<String>,
+    activity: Option<std::sync::Arc<tokio::sync::Notify>>,
 ) -> anyhow::Result<TurnResult> {
     let eng = Engine::load()?;
     let mut health = HealthStore::load(&eng.cfg.health_path);
@@ -13710,7 +13711,11 @@ pub(crate) async fn agentic_turn(
         } else {
             None
         };
-        match run_agent_dispatch(engine_kind, &chain_opts, |ev| {
+        let activity_for_events = activity.clone();
+        let dispatch = run_agent_dispatch(engine_kind, &chain_opts, |ev| {
+            if let Some(activity) = &activity_for_events {
+                activity.notify_one();
+            }
             // Write event to JSONL file if configured
             if let Some(ref mut writer) = events_writer {
                 if let Some(json_line) = agent_event_to_jsonl(&ev) {
@@ -13762,9 +13767,24 @@ pub(crate) async fn agentic_turn(
                 AgentEvent::Usage { .. } => {}
                 AgentEvent::Utilization { .. } => {}
             }
-        })
-        .await
-        {
+        });
+        let dispatched = if let Some(activity) = activity.clone() {
+            match agentic::no_progress_watchdog(
+                dispatch,
+                activity,
+                agentic::no_progress_timeout_from_env(),
+            )
+            .await
+            {
+                Ok(result) => result,
+                Err(()) => Err(anyhow::anyhow!(
+                    "no_progress: no provider bytes or tool activity within ZODER_NO_PROGRESS_S"
+                )),
+            }
+        } else {
+            dispatch.await
+        };
+        match dispatched {
             Ok(r) => {
                 // Lock in this candidate's identity for the cost /
                 // ledger / health reconciliation below. Anything that
@@ -14131,7 +14151,7 @@ pub(crate) async fn cmd_exec_agentic(
     let prompt = read_prompt(prompt)?;
     validate_task(&prompt)?;
 
-    let t = agentic_turn(cli, engine_kind, prompt, None, !cli.json, events_file).await?;
+    let t = agentic_turn(cli, engine_kind, prompt, None, !cli.json, events_file, None).await?;
 
     if let Some(path) = output_last_message.as_deref() {
         goose::write_last_message(path, &t.run.content)?;
