@@ -714,11 +714,9 @@ fn mark_stream_stall_as_no_progress(error: &mut zoder_core::ProviderError) {
     }
 }
 
-fn mark_synthesized_no_progress_emitted(
-    error: &mut zoder_core::ProviderError,
-    provider_activity_seen: bool,
-) {
-    error.emitted = provider_activity_seen;
+fn mark_reviewer_no_progress_undelivered(error: &mut zoder_core::ProviderError) {
+    // Reviewer dispatch has no answer sink; parsed deltas were never delivered.
+    error.emitted = false;
 }
 
 fn reset_reviewer_attempt_activity(seen: &std::sync::atomic::AtomicBool) {
@@ -887,7 +885,7 @@ mod reviewer_watchdog_policy_tests {
         assert!(reviewer_retry_same_model(&first, 0, 2));
         let stalled_result = reviewer_attempt(&seen, async {
             let mut stalled = error(zoder_core::ErrKind::Timeout, None, "no_progress: idle");
-            mark_synthesized_no_progress_emitted(&mut stalled, seen.load(Ordering::Relaxed));
+            mark_reviewer_no_progress_undelivered(&mut stalled);
             stalled
         })
         .await;
@@ -931,9 +929,7 @@ mod reviewer_watchdog_policy_tests {
     #[test]
     fn synthesized_no_progress_preserves_prior_provider_output() {
         let mut error = zoder_core::ProviderError::default();
-        mark_synthesized_no_progress_emitted(&mut error, true);
-        assert!(error.emitted);
-        mark_synthesized_no_progress_emitted(&mut error, false);
+        mark_reviewer_no_progress_undelivered(&mut error);
         assert!(!error.emitted);
     }
 
@@ -2809,10 +2805,7 @@ async fn dispatch_reviewer_for_model(
                         "no_progress: reviewer provider stream idle for {:?}",
                         no_progress_timeout
                     );
-                    mark_synthesized_no_progress_emitted(
-                        &mut error,
-                        provider_activity_seen.load(std::sync::atomic::Ordering::Relaxed),
-                    );
+                    mark_reviewer_no_progress_undelivered(&mut error);
                     error
                 }),
             };

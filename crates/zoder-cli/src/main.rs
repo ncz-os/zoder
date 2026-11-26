@@ -77,13 +77,25 @@ fn update_tool_pending_for_event(
     ev: &AgentEvent,
     pending: &std::sync::atomic::AtomicUsize,
     generation: &std::sync::atomic::AtomicU64,
+    pending_by_name: &mut std::collections::HashMap<String, usize>,
 ) -> bool {
     match ev {
-        AgentEvent::ToolCall { .. } => {
+        AgentEvent::ToolCall { name } => {
+            *pending_by_name.entry(name.clone()).or_default() += 1;
             generation.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             agentic::tool_activity_started(pending)
         }
-        AgentEvent::ToolResult { .. } => agentic::tool_activity_finished(pending),
+        AgentEvent::ToolResult { name } => {
+            if let Some(count) = pending_by_name.get_mut(name) {
+                if *count > 0 {
+                    *count -= 1;
+                    if *count == 0 {
+                        pending_by_name.remove(name);
+                    }
+                    agentic::tool_activity_finished(pending);
+                }
+            }
+        }
         _ => {}
     }
     agent_event_has_watchdog_activity(ev)
@@ -13740,6 +13752,12 @@ pub(crate) async fn agentic_turn(
         let activity_for_events = activity.clone();
         let tool_pending = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let tool_pending_for_events = tool_pending.clone();
+        let pending_by_name_for_events =
+            std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::<
+                String,
+                usize,
+            >::new()));
+        let pending_by_name = pending_by_name_for_events.clone();
         let tool_generation = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
         let tool_generation_for_events = tool_generation.clone();
         let dispatch = run_agent_dispatch(engine_kind, &chain_opts, |ev| {
@@ -13748,6 +13766,7 @@ pub(crate) async fn agentic_turn(
                     &ev,
                     &tool_pending_for_events,
                     &tool_generation_for_events,
+                    &mut pending_by_name.lock().expect("pending tool map lock"),
                 ) {
                     activity.notify_one();
                 }
@@ -13756,6 +13775,7 @@ pub(crate) async fn agentic_turn(
                     &ev,
                     &tool_pending_for_events,
                     &tool_generation_for_events,
+                    &mut pending_by_name.lock().expect("pending tool map lock"),
                 );
             }
             // Write event to JSONL file if configured
@@ -13797,7 +13817,9 @@ pub(crate) async fn agentic_turn(
                     let _ = std::io::stdout().flush();
                 }
                 AgentEvent::Thought(t) => {
-                    eprint!("{t}");
+                    if cli.show_reasoning {
+                        eprint!("{t}");
+                    }
                 }
                 AgentEvent::ToolCall { name } => {
                     crate::oplog!("tool", "\n[tool] {name}");
@@ -24878,6 +24900,9 @@ mod events_file_tests {
         assert!(!agent_event_has_watchdog_activity(&AgentEvent::Thought(
             String::new()
         )));
+        assert!(agent_event_has_watchdog_activity(&AgentEvent::Thought(
+            "thinking...".into()
+        )));
         assert!(agent_event_has_watchdog_activity(&AgentEvent::Text(
             "answer".into()
         )));
@@ -24887,22 +24912,42 @@ mod events_file_tests {
     fn overlapping_tool_results_leave_remaining_call_pending() {
         let pending = std::sync::atomic::AtomicUsize::new(0);
         let generation = std::sync::atomic::AtomicU64::new(0);
+        let mut pending_by_name = std::collections::HashMap::new();
         update_tool_pending_for_event(
             &AgentEvent::ToolCall { name: "a".into() },
             &pending,
             &generation,
+            &mut pending_by_name,
         );
         update_tool_pending_for_event(
             &AgentEvent::ToolCall { name: "b".into() },
             &pending,
             &generation,
+            &mut pending_by_name,
         );
         assert!(update_tool_pending_for_event(
             &AgentEvent::ToolResult { name: "a".into() },
             &pending,
             &generation,
+            &mut pending_by_name,
         ));
         assert_eq!(pending.load(std::sync::atomic::Ordering::Relaxed), 1);
+        // A duplicate/stray result for A must not consume B's pending slot.
+        update_tool_pending_for_event(
+            &AgentEvent::ToolResult { name: "a".into() },
+            &pending,
+            &generation,
+            &mut pending_by_name,
+        );
+        assert_eq!(pending.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert_eq!(pending_by_name.get("b"), Some(&1));
+        update_tool_pending_for_event(
+            &AgentEvent::ToolResult { name: "b".into() },
+            &pending,
+            &generation,
+            &mut pending_by_name,
+        );
+        assert_eq!(pending.load(std::sync::atomic::Ordering::Relaxed), 0);
     }
 
     #[test]

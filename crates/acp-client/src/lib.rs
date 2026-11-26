@@ -1838,7 +1838,7 @@ fn settle_outcome(
 #[allow(clippy::too_many_arguments)]
 async fn drain_after_cancel<R, F>(
     reader: &mut R,
-    show_reasoning: bool,
+    _show_reasoning: bool,
     on_event: &mut F,
     content: &mut String,
     content_bytes: &mut u64,
@@ -1901,7 +1901,7 @@ where
                     }
                 }
             }
-            "agent_thought_chunk" if show_reasoning => {
+            "agent_thought_chunk" => {
                 if let Some(t) = params.get("text").and_then(Value::as_str) {
                     on_event(AgentEvent::Thought(t.to_string()));
                 }
@@ -3604,7 +3604,7 @@ async fn drive<F: FnMut(AgentEvent)>(
                     on_event(AgentEvent::Text(t.to_string()));
                 }
             }
-            "agent_thought_chunk" if opts.show_reasoning => {
+            "agent_thought_chunk" => {
                 if let Some(t) = params.get("text").and_then(Value::as_str) {
                     on_event(AgentEvent::Thought(t.to_string()));
                 }
@@ -5219,6 +5219,7 @@ where
     // engine is executing something and that wait is bounded by the turn's
     // total budget, not by the idle window.
     let mut pending_tool_calls: u32 = 0;
+    let mut pending_tool_names = HashMap::<String, String>::new();
     // Structured reason for a non-completed turn (idle timeout today).
     let mut failure_detail: Option<String> = None;
     let outcome: AgentOutcome = loop {
@@ -5636,7 +5637,7 @@ where
                     on_event(AgentEvent::Text(t));
                 }
             }
-            "agent_thought_chunk" if opts.show_reasoning => {
+            "agent_thought_chunk" => {
                 if let Some(t) = extract_text_content(update.get("content")) {
                     on_event(AgentEvent::Thought(t));
                 }
@@ -5696,16 +5697,37 @@ where
                     .and_then(Value::as_str)
                     .unwrap_or("tool")
                     .to_string();
+                if let Some(id) = update.get("toolCallId").and_then(Value::as_str) {
+                    pending_tool_names.insert(id.to_string(), name.clone());
+                }
                 on_event(AgentEvent::ToolCall { name });
             }
+            "tool_call_update" => {
+                let status = update.get("status").and_then(Value::as_str).unwrap_or("");
+                if matches!(status, "completed" | "failed") {
+                    if let Some(id) = update.get("toolCallId").and_then(Value::as_str) {
+                        if let Some(name) = pending_tool_names.remove(id) {
+                            pending_tool_calls = pending_tool_calls.saturating_sub(1);
+                            watchdog.set_tool_wait(pending_tool_calls > 0);
+                            on_event(AgentEvent::ToolResult { name });
+                        }
+                    }
+                }
+            }
             "tool_result_update" | "tool_result" => {
-                let name = update
-                    .get("toolCallId")
-                    .or_else(|| update.get("name"))
-                    .or_else(|| update.get("toolName"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("tool")
-                    .to_string();
+                let id = update.get("toolCallId").and_then(Value::as_str);
+                let name = match id {
+                    Some(id) => match pending_tool_names.remove(id) {
+                        Some(name) => name,
+                        None => continue,
+                    },
+                    None => update
+                        .get("name")
+                        .or_else(|| update.get("toolName"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("tool")
+                        .to_string(),
+                };
                 // IDLE WATCHDOG: the tool wait ends here (if no other tool
                 // is still pending), so the idle clock starts running again
                 // from this event.
@@ -10109,6 +10131,12 @@ mod tests {
                 .any(|e| matches!(e, AgentEvent::ToolCall { name } if name == "shell")),
             "the ToolCall event for call-1 must carry name=\"shell\""
         );
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, AgentEvent::ToolResult { name } if name == "shell")),
+            "completed tool_call_update must emit the matching ToolResult"
+        );
     }
 
     #[tokio::test]
@@ -10211,8 +10239,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn goose_drive_surfaces_reasoning_only_when_requested() {
-        // Thought events must be filtered by show_reasoning. Real shape:
+    async fn goose_drive_surfaces_reasoning_for_watchdog_when_display_is_off() {
+        // The CLI filters display; the driver always forwards activity. Real shape:
         // `params.update.sessionUpdate == "agent_thought_chunk"` with
         // content under `params.update.content`.
         let outbound = vec![update(
@@ -10227,15 +10255,15 @@ mod tests {
         assert!(
             events_off
                 .iter()
-                .all(|e| !matches!(e, AgentEvent::Thought(_))),
-            "Thought must NOT be surfaced when show_reasoning is off"
+                .any(|e| matches!(e, AgentEvent::Thought(t) if t == "thinking...")),
+            "Thought activity must reach the watchdog when display is off"
         );
         let (_, _, events_on) = drive_against_mock(outbound, true, ApprovalPolicy::Allowlist).await;
         assert!(
             events_on
                 .iter()
                 .any(|e| matches!(e, AgentEvent::Thought(t) if t == "thinking...")),
-            "Thought must be surfaced when show_reasoning is on"
+            "Thought must also be surfaced when display is on"
         );
     }
 
