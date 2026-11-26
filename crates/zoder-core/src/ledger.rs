@@ -1497,7 +1497,9 @@ impl Ledger {
         &self,
         lock_timeout: Duration,
     ) -> anyhow::Result<BillableReservation> {
-        self.reserve_billable_with_budget(Some(lock_timeout))
+        let budget =
+            ledger_lock_budget().map_or(lock_timeout, |configured| configured.min(lock_timeout));
+        self.reserve_billable_with_budget(Some(budget))
     }
 
     fn reserve_billable_with_budget(

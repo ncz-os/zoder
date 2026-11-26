@@ -732,16 +732,12 @@ pub(crate) fn classify_message(message: &str) -> Option<(FailureCode, Option<Str
 
 /// The lower-cased-message -> code half of [`classify_message`].
 fn classify_message_code(lower: &str) -> Option<FailureCode> {
-    if has_word(lower, "no_progress") {
-        return Some(FailureCode::NoProgress);
-    }
     // The EXTERNAL engine's budget refusal. Recognised FIRST: it is the most
     // specific marker, and a budget refusal can mention the daemon in its
     // own diagnostics.
     if has_word(lower, BUDGET_EXCEEDED_MARKER) {
         return Some(FailureCode::EngineBudgetExceeded);
     }
-
     // The daemon is at session capacity. Recognised SECOND (right after the
     // budget refusal): the marker the ACP client emits (`session_limit:`)
     // or the raw daemon shape (`Session limit reached (code -32001)`). The
@@ -812,6 +808,10 @@ fn classify_message_code(lower: &str) -> Option<FailureCode> {
         || has_word(lower, "author failed")
     {
         return Some(FailureCode::AuthorFailed);
+    }
+
+    if lower.trim_start().starts_with("no_progress:") {
+        return Some(FailureCode::NoProgress);
     }
 
     // The run was refused by policy.

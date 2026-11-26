@@ -990,9 +990,8 @@ pub fn backoff_delay(
     let jitter = rand::thread_rng().gen_range(0.8..1.2);
     let mut delay = Duration::from_millis((capped as f64 * jitter) as u64);
     if let Some(floor) = overload_floor {
-        let bounded = floor.min(Duration::from_secs(MAX_RETRY_AFTER_SECS));
-        if bounded > delay {
-            delay = bounded;
+        if floor > delay {
+            delay = floor;
         }
     }
     if let Some(ra) = retry_after {
@@ -1970,6 +1969,7 @@ pub struct OpenAiProvider {
     wait_notice_interval: Option<Duration>,
     /// Optional loop/review activity signal, notified for every received body chunk.
     activity: Option<std::sync::Arc<tokio::sync::Notify>>,
+    activity_seen: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// Test-only override for the post-`finish_reason` read grace
     /// (see [`Self::post_finish_grace`]); `None` in production.
     post_finish_grace_override: Option<Duration>,
@@ -2079,6 +2079,7 @@ impl OpenAiProvider {
             request_stream: p.stream.unwrap_or(false),
             wait_notice_interval: None,
             activity: None,
+            activity_seen: None,
             post_finish_grace_override: None,
             azure_api_version,
         })
@@ -2090,9 +2091,21 @@ impl OpenAiProvider {
         self
     }
 
+    /// Track whether any response body bytes have arrived for a caller-owned watchdog.
+    pub fn with_activity_seen(
+        mut self,
+        seen: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Self {
+        self.activity_seen = Some(seen);
+        self
+    }
+
     fn note_activity(&self) {
         if let Some(activity) = &self.activity {
             activity.notify_one();
+        }
+        if let Some(seen) = &self.activity_seen {
+            seen.store(true, std::sync::atomic::Ordering::Relaxed);
         }
     }
 
@@ -4831,10 +4844,10 @@ mod tests {
     }
 
     #[test]
-    fn overload_floor_cannot_pin_a_review_attempt_beyond_one_minute() {
+    fn overload_floor_is_not_capped_by_retry_after_limit() {
         assert!(
             backoff_delay(0, None, Some(Duration::from_secs(86_400)))
-                <= Duration::from_secs(MAX_RETRY_AFTER_SECS)
+                >= Duration::from_secs(86_400)
         );
     }
 

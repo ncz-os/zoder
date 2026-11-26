@@ -3054,7 +3054,7 @@ pub(crate) fn signal_if_same_process(_pid: u32, _expected: Option<u64>, _sig: i3
 // All Linux-only: they read /proc and spawn real processes.
 // ---------------------------------------------------------------------------
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::process::Command;
@@ -3247,6 +3247,7 @@ mod tests {
     /// Spawn the daemon fixture with its cwd in `cwd`, and wait until the whole
     /// shape is up: the daemon running in `cwd`, its helper recorded, the
     /// helper out in `helper_cwd`. Returns (daemon, helper).
+    #[cfg(target_os = "linux")]
     fn spawn_fake_daemon(
         exe: &Path,
         cwd: &Path,
@@ -3329,6 +3330,7 @@ mod tests {
     }
 
     /// `/proc/<pid>/cwd`, the way the reaper and the incident both see it.
+    #[cfg(target_os = "linux")]
     fn proc_cwd(pid: u32) -> Option<PathBuf> {
         std::fs::read_link(format!("/proc/{pid}/cwd"))
             .ok()
@@ -3587,6 +3589,7 @@ mod tests {
 
     /// A reaper that can select itself is a foot-gun; `/proc/self/cwd` is the
     /// workspace. zoder and every ancestor must be excluded outright.
+    #[cfg(target_os = "linux")]
     #[test]
     fn scan_never_selects_zoder_itself_or_its_ancestors() {
         let _lock = reap_test_lock();
@@ -5707,6 +5710,7 @@ mod tests {
     /// that predated the loop would be spared by the start-time rule alone,
     /// which is exactly the loophole that let this through in the first
     /// place.
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_shared_daemon_in_the_workspace_is_spared_and_an_ordinary_leftover_is_still_reaped() {
         let _lock = reap_test_lock();
@@ -6104,6 +6108,7 @@ mod tests {
     /// The executable arm spares the daemon by the exact file the spawn
     /// resolves. With no target there is nothing to spare it BY: the arm
     /// must not fall back to the name, and it must spare nothing at all.
+    #[cfg(target_os = "linux")]
     #[test]
     fn the_executable_arm_needs_a_target() {
         let dir = tempfile::tempdir().expect("tempdir");

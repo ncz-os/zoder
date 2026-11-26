@@ -13712,9 +13712,28 @@ pub(crate) async fn agentic_turn(
             None
         };
         let activity_for_events = activity.clone();
+        let tool_pending = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let tool_pending_for_events = tool_pending.clone();
         let dispatch = run_agent_dispatch(engine_kind, &chain_opts, |ev| {
             if let Some(activity) = &activity_for_events {
-                activity.notify_one();
+                if matches!(
+                    ev,
+                    AgentEvent::Text(_)
+                        | AgentEvent::Thought(_)
+                        | AgentEvent::ToolCall { .. }
+                        | AgentEvent::ToolResult { .. }
+                ) {
+                    activity.notify_one();
+                }
+            }
+            match ev {
+                AgentEvent::ToolCall { .. } => {
+                    tool_pending_for_events.store(true, std::sync::atomic::Ordering::Relaxed)
+                }
+                AgentEvent::ToolResult { .. } => {
+                    tool_pending_for_events.store(false, std::sync::atomic::Ordering::Relaxed)
+                }
+                _ => {}
             }
             // Write event to JSONL file if configured
             if let Some(ref mut writer) = events_writer {
@@ -13769,10 +13788,11 @@ pub(crate) async fn agentic_turn(
             }
         });
         let dispatched = if let Some(activity) = activity.clone() {
-            match agentic::no_progress_watchdog(
+            match agentic::no_progress_watchdog_with_tool_state(
                 dispatch,
                 activity,
                 agentic::no_progress_timeout_from_env(),
+                Some(tool_pending),
             )
             .await
             {
@@ -13801,6 +13821,14 @@ pub(crate) async fn agentic_turn(
                 break r;
             }
             Err(e) => {
+                // A watchdog timeout cancels the daemon turn in the enclosing
+                // author-phase guard. Never re-dispatch after this point: an
+                // earlier tool/edit may have side effects not represented by
+                // a completed run result.
+                if e.to_string().starts_with("no_progress:") {
+                    save_health(&health);
+                    return Err(e);
+                }
                 // Session-capacity refusal (FB110): the daemon is full,
                 // not the model broken. Every chain link would fail
                 // identically, so neither a breaker strike nor a fallback

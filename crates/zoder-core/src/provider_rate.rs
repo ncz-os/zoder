@@ -170,6 +170,7 @@ pub async fn wait_for_slot(
 /// Read + prune + append the sliding-window rate ledger under an exclusive
 /// flock. Returns `true` when a request may start NOW. `now_ms` is injectable
 /// for tests.
+#[cfg(test)]
 fn rate_admit(path: &Path, limit: u32, now_ms: u128) -> std::io::Result<bool> {
     rate_admit_with_budget(path, limit, now_ms, RATE_LEDGER_LOCK_TIMEOUT)
 }
@@ -258,13 +259,22 @@ pub async fn wait_for_rate_turn(
     loop {
         let path = path.clone();
         let limit = rate_limit;
+        let lock_timeout =
+            RATE_LEDGER_LOCK_TIMEOUT.min(queue_timeout.saturating_sub(started.elapsed()));
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis())
             .unwrap_or(0);
-        let admitted = tokio::task::spawn_blocking(move || rate_admit(&path, limit, now_ms))
-            .await
-            .unwrap_or(Ok(false))?;
+        let admitted = tokio::task::spawn_blocking(move || {
+            rate_admit_with_budget(&path, limit, now_ms, lock_timeout)
+        })
+        .await
+        .unwrap_or(Ok(false));
+        let admitted = match admitted {
+            Ok(admitted) => admitted,
+            Err(error) if error.kind() == std::io::ErrorKind::TimedOut => false,
+            Err(error) => return Err(error.into()),
+        };
         if admitted {
             return Ok(());
         }
@@ -319,6 +329,32 @@ pub async fn acquire(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn rate_lock_contention_uses_queue_timeout_not_hard_rate_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let path = rate_file(home, "held");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let holder = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        holder.lock_exclusive().unwrap();
+        let started = Instant::now();
+        let err = wait_for_rate_turn(home, "held", 1, Duration::from_millis(90), true)
+            .await
+            .expect_err("held flock should exhaust the configured queue budget");
+        assert!(err.to_string().contains("queued"), "{err}");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "{:?}",
+            started.elapsed()
+        );
+    }
 
     #[test]
     fn rate_ledger_lock_wait_is_bounded() {
