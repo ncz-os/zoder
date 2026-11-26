@@ -732,6 +732,9 @@ pub(crate) fn classify_message(message: &str) -> Option<(FailureCode, Option<Str
 
 /// The lower-cased-message -> code half of [`classify_message`].
 fn classify_message_code(lower: &str) -> Option<FailureCode> {
+    if has_word(lower, "no_progress") {
+        return Some(FailureCode::NoProgress);
+    }
     // The EXTERNAL engine's budget refusal. Recognised FIRST: it is the most
     // specific marker, and a budget refusal can mention the daemon in its
     // own diagnostics.
@@ -1014,6 +1017,7 @@ mod tests {
                 "reviewer_budget_exhausted",
                 "author_failed",
                 "author_timeout",
+                "no_progress",
                 "policy_violation",
                 "engine_budget_exceeded",
                 "engine_unreachable",
@@ -1147,6 +1151,7 @@ mod tests {
                 "reviewers_unavailable",
                 "author_failed",
                 "author_timeout",
+                "no_progress",
                 "engine_unreachable",
                 "cancel_unconfirmed",
                 "worktree_tainted",

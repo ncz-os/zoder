@@ -692,6 +692,110 @@ impl ReviewerError {
     }
 }
 
+fn reviewer_no_progress_error(model: &str, phase: &str) -> ReviewerError {
+    ReviewerError::FallbackWorthy {
+        message: format!(
+            "no_progress: reviewer {model} had no provider bytes or tool activity during {phase}"
+        ),
+        kind: zoder_core::ErrKind::Timeout,
+        status: None,
+        retry_after: None,
+        token_plan_resets_at: None,
+    }
+}
+
+fn reviewer_retry_same_model(
+    error: &zoder_core::ProviderError,
+    attempt: u32,
+    retries: u32,
+) -> bool {
+    error.retryable() && attempt < retries
+}
+
+fn mark_stream_stall_as_no_progress(error: &mut zoder_core::ProviderError) {
+    if error.message.starts_with("stream stalled:") {
+        error.message = format!("no_progress: {}", error.message);
+    }
+}
+
+#[cfg(test)]
+mod reviewer_watchdog_policy_tests {
+    use super::*;
+
+    struct FakeProvider {
+        error: zoder_core::ProviderError,
+        attempts: u32,
+    }
+
+    impl FakeProvider {
+        async fn stream_chat(&mut self) -> Result<(), zoder_core::ProviderError> {
+            self.attempts += 1;
+            Err(self.error.clone())
+        }
+    }
+
+    fn error(
+        kind: zoder_core::ErrKind,
+        status: Option<u16>,
+        message: &str,
+    ) -> zoder_core::ProviderError {
+        let mut error = zoder_core::ProviderError::default();
+        error.kind = kind;
+        error.status = status;
+        error.message = message.to_string();
+        error
+    }
+
+    #[tokio::test]
+    async fn a_fake_provider_returning_429_forever_stops_at_retry_budget() {
+        let mut provider = FakeProvider {
+            error: error(zoder_core::ErrKind::RateLimit, Some(429), "rate limited"),
+            attempts: 0,
+        };
+        let retries = 3;
+        for attempt in 0..=retries {
+            let rate_limited = provider.stream_chat().await.unwrap_err();
+            if !reviewer_retry_same_model(&rate_limited, attempt, retries) {
+                break;
+            }
+        }
+        assert_eq!(provider.attempts, retries + 1);
+    }
+
+    #[tokio::test]
+    async fn a_fake_402_insufficient_balance_ends_this_rung_without_retry() {
+        let mut provider = FakeProvider {
+            error: error(zoder_core::ErrKind::Http, Some(402), "insufficient balance"),
+            attempts: 0,
+        };
+        let balance = provider.stream_chat().await.unwrap_err();
+        assert!(!reviewer_retry_same_model(&balance, 0, 3));
+        assert_eq!(provider.attempts, 1);
+    }
+
+    #[test]
+    fn no_progress_uses_one_normal_same_model_retry() {
+        let no_progress = error(
+            zoder_core::ErrKind::Timeout,
+            None,
+            "no_progress: stream idle",
+        );
+        assert!(reviewer_retry_same_model(&no_progress, 0, 2));
+        assert!(!reviewer_retry_same_model(&no_progress, 2, 2));
+    }
+
+    #[test]
+    fn a_stalled_provider_stream_gets_the_typed_no_progress_marker() {
+        let mut stalled = error(
+            zoder_core::ErrKind::Timeout,
+            None,
+            "stream stalled: no data",
+        );
+        mark_stream_stall_as_no_progress(&mut stalled);
+        assert!(stalled.message.starts_with("no_progress:"));
+    }
+}
+
 /// The reset wall to persist for a reviewer/provider failure, in Unix seconds.
 ///
 /// F2.4: an explicit plan reset or a provider's `Retry-After` is the operator's
@@ -2340,6 +2444,7 @@ async fn dispatch_reviewer_for_model(
     // while its fast panel neighbours have no reason to wait; a per-model
     // `request_timeout_s` lets the slow one be given a real budget without
     // slowing failure detection for the others.
+    let activity = std::sync::Arc::new(tokio::sync::Notify::new());
     let provider = match OpenAiProvider::new_with_request_timeout_s(
         provider_cfg,
         Some(crate::provider_request_timeout_s_for_model(
@@ -2351,7 +2456,8 @@ async fn dispatch_reviewer_for_model(
     ) {
         Ok(p) => p
             .with_wait_notices(!cli.quiet)
-            .with_request_stream(provider_cfg.stream),
+            .with_request_stream(provider_cfg.stream)
+            .with_activity(activity.clone()),
         Err(e) => return Err(ReviewerError::fatal(format!("constructing provider: {e}"))),
     };
 
@@ -2360,11 +2466,16 @@ async fn dispatch_reviewer_for_model(
     // chain falls to the next configured route (crate::provider_health).
     let gated = crate::provider_health::is_gated(&eng.cfg.health, provider_cfg);
     let health_note = if gated {
-        match crate::provider_health::admit(&eng.cfg.health_path, provider_cfg, &provider, model)
-            .await
+        match no_progress_watchdog(
+            crate::provider_health::admit(&eng.cfg.health_path, provider_cfg, &provider, model),
+            activity.clone(),
+            no_progress_timeout_from_env(),
+        )
+        .await
         {
-            Ok(note) => Some(note),
-            Err(message) => return Err(ReviewerError::Skipped { message }),
+            Err(()) => return Err(reviewer_no_progress_error(model, "health probe")),
+            Ok(Ok(note)) => Some(note),
+            Ok(Err(message)) => return Err(ReviewerError::Skipped { message }),
         }
     } else {
         None
@@ -2389,17 +2500,22 @@ async fn dispatch_reviewer_for_model(
             .provider_concurrency_default()
             .max(cfg_conc),
     };
-    let slot = match crate::provider_slots::acquire(
-        &Config::home(),
-        &provider_cfg.id,
-        slot_limit,
-        crate::provider_slots::queue_timeout_from_env(),
-        cli.quiet,
+    let slot = match no_progress_watchdog(
+        crate::provider_slots::acquire(
+            &Config::home(),
+            &provider_cfg.id,
+            slot_limit,
+            crate::provider_slots::queue_timeout_from_env(),
+            cli.quiet,
+        ),
+        activity.clone(),
+        no_progress_timeout_from_env(),
     )
     .await
     {
-        Ok(slot) => slot,
-        Err(e) => {
+        Err(()) => return Err(reviewer_no_progress_error(model, "provider slot")),
+        Ok(Ok(slot)) => slot,
+        Ok(Err(e)) => {
             return Err(ReviewerError::FallbackWorthy {
                 message: format!("reviewer {model}: {e}"),
                 kind: zoder_core::ErrKind::RateLimit,
@@ -2415,17 +2531,22 @@ async fn dispatch_reviewer_for_model(
     // group differs (two provider ids sharing one endpoint), take a group
     // slot and the sliding-window rate turn on top.
     let _group_guard = if group != provider_cfg.id {
-        match zoder_core::provider_rate::wait_for_slot(
-            &Config::home(),
-            &group,
-            cfg_conc,
-            crate::provider_slots::queue_timeout_from_env(),
-            cli.quiet,
+        match no_progress_watchdog(
+            zoder_core::provider_rate::wait_for_slot(
+                &Config::home(),
+                &group,
+                cfg_conc,
+                crate::provider_slots::queue_timeout_from_env(),
+                cli.quiet,
+            ),
+            activity.clone(),
+            no_progress_timeout_from_env(),
         )
         .await
         {
-            Ok(guard) => guard,
-            Err(e) => {
+            Err(()) => return Err(reviewer_no_progress_error(model, "rate-limit slot")),
+            Ok(Ok(guard)) => guard,
+            Ok(Err(e)) => {
                 return Err(ReviewerError::FallbackWorthy {
                     message: format!("reviewer {model}: {e}"),
                     kind: zoder_core::ErrKind::RateLimit,
@@ -2438,22 +2559,30 @@ async fn dispatch_reviewer_for_model(
     } else {
         None
     };
-    if let Err(e) = zoder_core::provider_rate::wait_for_rate_turn(
-        &Config::home(),
-        &group,
-        cfg_rpm,
-        crate::provider_slots::queue_timeout_from_env(),
-        cli.quiet,
+    match no_progress_watchdog(
+        zoder_core::provider_rate::wait_for_rate_turn(
+            &Config::home(),
+            &group,
+            cfg_rpm,
+            crate::provider_slots::queue_timeout_from_env(),
+            cli.quiet,
+        ),
+        activity.clone(),
+        no_progress_timeout_from_env(),
     )
     .await
     {
-        return Err(ReviewerError::FallbackWorthy {
-            message: format!("reviewer {model}: {e}"),
-            kind: zoder_core::ErrKind::RateLimit,
-            status: None,
-            retry_after: None,
-            token_plan_resets_at: None,
-        });
+        Err(()) => return Err(reviewer_no_progress_error(model, "rate-limit cooldown")),
+        Ok(Err(e)) => {
+            return Err(ReviewerError::FallbackWorthy {
+                message: format!("reviewer {model}: {e}"),
+                kind: zoder_core::ErrKind::RateLimit,
+                status: None,
+                retry_after: None,
+                token_plan_resets_at: None,
+            });
+        }
+        Ok(Ok(())) => {}
     }
 
     let mut attempt = 0u32;
@@ -2467,9 +2596,41 @@ async fn dispatch_reviewer_for_model(
         // its unknown-cost row before the retry proceeds.
         let reservation_path = ledger_path.clone();
         let reserve_started = std::time::Instant::now();
+        let reservation_timeout = no_progress_timeout_from_env();
+        let reservation = tokio::task::spawn_blocking(move || {
+            Ledger::new(&reservation_path).reserve_billable_bounded(reservation_timeout)
+        });
         let reserved =
-            tokio::task::spawn_blocking(move || Ledger::new(&reservation_path).reserve_billable())
-                .await;
+            match no_progress_watchdog(reservation, activity.clone(), reservation_timeout).await {
+                Ok(joined) => joined,
+                Err(()) => {
+                    if attempt < cli.retries {
+                        let delay = zoder_core::backoff_delay(attempt, None, None);
+                        attempt += 1;
+                        if !cli.quiet {
+                            crate::oplog!(
+                                "zoder",
+                                "[zoder] reviewer {model}: no_progress while reserving ledger \
+                             (retry {attempt}/{} in {:.1}s)",
+                                cli.retries,
+                                delay.as_secs_f64()
+                            );
+                        }
+                        tokio::time::sleep(delay).await;
+                        continue;
+                    }
+                    return Err(ReviewerError::FallbackWorthy {
+                        message: format!(
+                            "no_progress: reviewer ledger reservation idle for {:?}",
+                            no_progress_timeout_from_env()
+                        ),
+                        kind: zoder_core::ErrKind::Timeout,
+                        status: None,
+                        retry_after: None,
+                        token_plan_resets_at: None,
+                    });
+                }
+            };
         ledger_wait += reserve_started.elapsed();
         let mut ledger_reservation = match reserved {
             Ok(Ok(r)) => r,
@@ -2491,9 +2652,28 @@ async fn dispatch_reviewer_for_model(
             )));
         }
 
-        match provider.stream_chat(&req, None).await {
+        let provider_result = match no_progress_watchdog(
+            provider.stream_chat(&req, None),
+            activity.clone(),
+            no_progress_timeout_from_env(),
+        )
+        .await
+        {
+            Ok(result) => result,
+            Err(()) => {
+                let mut error = zoder_core::ProviderError::default();
+                error.kind = zoder_core::ErrKind::Timeout;
+                error.message = format!(
+                    "no_progress: reviewer provider stream idle for {:?}",
+                    no_progress_timeout_from_env()
+                );
+                Err(error)
+            }
+        };
+        match provider_result {
             Ok(r) => break (r, ledger_reservation),
-            Err(e) => {
+            Err(mut e) => {
+                mark_stream_stall_as_no_progress(&mut e);
                 // Capture a budget exhaustion BEFORE dropping the error:
                 // nothing is "emitted" (there was no answer content), so the
                 // chunk walker can hand it back as an empty Completion and
@@ -2566,7 +2746,7 @@ async fn dispatch_reviewer_for_model(
                     );
                     return Err(ReviewerError::fallback_worthy_from(e));
                 }
-                if e.retryable() && attempt < cli.retries {
+                if reviewer_retry_same_model(&e, attempt, cli.retries) {
                     let delay = zoder_core::backoff_delay(
                         attempt,
                         e.retry_after,
@@ -8192,7 +8372,7 @@ pub(crate) fn no_progress_timeout_from_env() -> std::time::Duration {
     std::env::var("ZODER_NO_PROGRESS_S")
         .ok()
         .and_then(|v| v.parse::<u64>().ok())
-        .filter(|v| *v > 0)
+        .filter(|v| (1..=86_400).contains(v))
         .map(std::time::Duration::from_secs)
         .unwrap_or(std::time::Duration::from_secs(600))
 }
@@ -8482,6 +8662,26 @@ where
 {
     let budget = std::time::Duration::from_secs(secs.max(1));
     match tokio::time::timeout(budget, turn_fut).await {
+        Ok(Err(error)) if error.to_string().contains("no_progress:") => {
+            let message = error.to_string();
+            let deadline = author_cancel_deadline_for(author_cancel_first_budget());
+            let cancelled = cancel_under_deadline(deadline, cancel).await;
+            let settled =
+                tokio::time::timeout(std::time::Duration::from_secs(SETTLE_BUDGET_SECS), settled)
+                    .await
+                    .is_ok();
+            let mut detail = message;
+            if let Err(cancel_error) = cancelled {
+                detail.push_str(&format!("; cancel unconfirmed: {cancel_error}"));
+            }
+            if !settled {
+                detail.push_str("; settled signal timed out");
+            }
+            Err(AuthorPhaseError {
+                kind: AuthorPhaseErrorKind::NoProgress,
+                message: detail,
+            })
+        }
         Ok(res) => res.map_err(|e| AuthorPhaseError::failed(e.to_string())),
         Err(_) => {
             if !quiet {
@@ -8501,12 +8701,22 @@ where
             // about to answer.
             let deadline = author_cancel_deadline_for(author_cancel_first_budget());
             let cancelled = cancel_under_deadline(deadline, cancel).await;
-            settled.await;
+            let settled =
+                tokio::time::timeout(std::time::Duration::from_secs(SETTLE_BUDGET_SECS), settled)
+                    .await
+                    .is_ok();
             match cancelled {
-                Ok(()) => Err(AuthorPhaseError {
+                Ok(()) if settled => Err(AuthorPhaseError {
                     kind: AuthorPhaseErrorKind::TimedOut,
                     message: format!(
                         "author phase timed out after {secs}s (killed, daemon cancel issued)"
+                    ),
+                }),
+                Ok(()) => Err(AuthorPhaseError {
+                    kind: AuthorPhaseErrorKind::CancelUnconfirmed,
+                    message: format!(
+                        "author phase timed out after {secs}s (killed, daemon cancel issued; \
+                         settled signal timed out)"
                     ),
                 }),
                 // Best-effort: the caller must still capture and report the
@@ -12060,7 +12270,8 @@ or comment together with an explicit statement that no blocking defect exists.\n
             "author_model": author_model,
             "author_error": author_error,
             "author_error_kind": author_err_kind.map(AuthorPhaseErrorKind::as_str),
-            "no_progress": author_err_kind == Some(AuthorPhaseErrorKind::NoProgress),
+            "no_progress": author_err_kind == Some(AuthorPhaseErrorKind::NoProgress)
+                || review_error.as_deref().is_some_and(|e| e.contains("no_progress:")),
             "reviewer_model": reviewer_model,
             "tool_calls": tool_calls,
             "author_outcome": author_outcome,
@@ -12587,7 +12798,12 @@ where>` and stop; otherwise keep editing until the check passes.\n\n",
         // budget fact, not a verdict about the work.
         "deadline_secs": deadline_secs,
         "deadline_reached": deadline_hit,
-        "no_progress": iterations.iter().any(|it| it["no_progress"] == true),
+        "no_progress": iterations.iter().any(|it| {
+            it["no_progress"] == true
+                || it["review_error"]
+                    .as_str()
+                    .is_some_and(|e| e.contains("no_progress:"))
+        }),
         // Present only for a run stopped by the free-policy gate: the reason
         // the loop stopped, carried in the document instead of being lost
         // with a mid-loop `bail!`.

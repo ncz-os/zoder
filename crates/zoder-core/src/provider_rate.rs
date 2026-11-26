@@ -38,6 +38,11 @@ use fs2::FileExt;
 const POLL: Duration = Duration::from_millis(200);
 const NOTICE_AFTER: Duration = Duration::from_secs(10);
 const WINDOW: Duration = Duration::from_secs(60);
+/// The rate ledger update is a tiny read/modify/write critical section. A
+/// contended lock beyond this bound indicates a wedged holder, not useful
+/// queueing; unlike the sliding-window wait, this kernel lock must not block
+/// a spawn_blocking worker indefinitely.
+const RATE_LEDGER_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Queue timeout from `ZODER_QUEUE_TIMEOUT_S` (default 900 s) — the same
 /// variable and default the reviewer slot queue uses, so one operator knob
@@ -166,6 +171,15 @@ pub async fn wait_for_slot(
 /// flock. Returns `true` when a request may start NOW. `now_ms` is injectable
 /// for tests.
 fn rate_admit(path: &Path, limit: u32, now_ms: u128) -> std::io::Result<bool> {
+    rate_admit_with_budget(path, limit, now_ms, RATE_LEDGER_LOCK_TIMEOUT)
+}
+
+fn rate_admit_with_budget(
+    path: &Path,
+    limit: u32,
+    now_ms: u128,
+    lock_timeout: Duration,
+) -> std::io::Result<bool> {
     // The ledger: one exclusive flock, read + prune + (maybe) append +
     // rewrite, all under the lock, so concurrent processes (separate
     // fds) always see a consistent sliding window.
@@ -177,7 +191,28 @@ fn rate_admit(path: &Path, limit: u32, now_ms: u128) -> std::io::Result<bool> {
         .read(true)
         .write(true)
         .open(path)?;
-    file.lock_exclusive()?;
+    let deadline = Instant::now() + lock_timeout;
+    let mut pause = Duration::from_millis(5);
+    loop {
+        match file.try_lock_exclusive() {
+            Ok(()) => break,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                let now = Instant::now();
+                if now >= deadline {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        format!(
+                            "timed out waiting for provider rate ledger lock {}",
+                            path.display()
+                        ),
+                    ));
+                }
+                std::thread::sleep(pause.min(deadline.saturating_duration_since(now)));
+                pause = (pause * 2).min(Duration::from_millis(100));
+            }
+            Err(error) => return Err(error),
+        }
+    }
     let mut raw = String::new();
     std::io::Read::read_to_string(&mut file, &mut raw).unwrap_or_default();
     // A list, not a set: two admissions in the same millisecond are two
@@ -284,6 +319,26 @@ pub async fn acquire(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rate_ledger_lock_wait_is_bounded() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("g.json");
+        let holder = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        holder.lock_exclusive().unwrap();
+        let started = Instant::now();
+        let error = rate_admit_with_budget(&path, 1, 1_000, Duration::from_millis(40))
+            .expect_err("the rate ledger lock must not wait forever");
+        drop(holder);
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
 
     /// Admission logic of the sliding window, with an injected clock.
     #[test]

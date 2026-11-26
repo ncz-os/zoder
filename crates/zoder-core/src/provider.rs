@@ -1968,6 +1968,8 @@ pub struct OpenAiProvider {
     /// silently for the whole request budget. Off by default; CLI callers
     /// opt in via [`OpenAiProvider::with_wait_notices`].
     wait_notice_interval: Option<Duration>,
+    /// Optional loop/review activity signal, notified for every received body chunk.
+    activity: Option<std::sync::Arc<tokio::sync::Notify>>,
     /// Test-only override for the post-`finish_reason` read grace
     /// (see [`Self::post_finish_grace`]); `None` in production.
     post_finish_grace_override: Option<Duration>,
@@ -2076,9 +2078,22 @@ impl OpenAiProvider {
             overload_backoff_min: p.overload_backoff_min_s.map(Duration::from_secs),
             request_stream: p.stream.unwrap_or(false),
             wait_notice_interval: None,
+            activity: None,
             post_finish_grace_override: None,
             azure_api_version,
         })
+    }
+
+    /// Notify a caller-owned no-progress watchdog whenever response bytes arrive.
+    pub fn with_activity(mut self, activity: std::sync::Arc<tokio::sync::Notify>) -> Self {
+        self.activity = Some(activity);
+        self
+    }
+
+    fn note_activity(&self) {
+        if let Some(activity) = &self.activity {
+            activity.notify_one();
+        }
     }
 
     /// Set the time-to-first-token budget (see `first_token_timeout_s` in
@@ -2306,6 +2321,7 @@ impl OpenAiProvider {
             let Some(chunk) = next else {
                 break;
             };
+            self.note_activity();
             let chunk = chunk.map_err(classify_reqwest)?;
             if body.len().saturating_add(chunk.len()) > MAX_RESPONSE_BYTES {
                 return Err(ProviderError::new(
@@ -3336,6 +3352,7 @@ the model spent the whole {}-token budget before producing any content",
             let Some(chunk) = next else {
                 break;
             };
+            self.note_activity();
             let bytes = chunk.map_err(|e| {
                 let mut pe = classify_reqwest(e);
                 pe.emitted = emitted;
@@ -3842,6 +3859,7 @@ the model spent the whole {}-token budget before producing any content",
             let Some(chunk) = next else {
                 break;
             };
+            self.note_activity();
             let bytes = chunk.map_err(|e| {
                 let mut pe = classify_reqwest(e);
                 pe.emitted = emitted;
@@ -4258,6 +4276,7 @@ the model spent the whole {}-token budget before producing any content",
             let Some(chunk) = next else {
                 break;
             };
+            self.note_activity();
             let bytes = chunk.map_err(|e| {
                 let mut pe = classify_reqwest(e);
                 pe.emitted = emitted;

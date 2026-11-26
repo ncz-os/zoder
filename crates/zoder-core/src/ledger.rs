@@ -1223,7 +1223,17 @@ impl LockMode {
 /// On timeout the error names the budget, the lock path, and the holder
 /// situation, so an operator can tell a wedged peer from a slow one.
 fn lock_bounded(file: &File, path: &Path, mode: LockMode, holder: &str) -> anyhow::Result<()> {
-    let Some(budget) = ledger_lock_budget() else {
+    lock_bounded_with_budget(file, path, mode, holder, ledger_lock_budget())
+}
+
+fn lock_bounded_with_budget(
+    file: &File,
+    path: &Path,
+    mode: LockMode,
+    holder: &str,
+    budget: Option<Duration>,
+) -> anyhow::Result<()> {
+    let Some(budget) = budget else {
         return match mode {
             LockMode::Exclusive => FileExt::lock_exclusive(file),
             LockMode::Shared => FileExt::lock_shared(file),
@@ -1281,6 +1291,16 @@ fn lock_bounded(file: &File, path: &Path, mode: LockMode, holder: &str) -> anyho
 /// and every strict reader takes.
 fn lock_exclusive_bounded(file: &File, path: &Path) -> anyhow::Result<()> {
     lock_bounded(file, path, LockMode::Exclusive, "another process holds it")
+}
+
+fn lock_exclusive_with_timeout(file: &File, path: &Path, timeout: Duration) -> anyhow::Result<()> {
+    lock_bounded_with_budget(
+        file,
+        path,
+        LockMode::Exclusive,
+        "another process holds it",
+        Some(timeout),
+    )
 }
 
 /// [`lock_exclusive_bounded`] for the per-reservation OWNER sidecar, whose
@@ -1467,13 +1487,34 @@ impl Ledger {
     /// returns; the persisted pending row makes concurrent budget decisions
     /// fail closed without holding a lock while arbitrary provider/tool code runs.
     pub fn reserve_billable(&self) -> anyhow::Result<BillableReservation> {
+        self.reserve_billable_with_budget(None)
+    }
+
+    /// Reserve a billable row with a caller-owned maximum ledger-lock wait.
+    /// Long-running review/loop workers use this to prevent the documented
+    /// `ZODER_LEDGER_LOCK_TIMEOUT_S=0` opt-out from pinning their blocking pool.
+    pub fn reserve_billable_bounded(
+        &self,
+        lock_timeout: Duration,
+    ) -> anyhow::Result<BillableReservation> {
+        self.reserve_billable_with_budget(Some(lock_timeout))
+    }
+
+    fn reserve_billable_with_budget(
+        &self,
+        lock_timeout: Option<Duration>,
+    ) -> anyhow::Result<BillableReservation> {
         if let Some(parent) = self.path.parent() {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("creating ledger directory {}", parent.display()))?;
         }
         let lock_path = self.lock_path();
         let lock = open_lock_file(&lock_path)?;
-        lock_exclusive_bounded(&lock, &lock_path)?;
+        if let Some(timeout) = lock_timeout {
+            lock_exclusive_with_timeout(&lock, &lock_path, timeout)?;
+        } else {
+            lock_exclusive_bounded(&lock, &lock_path)?;
+        }
         let (mut file, base) = self.open_locked_rw("reservation")?;
         // Recovery ran under the exclusive lock, so no abandoned prepared row
         // is left to skip.
@@ -4632,6 +4673,23 @@ mod lock_deadline_tests {
         let holder = open_lock_file(path).unwrap();
         holder.lock_exclusive().unwrap();
         holder
+    }
+
+    #[test]
+    fn billable_reservation_caller_timeout_overrides_unbounded_env_setting() {
+        with_budget(0.0, || {
+            let dir = tempfile::tempdir().unwrap();
+            let ledger = Ledger::new(&dir.path().join("ledger.jsonl"));
+            let holder = hold_from_another_open(&ledger.lock_path());
+            let started = std::time::Instant::now();
+            let error = match ledger.reserve_billable_bounded(Duration::from_millis(40)) {
+                Ok(_) => panic!("caller bound must beat the unbounded env opt-out"),
+                Err(error) => error,
+            };
+            drop(holder);
+            assert!(started.elapsed() < Duration::from_secs(1));
+            assert!(error.to_string().contains("timed out"));
+        });
     }
 
     /// The per-reservation owner sidecar carries a random marker in its
