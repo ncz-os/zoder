@@ -3054,7 +3054,7 @@ pub(crate) fn signal_if_same_process(_pid: u32, _expected: Option<u64>, _sig: i3
 // All Linux-only: they read /proc and spawn real processes.
 // ---------------------------------------------------------------------------
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
     use std::process::Command;

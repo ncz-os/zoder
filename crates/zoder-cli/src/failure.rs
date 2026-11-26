@@ -778,16 +778,17 @@ fn classify_message_code(lower: &str) -> Option<FailureCode> {
         return Some(FailureCode::DiffTooLarge);
     }
 
+    // The review completed and blocked the change.
+    if has_word(lower, "review blocked") || has_word(lower, "requests changes") {
+        return Some(FailureCode::ReviewBlocked);
+    }
+
     // The engine never confirmed a cancel: the worktree may be tainted.
     if has_word(lower, "author cancellation unconfirmed")
         || has_word(lower, "cancel not confirmed")
         || has_word(lower, "cancellation deadline expired")
     {
         return Some(FailureCode::CancelUnconfirmed);
-    }
-    // The review completed and blocked the change.
-    if has_word(lower, "review blocked") || has_word(lower, "requests changes") {
-        return Some(FailureCode::ReviewBlocked);
     }
 
     // no_progress is wrapped by reviewer and loop context, so match its
@@ -1672,6 +1673,14 @@ mod tests {
             (
                 "review blocked: provider output quoted `no_progress: idle`",
                 FailureCode::ReviewBlocked,
+            ),
+            (
+                "review blocked: provider output quoted author cancellation unconfirmed",
+                FailureCode::ReviewBlocked,
+            ),
+            (
+                "author cancellation unconfirmed: provider output quoted no_progress: idle",
+                FailureCode::CancelUnconfirmed,
             ),
             (
                 "review incomplete: reviewer glm: no_progress: idle",

@@ -1041,6 +1041,17 @@ struct IdleWatchdog {
     tool_wait: bool,
 }
 
+fn decrement_pending_tool_name(pending: &mut HashMap<String, u32>, name: &str) -> bool {
+    let Some(count) = pending.get_mut(name) else {
+        return false;
+    };
+    *count -= 1;
+    if *count == 0 {
+        pending.remove(name);
+    }
+    true
+}
+
 impl IdleWatchdog {
     fn new(windows: AgentIdleWindows) -> Self {
         Self {
@@ -5220,6 +5231,7 @@ where
     // total budget, not by the idle window.
     let mut pending_tool_calls: u32 = 0;
     let mut pending_tool_names = HashMap::<String, String>::new();
+    let mut pending_tool_counts = HashMap::<String, u32>::new();
     // Structured reason for a non-completed turn (idle timeout today).
     let mut failure_detail: Option<String> = None;
     let outcome: AgentOutcome = loop {
@@ -5700,6 +5712,7 @@ where
                 if let Some(id) = update.get("toolCallId").and_then(Value::as_str) {
                     pending_tool_names.insert(id.to_string(), name.clone());
                 }
+                *pending_tool_counts.entry(name.clone()).or_default() += 1;
                 on_event(AgentEvent::ToolCall { name });
             }
             "tool_call_update" => {
@@ -5707,6 +5720,7 @@ where
                 if matches!(status, "completed" | "failed") {
                     if let Some(id) = update.get("toolCallId").and_then(Value::as_str) {
                         if let Some(name) = pending_tool_names.remove(id) {
+                            decrement_pending_tool_name(&mut pending_tool_counts, &name);
                             pending_tool_calls = pending_tool_calls.saturating_sub(1);
                             watchdog.set_tool_wait(pending_tool_calls > 0);
                             on_event(AgentEvent::ToolResult { name });
@@ -5718,16 +5732,34 @@ where
                 let id = update.get("toolCallId").and_then(Value::as_str);
                 let name = match id {
                     Some(id) => match pending_tool_names.remove(id) {
-                        Some(name) => name,
-                        None => continue,
+                        Some(name)
+                            if decrement_pending_tool_name(&mut pending_tool_counts, &name) =>
+                        {
+                            name
+                        }
+                        _ => continue,
                     },
-                    None => update
+                    None => match update
                         .get("name")
                         .or_else(|| update.get("toolName"))
                         .and_then(Value::as_str)
-                        .unwrap_or("tool")
-                        .to_string(),
+                    {
+                        Some(name)
+                            if decrement_pending_tool_name(&mut pending_tool_counts, name) =>
+                        {
+                            name.to_string()
+                        }
+                        _ => continue,
+                    },
                 };
+                if id.is_none() {
+                    if let Some(consumed_id) = pending_tool_names
+                        .iter()
+                        .find_map(|(id, pending_name)| (pending_name == &name).then(|| id.clone()))
+                    {
+                        pending_tool_names.remove(&consumed_id);
+                    }
+                }
                 // IDLE WATCHDOG: the tool wait ends here (if no other tool
                 // is still pending), so the idle clock starts running again
                 // from this event.
@@ -10098,6 +10130,13 @@ mod tests {
                     "status": "completed"
                 }),
             ),
+            update(
+                "goose-test-session-1",
+                serde_json::json!({
+                    "sessionUpdate": "tool_result_update",
+                    "name": "shell"
+                }),
+            ),
         ];
         let (_frames, run, events) =
             drive_against_mock(outbound, false, ApprovalPolicy::Allowlist).await;
@@ -10131,12 +10170,53 @@ mod tests {
                 .any(|e| matches!(e, AgentEvent::ToolCall { name } if name == "shell")),
             "the ToolCall event for call-1 must carry name=\"shell\""
         );
-        assert!(
+        assert_eq!(
             events
                 .iter()
-                .any(|e| matches!(e, AgentEvent::ToolResult { name } if name == "shell")),
-            "completed tool_call_update must emit the matching ToolResult"
+                .filter(|e| matches!(e, AgentEvent::ToolResult { name } if name == "shell"))
+                .count(),
+            1,
+            "completion followed by a duplicate no-id result must emit one ToolResult"
         );
+    }
+
+    #[tokio::test]
+    async fn goose_drive_stray_no_id_tool_result_does_not_finish_another_tool() {
+        let outbound = vec![
+            update(
+                "goose-test-session-1",
+                serde_json::json!({
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "call-b",
+                    "title": "tool-b",
+                    "kind": "shell",
+                    "status": "pending"
+                }),
+            ),
+            update(
+                "goose-test-session-1",
+                serde_json::json!({
+                    "sessionUpdate": "tool_result_update",
+                    "name": "tool-a"
+                }),
+            ),
+            update(
+                "goose-test-session-1",
+                serde_json::json!({
+                    "sessionUpdate": "tool_result_update",
+                    "name": "tool-b"
+                }),
+            ),
+        ];
+        let (_, _, events) = drive_against_mock(outbound, false, ApprovalPolicy::Allowlist).await;
+        let results = events
+            .iter()
+            .filter_map(|event| match event {
+                AgentEvent::ToolResult { name } => Some(name.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(results, vec!["tool-b"]);
     }
 
     #[tokio::test]

@@ -160,6 +160,13 @@ fn agent_event_to_jsonl(ev: &AgentEvent) -> Option<String> {
     serde_json::to_string(&obj).ok()
 }
 
+fn agent_event_to_jsonl_for_display(ev: &AgentEvent, show_reasoning: bool) -> Option<String> {
+    if !show_reasoning && matches!(ev, AgentEvent::Thought(_)) {
+        return None;
+    }
+    agent_event_to_jsonl(ev)
+}
+
 fn finops_task(cli: &Cli) -> &'static str {
     match cli.cmd.as_ref() {
         Some(Cmd::Review { .. }) => "review",
@@ -13780,7 +13787,7 @@ pub(crate) async fn agentic_turn(
             }
             // Write event to JSONL file if configured
             if let Some(ref mut writer) = events_writer {
-                if let Some(json_line) = agent_event_to_jsonl(&ev) {
+                if let Some(json_line) = agent_event_to_jsonl_for_display(&ev, cli.show_reasoning) {
                     let _ = writeln!(writer, "{}", json_line);
                     let _ = writer.flush();
                 }
@@ -24906,6 +24913,15 @@ mod events_file_tests {
         assert!(agent_event_has_watchdog_activity(&AgentEvent::Text(
             "answer".into()
         )));
+    }
+
+    #[test]
+    fn hidden_reasoning_is_not_written_to_events_file() {
+        let thought = AgentEvent::Thought("private reasoning".into());
+        assert!(agent_event_to_jsonl_for_display(&thought, false).is_none());
+        assert!(agent_event_to_jsonl_for_display(&thought, true)
+            .is_some_and(|line| line.contains("private reasoning")));
+        assert!(agent_event_has_watchdog_activity(&thought));
     }
 
     #[test]

@@ -167,6 +167,11 @@ no fleet addresses, no keys.
   (`main.rs:effective_request_timeout_s_for_model`).
 - `ZODER_QUEUE_TIMEOUT_S`: bound on waiting for a provider turn
   (`config.rs:Provider` queue docs).
+- `ZODER_NO_PROGRESS_S`: loop idle watchdog in seconds (default 600); `0`
+  disables the watchdog. A run is idle when no provider bytes or tool/child
+  activity arrives (`agentic.rs`, `main.rs`).
+- `ZODER_TOOL_MAX_S`: maximum continuous watchdog suspension while tools are
+  pending (default 1800 s); `0` means unbounded suspension (`agentic.rs`).
 - `ZODER_LEDGER_LOCK_TIMEOUT_S`: bound, in seconds, on waiting for the
   ledger's `ledger.jsonl.lock` advisory lock (`flock(2)`, which has no
   timeout of its own). Refuses to wait for ever for an exclusive or
