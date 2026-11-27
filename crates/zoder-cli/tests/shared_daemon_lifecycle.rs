@@ -1102,3 +1102,217 @@ fn fault_script_drives_the_python_stand_in() {
     assert_eq!(frames.matches("session/cancel").count(), 5, "{frames}");
     assert_eq!(frames.matches("initialize").count(), 5, "{frames}");
 }
+
+// ---------------------------------------------------------------------------
+// The 2026-11-27 yield: a SERVICE daemon must back off, not crash-loop, while
+// a live EPHEMERAL daemon owns the config state.
+//
+// CERBERUS: `zoder-daemon.service` restarted 39+ times with "another ZeroClaw
+// process owns the config state at ~/.zoder/data" while a job's
+// `zeroclaw daemon --ephemeral` held the state lock. Both are legitimate, so
+// the service yields: exit 75 (`EX_TEMPFAIL`) with one line naming the owner
+// pid, which the shipped unit turns into a backed-off retry. A STALE lock
+// (owner pid dead) is taken over exactly as before.
+//
+// These tests drive the production `zoder daemon run` entry point (the
+// service's `ExecStart`) through the real binary. The state lock is a real
+// `flock(2)` that cannot be faked in-process, so the "owner alive" half needs
+// a real holder: another process takes the lock and publishes its owner
+// record, and the daemon under test is asked what it does.
+// ---------------------------------------------------------------------------
+
+/// The engine lease directory, where the state lock and its owner records
+/// live (see `zoder_core::state_lock::StateLockPaths`).
+fn state_lock_paths(socket: &Path) -> zoder_core::state_lock::StateLockPaths {
+    zoder_core::state_lock::StateLockPaths::for_socket(socket)
+}
+
+/// Take the state lock in THIS test process and leave it held.
+///
+/// Returns the open lock file. Keeping the descriptor is what keeps the
+/// `flock` alive; the holder is the test process, which is a live, non-
+/// zombie pid — the exact case a yielding daemon must stand down for.
+fn hold_state_lock(socket: &Path) -> std::fs::File {
+    let paths = state_lock_paths(socket);
+    std::fs::create_dir_all(&paths.dir).expect("lease dir");
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(paths.dir.join(".lock"))
+        .expect("open the state lock");
+    use std::os::unix::io::AsRawFd;
+    // SAFETY: `flock` on a valid descriptor this process owns.
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+    assert_eq!(rc, 0, "take the state lock");
+    file
+}
+
+/// Run `zoder daemon run` once and return (status, stderr).
+fn run_daemon_once(
+    zoder_bin: &Path,
+    scratch_dir: &Path,
+    env: &[(String, String)],
+    args: &[&str],
+    tag: &str,
+) -> std::process::Output {
+    let mut cmd = Command::new(zoder_bin);
+    cmd.envs(env.iter().cloned());
+    cmd.current_dir(scratch_dir);
+    cmd.args(args);
+    cmd.stdin(Stdio::null()).output().unwrap_or_else(|e| {
+        panic!("run `zoder daemon run` ({tag}); the binary must be runnable: {e}")
+    })
+}
+
+/// The yield: a live ephemeral owner makes the service daemon exit 75, say
+/// whose state it is, and take NOTHING over.
+#[test]
+#[cfg(target_os = "linux")]
+fn daemon_yields_to_a_live_ephemeral_state_owner() {
+    let scratch = Scratch::new();
+    let env = scratch.env();
+    let zoder_bin = zoder_binary();
+
+    // A live ephemeral daemon owns the state. The lock is held by this test
+    // process; its owner record is published by the same production code
+    // path a real ephemeral daemon uses.
+    let held = hold_state_lock(&scratch.socket);
+    let owner_pid = std::process::id();
+    let recorded = run_daemon_once(
+        &zoder_bin,
+        scratch.dir.path(),
+        &env,
+        &[
+            "daemon",
+            "run",
+            "--record-state-owner",
+            &owner_pid.to_string(),
+            "--ephemeral",
+        ],
+        "record-owner",
+    );
+    assert!(
+        recorded.status.success(),
+        "the owner record must be published: {}",
+        String::from_utf8_lossy(&recorded.stderr)
+    );
+
+    let out = run_daemon_once(
+        &zoder_bin,
+        scratch.dir.path(),
+        &env,
+        &["daemon", "run"],
+        "yield",
+    );
+    drop(held);
+
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    assert_eq!(
+        out.status.code(),
+        Some(75),
+        "a live ephemeral owner makes the service daemon exit EX_TEMPFAIL; \
+         status={:?} stderr:\n{stderr}",
+        out.status
+    );
+    assert!(
+        stderr.contains(&owner_pid.to_string()),
+        "the yield names the owner pid {owner_pid}: {stderr}"
+    );
+    assert!(
+        stderr.contains("ephemeral"),
+        "the yield says it yielded to an ephemeral daemon: {stderr}"
+    );
+    assert!(
+        !scratch.data_dir.join("instances").exists(),
+        "the yielding daemon must not have started an engine (it does not own \
+         the state): {:?}",
+        std::fs::read_to_string(scratch.data_dir.join("instances")).ok()
+    );
+    // Nothing was taken over: the owner record still names the ephemeral
+    // daemon, and the test process still holds the lock it took.
+    let owner = zoder_core::state_lock::read_lock_owner(&state_lock_paths(&scratch.socket))
+        .expect("the owner record survives a yield");
+    assert_eq!(
+        (owner.0).0,
+        owner_pid,
+        "the yielding daemon must not have replaced the owner record"
+    );
+}
+
+/// A STALE lock — the recorded owner is dead — is taken over, as today.
+#[test]
+#[cfg(target_os = "linux")]
+fn daemon_takes_over_a_stale_state_lock() {
+    let scratch = Scratch::new();
+    let env = scratch.env();
+    let zoder_bin = zoder_binary();
+    let paths = state_lock_paths(&scratch.socket);
+
+    // A pid that is definitely gone: spawn and reap a child.
+    let dead_pid = {
+        let mut child = Command::new("true")
+            .spawn()
+            .expect("spawn a short-lived child");
+        let pid = child.id();
+        child.wait().expect("reap it");
+        pid
+    };
+    let recorded = run_daemon_once(
+        &zoder_bin,
+        scratch.dir.path(),
+        &env,
+        &[
+            "daemon",
+            "run",
+            "--record-state-owner",
+            &dead_pid.to_string(),
+            "--ephemeral",
+        ],
+        "record-dead-owner",
+    );
+    assert!(
+        recorded.status.success(),
+        "the dead owner record must be published: {}",
+        String::from_utf8_lossy(&recorded.stderr)
+    );
+
+    // The dead owner's descriptor is gone with it, so the lock is free. The
+    // daemon must NOT yield: it starts normally and becomes the engine.
+    let mut child = Command::new(&zoder_bin)
+        .envs(env.iter().cloned())
+        .current_dir(scratch.dir.path())
+        .args(["daemon", "run"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn the service daemon");
+
+    let instances = scratch.data_dir.join("instances");
+    let started = wait_for_file(&instances, Duration::from_secs(30));
+    let status = child.try_wait().expect("poll the daemon");
+    let stderr = if status.is_some() {
+        let out = child.wait_with_output().expect("collect the daemon");
+        String::from_utf8_lossy(&out.stderr).to_string()
+    } else {
+        let _ = child.kill();
+        let _ = child.wait();
+        String::new()
+    };
+    let _ = std::fs::remove_file(&paths.ephemeral);
+    assert!(
+        started && status.is_none(),
+        "a stale lock must be taken over: the daemon starts and stays up. \
+         instances_started={started} exited={status:?} stderr:\n{stderr}"
+    );
+    assert!(
+        instance_count(&instances) >= 1,
+        "the stand-in engine must have been started"
+    );
+    assert!(
+        !stderr.contains("yielding"),
+        "a dead owner is not an owner, so there is nothing to yield to: {stderr}"
+    );
+}

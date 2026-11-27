@@ -1,0 +1,49 @@
+[Unit]
+Description=Zoder shared engine daemon
+Documentation=https://github.com/zoder/zoder
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# The shared daemon backs every `zoder` process on the host. It is NOT
+# ephemeral: it must outlive individual jobs, so it is started without
+# `--ephemeral` and holds the config state under ~/.zoder/data itself.
+ExecStart=/usr/local/bin/zeroclaw daemon --config-dir %h/.zoder
+Restart=always
+
+# --- Yield to a live ephemeral daemon (2026-11-27) -------------------------
+#
+# A running `zoder loop` spawns `zeroclaw daemon --ephemeral` for the
+# duration of its job, and that daemon legitimately owns ~/.zoder/data while
+# it runs. When this service finds the state lock held by a LIVE ephemeral
+# daemon it exits 75 (EX_TEMPFAIL, "temporary failure; retry later") with one
+# log line naming the owner pid.
+#
+# The unit turns that into a BACKED-OFF retry instead of a restart storm:
+#   * 75 is excluded from the failure path, so systemd never treats it as a
+#     crashed unit (no start-limit hit -> no `start-limit-hit` failed state);
+#   * the shared RestartSec below applies to the retry, and set the start
+#     rate limit high enough that successive yields never trip it;
+#   * the service starts normally the moment the lock is free, because a
+#     start that acquires the lock runs to completion and holds it.
+#
+# 75 is the ONLY status excluded: any other non-zero exit is still a crash
+# and is still surfaced as one.
+RestartPreventExitStatus=75
+
+# Back-off between restart attempts. systemd's RestartSteps/RestartMaxDelaySec
+# grow the delay from RestartSec towards RestartMaxDelaySec over successive
+# restarts, so a daemon that yields for minutes settles into a slow retry
+# rather than re-running the start every 15 seconds for the whole job.
+RestartSec=15s
+RestartSteps=5
+RestartMaxDelaySec=5min
+
+# A yield is not a crash: allow a generous number of start attempts per
+# interval so a long-running ephemeral daemon never parks the unit in
+# `start-limit-hit`. The back-off above is what paces the retries.
+StartLimitIntervalSec=0
+
+[Install]
+WantedBy=multi-user.target

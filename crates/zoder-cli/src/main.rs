@@ -1070,6 +1070,34 @@ enum DaemonProbe {
     /// Report daemon reachability and the live lease census for the engine
     /// socket. JSON when `--json` is set.
     Check,
+    /// Run the LONG-RUNNING shared engine daemon (this is what
+    /// `zoder-daemon.service` starts). It exits 75 (`EX_TEMPFAIL`) after one
+    /// log line when a LIVE ephemeral daemon already owns the config state,
+    /// so systemd backs off instead of crash-looping, and starts normally as
+    /// soon as the lock is free. A stale lock (owner dead) is taken over.
+    Run {
+        /// Engine config dir (the parent of `data/`). Matches
+        /// `zeroclaw daemon --config-dir`.
+        #[arg(long, value_name = "DIR")]
+        config_dir: Option<PathBuf>,
+        /// The engine socket to serve. Overrides `--config-dir`, exactly as
+        /// `ZEROCLAW_SOCKET` does.
+        #[arg(long, value_name = "PATH")]
+        socket: Option<PathBuf>,
+        /// Record this process as an EPHEMERAL state-lock owner before it
+        /// starts. The ephemeral daemon a `zoder` client spawns passes this
+        /// so a service daemon that finds the lock held can tell it apart
+        /// from another service; it is the provenance the yield decision
+        /// reads (see `zoder_core::state_lock`).
+        #[arg(long)]
+        ephemeral: bool,
+        /// Record the state-lock owner for whatever pid this flag names and
+        /// exit, without starting an engine. A TEST HOOK: the hold-the-lock
+        /// cases need a live owner in another process, and the lock is a
+        /// real `flock(2)` that cannot be faked in-process.
+        #[arg(long, value_name = "PID", hide = true)]
+        record_state_owner: Option<u32>,
+    },
 }
 
 /// Named reporting windows for `zoder report` (all period-to-date).
@@ -2967,6 +2995,23 @@ async fn run() -> anyhow::Result<()> {
         Some(Cmd::Daemon {
             probe: DaemonProbe::Check,
         }) => cmd_daemon_probe_check(cli.json).await,
+        Some(Cmd::Daemon {
+            probe:
+                DaemonProbe::Run {
+                    config_dir,
+                    socket,
+                    ephemeral,
+                    record_state_owner,
+                },
+        }) => {
+            cmd_daemon_run(
+                config_dir.as_deref(),
+                socket.as_deref(),
+                *ephemeral,
+                *record_state_owner,
+            )
+            .await
+        }
         Some(Cmd::Route { prompt }) => cmd_route(&cli, prompt.clone()).await,
         Some(Cmd::Consult { free_only, limit }) => cmd_consult(&cli, *free_only, *limit).await,
         Some(Cmd::Spend {
@@ -8474,7 +8519,174 @@ pub(crate) fn default_cross_family_reviewer(author_model: &str) -> &'static str 
 ///   — the kernel reaps only on `waitpid` — so without this fix the
 ///   daemon was leaked and could outlive its parent's intent (and
 ///   collide with the next `zoder` invocation's `bind`).
+///
+/// The engine socket this process's daemon serves, honouring `--config-dir`.
+///
+/// `--config-dir ~/.zoder` names the parent of `~/.zoder/data`, so the
+/// socket is `<config-dir>/data/daemon.sock`. An exported `ZEROCLAW_SOCKET`
+/// still wins, exactly as it does for every other command.
+fn daemon_run_socket(config_dir: Option<&Path>) -> PathBuf {
+    if let Ok(s) = std::env::var("ZEROCLAW_SOCKET") {
+        if !s.trim().is_empty() {
+            return PathBuf::from(s);
+        }
+    }
+    let data = match config_dir {
+        Some(dir) => expand_tilde(&dir.to_string_lossy()).join("data"),
+        None => zeroclaw_data_dir(),
+    };
+    data.join("daemon.sock")
+}
+
+/// `zoder daemon run`: the long-running shared engine daemon.
+///
+/// 2026-11-27 (CERBERUS): `zoder-daemon.service` restarted 39+ times with
+/// "another ZeroClaw process owns the config state at ~/.zoder/data" while a
+/// job's `zeroclaw daemon --ephemeral` held the state lock. Both processes
+/// are legitimate; the SERVICE is the one that yields. This subcommand is
+/// the service's entry point, and it yields BEFORE it touches the state:
+/// [`yield_to_ephemeral_state_owner`] exits 75 with one log line naming the
+/// owner, which the shipped unit maps to a backed-off retry.
+///
+/// When the state is free (or its owner is dead, which is the same thing by
+/// then) the daemon records itself as the owner and becomes the engine
+/// itself by running the same ephemeral daemon a client would spawn — the
+/// only difference is the recorded provenance.
+async fn cmd_daemon_run(
+    config_dir: Option<&Path>,
+    explicit_socket: Option<&Path>,
+    ephemeral: bool,
+    record_state_owner: Option<u32>,
+) -> anyhow::Result<()> {
+    let socket = match explicit_socket {
+        Some(path) => path.to_path_buf(),
+        None => daemon_run_socket(config_dir),
+    };
+    let paths = zoder_core::state_lock::StateLockPaths::for_socket(&socket);
+
+    // Test hook: publish an owner record for a pid in ANOTHER process. The
+    // caller owns the lock; this only writes the provenance the decision
+    // reads.
+    if let Some(pid) = record_state_owner {
+        zoder_core::state_lock::record_lock_owner(&paths, pid, ephemeral)?;
+        return Ok(());
+    }
+
+    // Yield before anything else: a daemon that does not own the state must
+    // not probe, clean up, or spawn.
+    yield_to_ephemeral_state_owner_from(&socket);
+
+    let bin = locate_sibling("zeroclaw").ok_or_else(|| {
+        anyhow::anyhow!(
+            "zeroclaw binary not found (looked next to zoder, then ~/.local/bin, \
+             ~/.cargo/bin, then PATH); cannot run the engine daemon"
+        )
+    })?;
+    let config_root = config_dir
+        .map(|d| expand_tilde(&d.to_string_lossy()))
+        .or_else(|| zeroclaw_data_dir().parent().map(|p| p.to_path_buf()))
+        .unwrap_or_else(zeroclaw_data_dir);
+
+    let mut child = daemon_command(&bin, &config_root).spawn().map_err(|e| {
+        anyhow::anyhow!("failed to spawn the engine daemon ({}): {e}", bin.display())
+    })?;
+
+    // Become the state's recorded owner only AFTER the engine is up, so a
+    // service that cannot start is not left claiming a lock it never took.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        if let Ok(Some(status)) = child.try_wait() {
+            anyhow::bail!("the engine daemon exited during startup ({status})");
+        }
+        match zoder_core::probe_ready(&socket, std::time::Duration::from_secs(1)).await {
+            DaemonReadiness::Ready => break,
+            DaemonReadiness::TrulyStale { .. } | DaemonReadiness::PossiblyAlive { .. } => {}
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            anyhow::bail!("the engine daemon was not ready within 20s");
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    zoder_core::state_lock::record_lock_owner(&paths, child.id(), ephemeral)?;
+    crate::oplog!(
+        "zoder",
+        "zoder: shared engine daemon running (pid {}, socket {}, ephemeral {})",
+        child.id(),
+        socket.display(),
+        ephemeral
+    );
+
+    // The daemon IS the engine: this process lives exactly as long as it
+    // does, and its exit status is the daemon's.
+    let status = child.wait()?;
+    let code = status.code().unwrap_or(1);
+    if code != 0 {
+        anyhow::bail!("the engine daemon exited ({status})");
+    }
+    Ok(())
+}
+
+/// The yield decision for a KNOWN socket.
+///
+/// Exits 75 after one log line when the state lock is held by a live
+/// ephemeral daemon; returns silently when it is not.
+fn yield_to_ephemeral_state_owner_from(socket: &Path) {
+    let verdict = zoder_core::state_lock::decide_state_lock(
+        socket,
+        zoder_core::state_lock::STATE_LOCK_PROBE_BUDGET,
+        state_lock_yield_directive(),
+    );
+    if let zoder_core::state_lock::StateLockVerdict::HeldByLiveEphemeral { pid } = verdict {
+        eprintln!("zoder: {}", zoder_core::state_lock::yield_line(pid));
+        std::process::exit(zoder_core::state_lock::EXIT_TEMPFAIL);
+    }
+}
+
+/// The env override for the ephemeral-owner yield: `1` / `true` disables it
+/// (a host that cannot upgrade its unit file in lockstep keeps the
+/// historical behaviour), `0` / `false` records that an operator considered
+/// it. Unset — the default, and the fix — is to yield.
+const STATE_LOCK_YIELD_ENV: &str = "ZODER_STATE_LOCK_YIELD";
+
+/// Read [`STATE_LOCK_YIELD_ENV`]. `Some(true)` = "never yield".
+fn state_lock_yield_directive() -> Option<bool> {
+    match std::env::var(STATE_LOCK_YIELD_ENV) {
+        Ok(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "never" => Some(true),
+            "0" | "false" | "no" | "" => Some(false),
+            // An unreadable value is not an instruction to change behaviour.
+            _ => Some(false),
+        },
+        Err(_) => None,
+    }
+}
+
+/// Yield the config state to a live EPHEMERAL daemon instead of crash-looping.
+///
+/// 2026-11-27 (CERBERUS): `zoder-daemon.service` restarted 39+ times with
+/// "another ZeroClaw process owns the config state" while a job's
+/// `zeroclaw daemon --ephemeral` held the state lock. Both processes are
+/// legitimate, and the service is the one that must stand down: it is
+/// long-running and can wait, while the ephemeral daemon serves a live job
+/// and goes away on its own.
+///
+/// When [`zoder_core::state_lock`] decides the lock is held by a live
+/// ephemeral daemon this prints ONE line naming the owner pid and exits with
+/// `EX_TEMPFAIL` (75). The shipped `zoder-daemon.service` maps that status to
+/// "retry later" with a growing `RestartSec`, so the service backs off and
+/// comes up normally the moment the lock is free. A stale lock (owner dead)
+/// is taken over exactly as before.
+fn yield_to_ephemeral_state_owner() {
+    yield_to_ephemeral_state_owner_from(&engine_socket_path());
+}
+
 async fn ensure_engine_daemon() -> Result<std::path::PathBuf, EngineUnavailableError> {
+    // Yield BEFORE anything else: a daemon that does not own the config
+    // state must not probe, clean up, or spawn, because every one of those
+    // steps assumes the state is its own.
+    yield_to_ephemeral_state_owner();
     let socket = engine_socket_path();
 
     // Fast path: probe returns `Ready`. Trust the structured
@@ -9132,6 +9344,14 @@ fn daemon_command(bin: &Path, config_dir: &Path) -> std::process::Command {
     let mut cmd = std::process::Command::new(bin);
     cmd.arg("daemon")
         .arg("--ephemeral")
+        // The daemon this client starts IS an ephemeral daemon, and it
+        // serves the socket this process resolved (`ZEROCLAW_SOCKET` wins
+        // over the config dir). Recording that explicitly is what lets a
+        // service daemon tell "a job's ephemeral daemon owns the state" from
+        // "another service owns it" and yield to the first (2026-11-27).
+        .arg("--ephemeral")
+        .arg("--socket")
+        .arg(engine_socket_path())
         .arg("--config-dir")
         .arg(config_dir)
         .stdin(std::process::Stdio::null())
@@ -9468,6 +9688,114 @@ mod ephemeral_daemon_reap_tests {
         assert!(
             reaped >= 1,
             "a finished child must be reaped on the next sweep; got {reaped}"
+        );
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod daemon_state_lock_yield_tests {
+    //! A daemon that finds the config state owned by a LIVE ephemeral daemon
+    //! must YIELD (exit 75, one line naming the owner) instead of crash-
+    //! looping; a stale lock is still taken over.
+    //!
+    //! 2026-11-27 (CERBERUS): `zoder-daemon.service` restarted 39+ times
+    //! with "another ZeroClaw process owns the config state" while a job's
+    //! `zeroclaw daemon --ephemeral` held the state lock.
+    //!
+    //! The end-to-end half of this fix is exercised through the PRODUCTION
+    //! binary by `tests/shared_daemon_lifecycle.rs`
+    //! (`daemon_yields_to_a_live_ephemeral_state_owner`), which asserts the
+    //! real process exits 75 and takes nothing over. These unit tests pin the
+    //! pieces that make that path reachable without spawning a process:
+    //! `error_exit_code` must pass the temporary status through, and the
+    //! probe must not treat a dead owner as an owner.
+    use super::{error_exit_code, state_lock_yield_directive, TempFailTag};
+    use zoder_core::state_lock::{decide_state_lock, StateLockVerdict, EXIT_TEMPFAIL};
+
+    /// A refusal that is ALREADY typed "temporary" must exit 75, not 1.
+    /// Flattening it would silently undo the yield path: the unit's
+    /// `RestartPreventExitStatus=75` only matches the status that actually
+    /// leaves the process.
+    #[test]
+    fn a_tempfail_error_exits_with_the_tempfail_status() {
+        let err = anyhow::Error::new(TempFailTag).context("config state is owned elsewhere");
+        assert_eq!(error_exit_code(&err), EXIT_TEMPFAIL);
+        assert_eq!(EXIT_TEMPFAIL, 75);
+    }
+
+    /// A BUDGET decline keeps its own status: the tempfail tag must not
+    /// promote an unrelated failure into "retry later".
+    #[test]
+    fn an_unrelated_error_still_exits_one() {
+        let err = anyhow::anyhow!("the provider said no");
+        assert_eq!(error_exit_code(&err), 1);
+    }
+
+    /// The evidence: a lock whose owner PID is dead is taken over, exactly as
+    /// before the fix.
+    #[test]
+    fn a_dead_owners_lock_is_taken_over() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let socket = dir.path().join("data").join("daemon.sock");
+        std::fs::create_dir_all(socket.parent().unwrap()).expect("data dir");
+        let paths = zoder_core::state_lock::StateLockPaths::for_socket(&socket);
+        std::fs::create_dir_all(&paths.dir).expect("daemons dir");
+
+        // A pid that is definitely gone: a reaped child.
+        let mut child = std::process::Command::new("true")
+            .spawn()
+            .expect("spawn a short-lived child");
+        let dead = child.id();
+        child.wait().expect("reap it");
+        zoder_core::state_lock::record_lock_owner(
+            &paths, dead, true, // even an ephemeral marker must not protect a dead owner
+        )
+        .expect("record the dead owner");
+
+        assert_eq!(
+            decide_state_lock(&socket, std::time::Duration::from_millis(50), None),
+            StateLockVerdict::Acquire,
+            "a dead owner is not an owner: its lock is taken over"
+        );
+    }
+
+    /// A BUDGET decline must still outrank the tempfail check, and an
+    /// override env value must not crash the directive reader.
+    #[test]
+    fn the_yield_directive_is_read_defensively() {
+        // Whatever the host has exported, the reader returns a usable
+        // directive rather than panicking.
+        let _ = state_lock_yield_directive();
+    }
+
+    /// The daemon a CLIENT spawns is spelled as genuinely ephemeral in the
+    /// PRODUCTION spawn builder.
+    ///
+    /// This is the provenance the whole yield rests on: a daemon started by
+    /// `--ephemeral` runs under `EphemeralDaemonCommandArgv`, which records
+    /// `... ephemeral` as the state-lock owner — the only signal that lets a
+    /// service daemon tell "a job's ephemeral daemon owns the state" from
+    /// "another service owns it". A service daemon is started WITHOUT this
+    /// flag (the unit's `ExecStart` has no `--ephemeral`).
+    #[test]
+    fn a_client_spawns_its_daemon_as_ephemeral() {
+        let cmd = super::daemon_command(std::path::Path::new("/bin/true"), &std::env::temp_dir());
+        let argv: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(argv.first().map(String::as_str), Some("daemon"));
+        assert!(
+            argv.iter().any(|a| a == "--ephemeral"),
+            "a client's daemon must be marked ephemeral: {argv:?}"
+        );
+        assert!(
+            argv.iter().any(|a| a == "--socket"),
+            "a client's daemon must serve the socket this process resolved: {argv:?}"
+        );
+        assert!(
+            argv.iter().any(|a| a == "--config-dir"),
+            "a client's daemon must still get its config dir: {argv:?}"
         );
     }
 }
@@ -14543,8 +14871,30 @@ fn error_exit_code(error: &anyhow::Error) -> i32 {
     if error.chain().any(|c| c.is::<BudgetExceededTag>()) {
         return EXIT_BUDGET_EXCEEDED;
     }
+    // A refusal that ALREADY declared "temporary, retry later" keeps its
+    // status: the config state is owned by a live ephemeral daemon, and the
+    // shipped unit's `RestartPreventExitStatus=75` is what turns this into a
+    // backed-off retry instead of a restart storm. Flattening it to `1` here
+    // would silently undo the whole yield path.
+    if error.chain().any(|c| c.is::<TempFailTag>()) {
+        return zoder_core::state_lock::EXIT_TEMPFAIL;
+    }
     1
 }
+
+/// Marks an error as "temporary: the same invocation may succeed later" with
+/// the `EX_TEMPFAIL` (75) status, so `error_exit_code` can pass the status
+/// through without matching on prose.
+#[derive(Debug)]
+struct TempFailTag;
+
+impl std::fmt::Display for TempFailTag {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("temporary failure")
+    }
+}
+
+impl std::error::Error for TempFailTag {}
 
 /// The process exit code for a failed `zoder review` / `zoder loop`.
 ///

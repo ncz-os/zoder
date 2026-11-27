@@ -19,6 +19,13 @@ pub mod corpus;
 /// the policy therefore fails towards "leave the socket alone".
 pub mod daemon_socket;
 pub mod engine_cost;
+/// Who owns the config state under `<data dir>`, and what a LONG-RUNNING
+/// daemon must do when a live EPHEMERAL daemon (a job's
+/// `zeroclaw daemon --ephemeral`) already owns it: yield with
+/// `EX_TEMPFAIL` (75) instead of crash-looping, so the shipped
+/// `zoder-daemon.service` backs off and starts normally as soon as the
+/// lock is free. A stale lock (owner dead) is taken over as before.
+pub mod state_lock;
 pub use acp_client as engine_rpc;
 /// Shared engine-daemon lifecycle: the per-client daemon LEASES that let
 /// every zoder process on the host answer "is this shared daemon still in
