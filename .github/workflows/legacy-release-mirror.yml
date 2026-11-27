@@ -5,14 +5,20 @@ on:
     - cron: "17 6 * * *"
   workflow_dispatch:
 
+# Least privilege: the workflow itself only reads; the mirror job needs
+# `contents: write` because it creates/updates GitHub releases.
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   mirror:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false   # publishing uses GH_TOKEN, not the git remote
       - name: Mirror verified GitLab releases
         env:
           GH_TOKEN: ${{ github.token }}
