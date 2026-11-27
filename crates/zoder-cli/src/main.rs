@@ -9342,13 +9342,18 @@ fn usable_as_child_cwd(dir: &Path) -> bool {
 fn daemon_command(bin: &Path, config_dir: &Path) -> std::process::Command {
     let working_dir = daemon_working_dir(config_dir);
     let mut cmd = std::process::Command::new(bin);
+    // `--ephemeral` is the PROVENANCE the state-lock yield reads: the
+    // daemon this client starts is an ephemeral daemon, and that is what
+    // lets a service daemon tell "a job's ephemeral daemon owns the state"
+    // from "another service owns it" and yield to the first (2026-11-27).
+    // It is emitted exactly once — a duplicated boolean flag is
+    // implementation-defined downstream, and the signal must be
+    // unambiguous.
+    //
+    // `--socket` pins the daemon to the socket THIS process resolved
+    // (`ZEROCLAW_SOCKET` wins over the config dir), so the daemon serves
+    // the socket whose state lock the yield decision probes.
     cmd.arg("daemon")
-        .arg("--ephemeral")
-        // The daemon this client starts IS an ephemeral daemon, and it
-        // serves the socket this process resolved (`ZEROCLAW_SOCKET` wins
-        // over the config dir). Recording that explicitly is what lets a
-        // service daemon tell "a job's ephemeral daemon owns the state" from
-        // "another service owns it" and yield to the first (2026-11-27).
         .arg("--ephemeral")
         .arg("--socket")
         .arg(engine_socket_path())
@@ -9785,18 +9790,34 @@ mod daemon_state_lock_yield_tests {
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
         assert_eq!(argv.first().map(String::as_str), Some("daemon"));
-        assert!(
-            argv.iter().any(|a| a == "--ephemeral"),
-            "a client's daemon must be marked ephemeral: {argv:?}"
+        // EXACTLY once: a duplicated boolean flag is implementation-defined
+        // downstream, and the whole yield rests on this signal being
+        // unambiguous.
+        assert_eq!(
+            argv.iter().filter(|a| *a == "--ephemeral").count(),
+            1,
+            "a client's daemon must be marked ephemeral exactly once: {argv:?}"
         );
-        assert!(
-            argv.iter().any(|a| a == "--socket"),
-            "a client's daemon must serve the socket this process resolved: {argv:?}"
+        assert_eq!(
+            argv.iter().filter(|a| *a == "--socket").count(),
+            1,
+            "the daemon must get exactly one `--socket`: {argv:?}"
         );
-        assert!(
-            argv.iter().any(|a| a == "--config-dir"),
-            "a client's daemon must still get its config dir: {argv:?}"
+        assert_eq!(
+            argv.iter().filter(|a| *a == "--config-dir").count(),
+            1,
+            "the daemon must get exactly one `--config-dir`: {argv:?}"
         );
+        // `--socket` names a path, and `--config-dir` names a dir: both
+        // flags must be followed by their value, not by another flag.
+        for flag in ["--socket", "--config-dir"] {
+            let at = argv.iter().position(|a| a == flag).expect("flag present");
+            let value = argv.get(at + 1).expect("flag has a value");
+            assert!(
+                !value.starts_with('-'),
+                "`{flag}` must be followed by its value, got {value:?}: {argv:?}"
+            );
+        }
     }
 }
 
