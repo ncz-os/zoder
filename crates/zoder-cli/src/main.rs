@@ -9697,6 +9697,24 @@ mod ephemeral_daemon_reap_tests {
     }
 }
 
+/// Marks an error as "temporary: the same invocation may succeed later" with
+/// the `EX_TEMPFAIL` (75) status, so [`error_exit_code`] can pass the status
+/// through without matching on prose.
+///
+/// Declared HERE, above its first use, because Rust resolves a type at the
+/// point of use: `error_exit_code` and `daemon_state_lock_yield_tests` (which
+/// imports it from `super`) both appear below this line.
+#[derive(Debug)]
+struct TempFailTag;
+
+impl std::fmt::Display for TempFailTag {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("temporary failure")
+    }
+}
+
+impl std::error::Error for TempFailTag {}
+
 #[cfg(all(test, target_os = "linux"))]
 mod daemon_state_lock_yield_tests {
     //! A daemon that finds the config state owned by a LIVE ephemeral daemon
@@ -9716,6 +9734,41 @@ mod daemon_state_lock_yield_tests {
     //! probe must not treat a dead owner as an owner.
     use super::{error_exit_code, state_lock_yield_directive, TempFailTag};
     use zoder_core::state_lock::{decide_state_lock, StateLockVerdict, EXIT_TEMPFAIL};
+
+    /// Rust resolves types at the point of use, so `TempFailTag` must be
+    /// DECLARED above `error_exit_code` and above this module. Checking the
+    /// source text catches the regression that the compiler reports as one
+    /// opaque "cannot find type" far from the ordering that caused it.
+    #[test]
+    fn the_tempfail_tag_is_declared_before_it_is_used() {
+        let source = include_str!("main.rs");
+        let declared = source
+            .find("struct TempFailTag;")
+            .expect("TempFailTag must be declared in main.rs");
+        for use_site in ["fn error_exit_code(", "mod daemon_state_lock_yield_tests"] {
+            let used = source
+                .find(use_site)
+                .unwrap_or_else(|| panic!("`{use_site}` must exist in main.rs"));
+            assert!(
+                declared < used,
+                "`TempFailTag` must be declared BEFORE `{use_site}` \
+                 (declared at byte {declared}, used at {used})"
+            );
+        }
+    }
+
+    /// `identity_is_live`'s non-Linux branch calls `libc::kill` with no
+    /// `use libc;`, which resolves through the extern prelude. An added
+    /// `use libc;` is an unused import (and `-D warnings` would fail the
+    /// build on it), so the import must stay absent.
+    #[test]
+    fn identity_is_live_does_not_import_libc() {
+        let source = include_str!("../../zoder-core/src/state_lock.rs");
+        assert!(
+            !source.contains("use libc"),
+            "`libc::kill` resolves via the extern prelude; importing it is unused"
+        );
+    }
 
     /// A refusal that is ALREADY typed "temporary" must exit 75, not 1.
     /// Flattening it would silently undo the yield path: the unit's
@@ -9818,6 +9871,15 @@ mod daemon_state_lock_yield_tests {
                 "`{flag}` must be followed by its value, got {value:?}: {argv:?}"
             );
         }
+        // `daemon_command` must never hand a value that looks like a flag:
+        // a boolean-flag re-reader then sees a phantom second occurrence.
+        assert!(
+            argv.iter().all(|a| !a.starts_with("--")
+                || *a == "--ephemeral"
+                || *a == "--socket"
+                || *a == "--config-dir"),
+            "every option-looking argument must be one of the three known flags: {argv:?}"
+        );
     }
 }
 
@@ -14887,7 +14949,8 @@ fn budget_declined_error(msg: &str) -> anyhow::Error {
 /// failure contract's scope (everything but `zoder review` / `zoder loop`).
 ///
 /// Errors carrying [`BudgetExceededTag`] exit with [`EXIT_BUDGET_EXCEEDED`];
-/// everything else keeps the historical `1`.
+/// errors carrying [`TempFailTag`] keep their temporary status; everything
+/// else keeps the historical `1`.
 fn error_exit_code(error: &anyhow::Error) -> i32 {
     if error.chain().any(|c| c.is::<BudgetExceededTag>()) {
         return EXIT_BUDGET_EXCEEDED;
@@ -14902,20 +14965,6 @@ fn error_exit_code(error: &anyhow::Error) -> i32 {
     }
     1
 }
-
-/// Marks an error as "temporary: the same invocation may succeed later" with
-/// the `EX_TEMPFAIL` (75) status, so `error_exit_code` can pass the status
-/// through without matching on prose.
-#[derive(Debug)]
-struct TempFailTag;
-
-impl std::fmt::Display for TempFailTag {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("temporary failure")
-    }
-}
-
-impl std::error::Error for TempFailTag {}
 
 /// The process exit code for a failed `zoder review` / `zoder loop`.
 ///
