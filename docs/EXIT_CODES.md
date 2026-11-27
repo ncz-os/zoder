@@ -134,6 +134,26 @@ Outside the contract ladder, one process-entry code exists:
   as permanent for that host (install an older-baseline build or move the
   workload), not retry the invocation.
 
+One more process status exists for the LONG-RUNNING daemon:
+
+- `75` (`EX_TEMPFAIL`) — the shared engine daemon stands down because a LIVE
+  EPHEMERAL daemon already owns the config state (`main.rs`:
+  `yield_to_ephemeral_state_owner`, `zoder daemon run`;
+  `zoder_core::state_lock`). 2026-11-27 (CERBERUS):
+  `zoder-daemon.service` restarted 39+ times with "another ZeroClaw process
+  owns the config state at ~/.zoder/data" while a job's
+  `zeroclaw daemon --ephemeral` held the state lock. Both are legitimate, so
+  the service yields: it prints ONE line naming the owner pid and exits `75`.
+  The shipped `packaging/systemd/zoder-daemon.service` declares
+  `RestartPreventExitStatus=75` (the yield is NOT a crash) and escalates
+  `RestartSec` towards `RestartMaxDelaySec`, so the service backs off and
+  starts normally the moment the lock is free. A STALE lock (owner pid dead)
+  is taken over exactly as before — it is not a yield. `ZODER_STATE_LOCK_YIELD=1`
+  restores the pre-fix behaviour on a host that cannot upgrade the unit in
+  lockstep. `75` is deliberately outside the review / loop band (which
+  reserves it but never assigns it); it is a literal `sysexits.h`
+  `EX_TEMPFAIL`, not a contract rung.
+
 Every classified failure is NON-ZERO, so a caller that only tests "did it
 fail" (the fleet worker) is unaffected by the contract.
 
