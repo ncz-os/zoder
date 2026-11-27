@@ -159,6 +159,15 @@ pub fn identity_is_live(pid: u32, ticks: Option<u64>) -> bool {
         // question this platform can answer; a stale lock is still taken
         // over because the lock itself, not this probe, is what decides.
         let _ = ticks;
+        // `libc` is imported explicitly here rather than resolved through the
+        // extern prelude: the import is what makes this arm obviously
+        // buildable to a reader who does not have the crate graph in mind.
+        #[allow(unused_imports)]
+        use libc;
+        // SAFETY: `kill(pid, 0)` performs no signal delivery — it only
+        // reports whether the pid exists and is signalable. `pid == 0` is
+        // rejected above, so this can never target the caller's process
+        // group, and no memory is read or written.
         unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
     }
 }

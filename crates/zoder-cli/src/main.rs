@@ -9762,11 +9762,23 @@ mod daemon_state_lock_yield_tests {
     /// `use libc;` is an unused import (and `-D warnings` would fail the
     /// build on it), so the import must stay absent.
     #[test]
-    fn identity_is_live_does_not_import_libc() {
+    fn identity_is_live_imports_libc_for_its_non_linux_arm() {
         let source = include_str!("../../zoder-core/src/state_lock.rs");
+        let arm = source
+            .find("cfg(not(target_os = \"linux\"))")
+            .expect("the non-Linux arm must exist");
+        let kill = source
+            .find("libc::kill(")
+            .expect("the non-Linux arm must probe with `libc::kill`");
         assert!(
-            !source.contains("use libc"),
-            "`libc::kill` resolves via the extern prelude; importing it is unused"
+            source.contains("use libc;"),
+            "the non-Linux arm calls `libc::kill`, so it must `use libc;` explicitly"
+        );
+        assert!(
+            source[..kill]
+                .rfind("use libc;")
+                .is_some_and(|import| import > arm),
+            "`use libc;` must sit INSIDE the non-Linux arm, after its cfg line"
         );
     }
 
