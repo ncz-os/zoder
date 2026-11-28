@@ -58,11 +58,16 @@ const EXIT_UNCONTRACTED: i32 = 1;
 fn zoder_binary() -> PathBuf {
     let exe = std::env::current_exe().expect("current exe");
     let dep_dir = exe.parent().expect("deps dir");
-    let candidate = dep_dir.join("..").join("zoder");
+    let candidate = dep_dir
+        .join("..")
+        .join(format!("zoder{}", std::env::consts::EXE_SUFFIX));
     if candidate.exists() {
         return candidate;
     }
-    let candidate = dep_dir.join("..").join("release").join("zoder");
+    let candidate = dep_dir
+        .join("..")
+        .join("release")
+        .join(format!("zoder{}", std::env::consts::EXE_SUFFIX));
     if candidate.exists() {
         return candidate;
     }
@@ -950,6 +955,7 @@ fn bind_engine_provider_ref(home: &Path) {
     std::fs::write(&path, body.to_string()).expect("rewrite config.json");
 }
 
+#[cfg(unix)]
 #[test]
 fn unconfirmed_cancel_rescue_is_stable() {
     // A daemon that never acknowledges session/cancel, plus a rescue

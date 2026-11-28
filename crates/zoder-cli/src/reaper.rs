@@ -123,6 +123,10 @@
 //! engine still printed it, because the warning fired on "the round counter ran
 //! out", not on "the reap found work".
 
+// The /proc based process scan and daemon exemptions are Linux-only; elsewhere
+// they compile but have no callers.
+#![cfg_attr(not(target_os = "linux"), allow(dead_code))]
+
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -2325,7 +2329,7 @@ fn teardown_rounds(plan: &ReapPlan, grace: Duration, socket: &Path) -> TeardownR
 /// instead of merely adjacent. Kernels without pidfd (pre-5.3) fall back to
 /// plain pid signalling, where the identity re-check is all we have.
 struct PidFd {
-    fd: libc::c_int,
+    fd: i32,
 }
 
 impl PidFd {
@@ -2450,6 +2454,7 @@ fn reap(plan: &ReapPlan, grace: Duration) -> ReapOutcome {
             if confirm_identity(candidate, uid) != Identity::Same {
                 // Gone, or the pid belongs to somebody else. No signal was sent,
                 // and the log must not claim otherwise.
+                #[cfg_attr(not(target_os = "linux"), allow(clippy::drop_non_drop))]
                 drop(pin);
                 outcome.skipped.push(entry(candidate, ReapSignal::Term));
                 continue;
@@ -2574,6 +2579,10 @@ fn current_uid() -> u32 {
 /// Without this the signal kills zoder outright — no cancel, no reap, and the
 /// agent's children are reparented to init (ppid 1) exactly as in that
 /// incident.
+#[cfg(not(unix))]
+fn install_signal_handler(_plan: ReapPlan) {}
+
+#[cfg(unix)]
 fn install_signal_handler(plan: ReapPlan) {
     use std::sync::Arc;
     use tokio::signal::unix::{signal, SignalKind};
@@ -4461,6 +4470,9 @@ mod tests {
             while !stopping.load(Ordering::SeqCst) {
                 match listener.accept() {
                     Ok((stream, _)) => {
+                        // macOS and BSD hand an accepted stream the listener's non-blocking mode;
+                        // the fixture reads it with a blocking timeout.
+                        let _ = stream.set_nonblocking(false);
                         seen.fetch_add(1, Ordering::SeqCst);
                         {
                             use std::io::{BufRead, BufReader, Write};
@@ -4895,6 +4907,9 @@ mod tests {
             while !stopping.load(Ordering::SeqCst) {
                 match listener.accept() {
                     Ok((stream, _)) => {
+                        // macOS and BSD hand an accepted stream the listener's non-blocking mode;
+                        // the fixture reads it with a blocking timeout.
+                        let _ = stream.set_nonblocking(false);
                         let _ = serve_one_cancel_stream(stream, &ack, &seen);
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {

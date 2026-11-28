@@ -929,7 +929,7 @@ mod cap_trip_sets_host_cooldown {
 
     use super::*;
     use crate::host_cooldown::{
-        clear_cooldown, cooldown_active, cooldown_path_for, read_cooldown,
+        clear_cooldown, cooldown_active, cooldown_path_for, read_cooldown, read_cooldown_at,
         trip_monthly_cap_cooldown, REASON_DAILY_CAP, REASON_MONTHLY_CAP, REASON_WEEKLY_CAP,
     };
     use crate::pricing::ModelPrice;

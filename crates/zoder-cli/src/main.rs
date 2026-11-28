@@ -6479,7 +6479,7 @@ fn parse_sop_payload(raw: &str) -> anyhow::Result<Value> {
 // canned `result` payloads, then drive the CLI against it.
 // ---------------------------------------------------------------------------
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod sop_tests {
     use super::*;
 
@@ -9319,6 +9319,12 @@ fn usable_or_creatable(dir: &Path) -> bool {
 /// current_dir` — turning a permission detail on the config dir into "engine
 /// unavailable" instead of falling through to `$HOME` and then `/`, which is
 /// the whole point of having a chain.
+#[cfg(not(unix))]
+fn usable_as_child_cwd(dir: &Path) -> bool {
+    dir.is_dir()
+}
+
+#[cfg(unix)]
 fn usable_as_child_cwd(dir: &Path) -> bool {
     use std::os::unix::ffi::OsStrExt;
     if !dir.is_dir() {
@@ -9480,6 +9486,7 @@ mod stale_socket_cleanup_tests {
     /// the path and the entry is a DIFFERENT one. Unlinking it would sever
     /// every future `connect(2)` from a live daemon — the socket stays bound
     /// in the kernel, but nothing can reach it any more.
+    #[cfg(unix)]
     #[test]
     fn remove_stale_socket_leaves_a_replaced_socket_alone() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -9533,6 +9540,7 @@ mod stale_socket_cleanup_tests {
     /// removal are all exercised together. A test of `remove_stale_socket`
     /// alone would keep passing if the production path stopped using the
     /// guard.
+    #[cfg(unix)]
     #[tokio::test]
     async fn the_production_cleanup_removes_a_stale_socket_path() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -9555,6 +9563,7 @@ mod stale_socket_cleanup_tests {
 
     /// A daemon that is bound but does not answer the handshake keeps its
     /// socket: the probe cannot prove it is dead, so nothing is unlinked.
+    #[cfg(unix)]
     #[tokio::test]
     async fn the_production_cleanup_leaves_an_unresponsive_daemon_alone() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -9583,6 +9592,7 @@ mod stale_socket_cleanup_tests {
     /// itself from interleaving, so a cleanup that cannot take it has no
     /// business deciding anything. A stale socket left behind costs one
     /// respawn; a live daemon's socket removed costs the daemon.
+    #[cfg(unix)]
     #[tokio::test]
     async fn the_production_cleanup_stands_down_when_the_lock_is_held() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -9674,6 +9684,7 @@ mod ephemeral_daemon_reap_tests {
     /// This is the canonical "daemon finished, but we never called
     /// waitpid" case — the kernel keeps the PID in zombie state
     /// until something reaps it.
+    #[cfg(unix)]
     #[test]
     fn reap_ephemeral_daemons_reaps_finished_child() {
         reap_ephemeral_daemons(); // drain prior tests
@@ -10235,7 +10246,7 @@ impl AgenticCostScope {
                     drop(active);
                     let _ = std::fs::remove_file(path);
                 }
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                Err(error) if zoder_core::engine_rpc::is_lock_contended(&error) => {
                     overlapped_on_start = true;
                 }
                 Err(error) => return Err(error.into()),
@@ -11095,6 +11106,7 @@ mod agentic_cost_tests {
     /// call MUST return `known = true` (not the unknown tuple) — the
     /// 3x retry budget was enough to ride out the brief unavailability
     /// and the authoritative answer is the 3rd response.
+    #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn agentic_cost_retries_then_succeeds_on_third_attempt() {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -11228,6 +11240,7 @@ mod agentic_cost_tests {
     /// flaky daemon (or a tracker that hadn't flushed in time AND
     /// then crashed) could pin the agentic-turn reconciliation in
     /// repeated retries without ever surfacing the failure.
+    #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn agentic_cost_returns_unknown_after_exhausted_retries() {
         use std::sync::Arc;
@@ -25590,6 +25603,7 @@ mod events_file_tests {
     /// Regression test: `RoutingContext::load_readonly` must not open the
     /// ledger lock file for writing.  A dry-run routing preview should work
     /// when `~/.zoder` is readable but not writable.
+    #[cfg(unix)]
     #[test]
     fn load_readonly_does_not_require_writable_ledger_dir() {
         use std::os::unix::fs::PermissionsExt;
@@ -25638,6 +25652,7 @@ mod events_file_tests {
     /// passing locally as a non-root user, this one test failing in CI every
     /// time). `unsafe { libc::geteuid() }` has no safety invariants to
     /// violate; it is a pure read of the calling process's own UID.
+    #[cfg(unix)]
     #[test]
     fn load_strict_fails_on_unwritable_ledger_dir() {
         use std::os::unix::fs::PermissionsExt;

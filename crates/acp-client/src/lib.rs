@@ -31,7 +31,65 @@ use std::time::Duration;
 use anyhow::{anyhow, bail, Context};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::UnixStream;
+#[cfg(unix)]
+pub use tokio::net::UnixStream;
+#[cfg(not(unix))]
+pub use unix_stub::UnixStream;
+
+/// Tokio has no Unix-domain socket type on Windows. This stand-in keeps the
+/// transport enums identical on every target: it can never be constructed
+/// (`connect` always fails), so the socket transport reports an error there
+/// and the child-process transport is the one that works.
+#[cfg(not(unix))]
+mod unix_stub {
+    use std::io;
+    use std::path::Path;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+    use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+
+    pub struct UnixStream(());
+
+    impl UnixStream {
+        /// Placeholder halves for the never-polled dummy transports.
+        pub fn pair() -> io::Result<(Self, Self)> {
+            Ok((UnixStream(()), UnixStream(())))
+        }
+
+        pub async fn connect(_path: impl AsRef<Path>) -> io::Result<Self> {
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Unix domain sockets are not supported on this platform",
+            ))
+        }
+    }
+
+    impl AsyncRead for UnixStream {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Ready(Err(io::ErrorKind::Unsupported.into()))
+        }
+    }
+
+    impl AsyncWrite for UnixStream {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Ready(Err(io::ErrorKind::Unsupported.into()))
+        }
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+}
 use tokio::process::Child;
 
 tokio::task_local! {
@@ -72,7 +130,7 @@ fn record_active_session(session: &str) {
     });
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod watchdog_session_tests {
     use super::*;
 
@@ -335,6 +393,14 @@ pub(crate) const SETUP_RPC_TIMEOUT: Duration = Duration::from_secs(30);
 /// prior per-frame fix (Z-17) was shown to be insufficient against
 /// a continuous stream of sub-cap frames.
 pub(crate) const MAX_CUMULATIVE_CONTENT_BYTES: u64 = 64 * 1024 * 1024;
+
+/// True when a non-blocking `fs2` lock attempt failed because another holder
+/// has the lock. `fs2` reports contention as `WouldBlock` on Unix but as
+/// `ERROR_LOCK_VIOLATION` on Windows, so the kind alone is not enough.
+pub fn is_lock_contended(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::WouldBlock
+        || error.raw_os_error() == fs2::lock_contended_error().raw_os_error()
+}
 
 /// Convert an `EngineKind` into the canonical scope prefix the
 /// persistence layer uses. Kept here (rather than in `session_store`)
@@ -6317,7 +6383,7 @@ async fn read_result_inner(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     // Clippy nits: `&[x.clone()]` is idiomatic for tests (we want to
     // assert the closure captures a single-element slice), and the
@@ -14651,7 +14717,7 @@ done
 // existing `drive_against_mock` tests use, so a regression in the
 // error-response / timeout-drain handling cannot ship silently.
 // =============================================================================
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod mr1_reliability_regression {
     //! Regressions for the MR !1 findings ported onto the
     //! current `acp-client` structure (gitlab.com/ncz-os/zoder issue #13).
@@ -15432,7 +15498,7 @@ mod mr1_reliability_regression {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod goose_acp_integration {
     //! HUMAN-AUTHORED integration oracle (NOT model-authored — that would be the
     //! self-mock trap). Spawns the REAL `goose acp` (>=1.37) server and drives our
@@ -15510,7 +15576,7 @@ mod goose_acp_integration {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod goose_acp_real_turn {
     //! Ultimate oracle: a REAL streaming turn through the GooseEngine against the
     //! real `goose acp` server, pointed at the MiniMax OpenAI-compatible endpoint.
@@ -16328,7 +16394,7 @@ mod goose_acp_real_turn {
 /// whole point of the swap is that nothing observable changes: the wire
 /// strings are the same, the JSON payloads are the same, and only the
 /// RUST type is stricter.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod agent_outcome_tests {
     use super::*;
 

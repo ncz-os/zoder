@@ -9260,6 +9260,8 @@ async fn run_check_watched_with_env(
     // target — a single source of truth pins both, with no
     // TOCTOU window where the policy protects one tree and the
     // spawn runs in a different one.
+    #[cfg(unix)]
+    command.process_group(0);
     command
         .current_dir(&plan.cwd)
         .stdin(Stdio::null())
@@ -9267,7 +9269,6 @@ async fn run_check_watched_with_env(
         // whole subtree on timeout (shell + any descendants the command
         // forks). Tokio translates `process_group(0)` to setpgid(pid, 0) on
         // Unix, giving us a clean per-child group without an extra fork.
-        .process_group(0)
         // SB2: reap the direct shell on the timeout/IO-error branch. The
         // `join` future below moves `child` into `wait_with_output()`; on
         // the `tokio::time::timeout` Elapsed branch that future is dropped
@@ -16761,6 +16762,9 @@ must reap the direct shell on the timeout branch)"
             while !stopping.load(Ordering::SeqCst) {
                 match listener.accept() {
                     Ok((stream, _)) => {
+                        // macOS and BSD hand an accepted stream the listener's non-blocking mode;
+                        // the fixture reads it with a blocking timeout.
+                        let _ = stream.set_nonblocking(false);
                         // The read times out, so the thread is never stuck on a
                         // client that has gone quiet.
                         let _ =
@@ -20592,7 +20596,7 @@ mod review_diff_soundness_tests {
 // `~/.zoder/`.
 // ---------------------------------------------------------------------------
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod review_chunk_fanout_tests {
     //! D5.1: the chunks of ONE reviewer run as chunk 0 first (it pins the
     //! served model and warms the prompt cache) and then with bounded
@@ -21377,7 +21381,7 @@ mod review_chunk_fanout_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod reviewer_chain_dispatch_tests {
     use super::*;
     use crate::agentic::tests::test_engine;
@@ -26445,7 +26449,7 @@ data: [DONE]\n\n";
 // D4.4 / D4.5: `zoder review` refuses a truncated diff, and reports an empty
 // diff as its own `empty_diff` result instead of an approval.
 // ---------------------------------------------------------------------------
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod review_refusal_tests {
     use super::*;
     use clap::Parser;
@@ -26751,7 +26755,7 @@ mod review_refusal_tests {
 // Free-route / metered ledger accounting: the reviewer dispatch path must
 // bill from the provider's billing posture, not the catalog.
 // ---------------------------------------------------------------------------
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod reviewer_ledger_billing_tests {
     use super::reviewer_chain_dispatch_tests::{write_corpus, HomeGuard};
     use crate::Cli;
@@ -28915,7 +28919,7 @@ mod loop_review_base_tests {
 // wire, so any future drift in the shared resolver shows up here.
 // ---------------------------------------------------------------------------
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod reviewer_request_settings_tests {
     use super::*;
     use crate::agentic::tests::test_engine;
@@ -30086,6 +30090,7 @@ mod attach_failure_to_result_tests {
     /// file is read-only (blocks an in-place write for a non-root user) and the
     /// sibling temp path is a directory (blocks a temp-file-and-rename write,
     /// even for root).
+    #[cfg(unix)]
     #[test]
     fn a_failed_result_write_is_not_reported_as_attached() {
         use std::os::unix::fs::PermissionsExt;

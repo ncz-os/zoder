@@ -117,7 +117,7 @@ fn try_take(dir: &Path, limit: usize) -> std::io::Result<Option<File>> {
             .open(&path)?;
         match file.try_lock_exclusive() {
             Ok(()) => return Ok(Some(file)),
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+            Err(e) if acp_client::is_lock_contended(&e) => continue,
             Err(e) => return Err(e),
         }
     }
@@ -455,6 +455,7 @@ mod tests {
     /// A real second PROCESS holding the slot blocks this process's waiter;
     /// when the child dies (kill), the flock is released by the kernel and
     /// the waiter proceeds — a crashed process cannot leak a slot.
+    #[cfg(unix)]
     #[tokio::test]
     async fn second_process_holder_blocks_then_killed_holder_frees_slot() {
         let dir = tempfile::tempdir().unwrap();
