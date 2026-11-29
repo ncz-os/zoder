@@ -761,11 +761,12 @@ mod reviewer_watchdog_policy_tests {
         status: Option<u16>,
         message: &str,
     ) -> zoder_core::ProviderError {
-        let mut error = zoder_core::ProviderError::default();
-        error.kind = kind;
-        error.status = status;
-        error.message = message.to_string();
-        error
+        zoder_core::ProviderError {
+            kind,
+            status,
+            message: message.to_string(),
+            ..Default::default()
+        }
     }
 
     #[tokio::test]
@@ -2647,7 +2648,7 @@ async fn dispatch_reviewer_for_model(
     } else {
         None
     };
-    match zoder_core::provider_rate::wait_for_rate_turn(
+    if let Err(e) = zoder_core::provider_rate::wait_for_rate_turn(
         &Config::home(),
         &group,
         cfg_rpm,
@@ -2656,16 +2657,13 @@ async fn dispatch_reviewer_for_model(
     )
     .await
     {
-        Err(e) => {
-            return Err(ReviewerError::FallbackWorthy {
-                message: format!("reviewer {model}: {e}"),
-                kind: zoder_core::ErrKind::RateLimit,
-                status: None,
-                retry_after: None,
-                token_plan_resets_at: None,
-            });
-        }
-        Ok(()) => {}
+        return Err(ReviewerError::FallbackWorthy {
+            message: format!("reviewer {model}: {e}"),
+            kind: zoder_core::ErrKind::RateLimit,
+            status: None,
+            retry_after: None,
+            token_plan_resets_at: None,
+        });
     }
 
     let mut attempt = 0u32;
@@ -2740,12 +2738,14 @@ async fn dispatch_reviewer_for_model(
             {
                 Ok(result) => result,
                 Err(()) => Err({
-                    let mut error = zoder_core::ProviderError::default();
-                    error.kind = zoder_core::ErrKind::Timeout;
-                    error.message = format!(
-                        "no_progress: reviewer provider stream idle for {:?}",
-                        no_progress_timeout
-                    );
+                    let mut error = zoder_core::ProviderError {
+                        kind: zoder_core::ErrKind::Timeout,
+                        message: format!(
+                            "no_progress: reviewer provider stream idle for {:?}",
+                            no_progress_timeout
+                        ),
+                        ..Default::default()
+                    };
                     mark_reviewer_no_progress_undelivered(&mut error);
                     error
                 }),
