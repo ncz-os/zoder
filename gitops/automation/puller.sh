@@ -14,7 +14,7 @@ set -uo pipefail
 # launchd/systemd timers run with a minimal PATH that excludes cargo/rustup and
 # Homebrew. Prepend the usual toolchain locations so BUILD_FROM_SOURCE works.
 export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
-REPO="${ZODER_REPO:-$HOME/src/nvzoder}"
+REPO="${ZODER_REPO:-$HOME/src/zoder}"
 GITOPS="$REPO/gitops"
 REL="$HOME/.config/zoder/release.env"
 LOG="$HOME/.cache/zoder/pull.log"; mkdir -p "$(dirname "$LOG")"
@@ -25,12 +25,12 @@ log(){ echo "[$(ts)] $*" >>"$LOG"; }
 CLASS="${CLASS:-}"; RELEASE_BASE_URL="${RELEASE_BASE_URL:-}"; CHANNEL="${CHANNEL:-stable}"
 BUILD_FROM_SOURCE="${BUILD_FROM_SOURCE:-0}"
 ZC_SRC="${ZC_SRC:-$HOME/src/zeroclaw}"
-BIN="$([ "$CLASS" = zoder ] && echo zoder || echo nvzoder)"
+BIN=zoder
 PREFIX="${INSTALL_PREFIX:-$HOME/.local/bin}"; mkdir -p "$PREFIX"
 
 # class auto-detect if unset
 if [ -z "$CLASS" ]; then
-  if [ -d "$HOME/.zoder" ]; then CLASS=zoder; BIN=zoder; else CLASS=nvzoder; BIN=nvzoder; fi
+  CLASS=zoder
 fi
 
 # Optional: sync deployment config overlays from a private config repo into

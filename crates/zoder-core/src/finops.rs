@@ -5,9 +5,8 @@
 //! and simple burn forecasting over the append-only ledger.
 //!
 //! All outputs are for human (or external tool) consumption; this module
-//! never enforces a budget, never aborts a run, never swaps a model. nvzoder
-//! is a sole-developer internal fork, so the surface is observe / attribute /
-//! advise / report only.
+//! never enforces a budget, never aborts a run, never swaps a model. The
+//! surface is observe / attribute / advise / report only.
 
 use crate::config::Theme;
 use crate::ledger::{Entry, FinOpsTags, Ledger};
