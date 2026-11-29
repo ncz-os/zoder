@@ -2,7 +2,7 @@
   "models_with_score": 212,
   "overlay": {
     "age_days": 0,
-    "built_at": "2026-11-28T09:07:02Z",
+    "built_at": "2026-11-29T09:07:10Z",
     "candidate_models_with_score": 212,
     "models_with_score": 212,
     "reason": "",
@@ -12,7 +12,7 @@
   "overlay_stale": false,
   "prices": {
     "catalog_models": 4796,
-    "generated": "2026-11-28",
+    "generated": "2026-11-29",
     "litellm": {
       "models": 4342,
       "ok": true,
@@ -24,7 +24,7 @@
       "ok": true,
       "reason": ""
     },
-    "previous_catalog_models": 4797
+    "previous_catalog_models": 4796
   },
   "schema": 2,
   "sources": [
@@ -80,5 +80,5 @@
       "reason": ""
     }
   ],
-  "ts": "2026-11-28T09:07:02Z"
+  "ts": "2026-11-29T09:07:10Z"
 }
