@@ -1,7 +1,7 @@
 //! Who owns the config state under `~/.zoder/data`, and what a LONG-RUNNING
 //! daemon must do when somebody else — legitimately — already owns it.
 //!
-//! The 2026-11-27 incident (CERBERUS): `zoder-daemon.service` restarted 39+
+//! The 2026-11-27 incident: `zoder-daemon.service` restarted 39+
 //! times with "another ZeroClaw process owns the config state at
 //! ~/.zoder/data" while a job's `zeroclaw daemon --ephemeral --config-dir
 //! ~/.zoder` (started by a running `zoder loop`) held the state lock. BOTH

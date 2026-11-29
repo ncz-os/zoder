@@ -1109,7 +1109,7 @@ fn fault_script_drives_the_python_stand_in() {
 // The 2026-11-27 yield: a SERVICE daemon must back off, not crash-loop, while
 // a live EPHEMERAL daemon owns the config state.
 //
-// CERBERUS: `zoder-daemon.service` restarted 39+ times with "another ZeroClaw
+// 2026-11-27: `zoder-daemon.service` restarted 39+ times with "another ZeroClaw
 // process owns the config state at ~/.zoder/data" while a job's
 // `zeroclaw daemon --ephemeral` held the state lock. Both are legitimate, so
 // the service yields: exit 75 (`EX_TEMPFAIL`) with one line naming the owner

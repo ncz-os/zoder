@@ -8540,7 +8540,7 @@ fn daemon_run_socket(config_dir: Option<&Path>) -> PathBuf {
 
 /// `zoder daemon run`: the long-running shared engine daemon.
 ///
-/// 2026-11-27 (CERBERUS): `zoder-daemon.service` restarted 39+ times with
+/// 2026-11-27: `zoder-daemon.service` restarted 39+ times with
 /// "another ZeroClaw process owns the config state at ~/.zoder/data" while a
 /// job's `zeroclaw daemon --ephemeral` held the state lock. Both processes
 /// are legitimate; the SERVICE is the one that yields. This subcommand is
@@ -8665,7 +8665,7 @@ fn state_lock_yield_directive() -> Option<bool> {
 
 /// Yield the config state to a live EPHEMERAL daemon instead of crash-looping.
 ///
-/// 2026-11-27 (CERBERUS): `zoder-daemon.service` restarted 39+ times with
+/// 2026-11-27: `zoder-daemon.service` restarted 39+ times with
 /// "another ZeroClaw process owns the config state" while a job's
 /// `zeroclaw daemon --ephemeral` held the state lock. Both processes are
 /// legitimate, and the service is the one that must stand down: it is
@@ -9732,7 +9732,7 @@ mod daemon_state_lock_yield_tests {
     //! must YIELD (exit 75, one line naming the owner) instead of crash-
     //! looping; a stale lock is still taken over.
     //!
-    //! 2026-11-27 (CERBERUS): `zoder-daemon.service` restarted 39+ times
+    //! 2026-11-27: `zoder-daemon.service` restarted 39+ times
     //! with "another ZeroClaw process owns the config state" while a job's
     //! `zeroclaw daemon --ephemeral` held the state lock.
     //!

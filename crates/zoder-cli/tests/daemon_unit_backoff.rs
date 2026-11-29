@@ -1,7 +1,7 @@
 //! The shipped systemd unit must BACK OFF when the shared daemon yields to a
 //! live ephemeral daemon — never crash-loop.
 //!
-//! 2026-11-27 (CERBERUS): `zoder-daemon.service` restarted 39+ times with
+//! 2026-11-27: `zoder-daemon.service` restarted 39+ times with
 //! "another ZeroClaw process owns the config state at ~/.zoder/data" while a
 //! job's `zeroclaw daemon --ephemeral` held the state lock. The daemon now
 //! exits `75` (`EX_TEMPFAIL`) in that case (see `zoder_core::state_lock`),

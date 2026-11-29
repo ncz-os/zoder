@@ -139,7 +139,7 @@ One more process status exists for the LONG-RUNNING daemon:
 - `75` (`EX_TEMPFAIL`) — the shared engine daemon stands down because a LIVE
   EPHEMERAL daemon already owns the config state (`main.rs`:
   `yield_to_ephemeral_state_owner`, `zoder daemon run`;
-  `zoder_core::state_lock`). 2026-11-27 (CERBERUS):
+  `zoder_core::state_lock`). 2026-11-27:
   `zoder-daemon.service` restarted 39+ times with "another ZeroClaw process
   owns the config state at ~/.zoder/data" while a job's
   `zeroclaw daemon --ephemeral` held the state lock. Both are legitimate, so
