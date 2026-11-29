@@ -1125,6 +1125,7 @@ fn fault_script_drives_the_python_stand_in() {
 
 /// The engine lease directory, where the state lock and its owner records
 /// live (see `zoder_core::state_lock::StateLockPaths`).
+#[cfg(target_os = "linux")]
 fn state_lock_paths(socket: &Path) -> zoder_core::state_lock::StateLockPaths {
     zoder_core::state_lock::StateLockPaths::for_socket(socket)
 }
@@ -1134,6 +1135,7 @@ fn state_lock_paths(socket: &Path) -> zoder_core::state_lock::StateLockPaths {
 /// Returns the open lock file. Keeping the descriptor is what keeps the
 /// `flock` alive; the holder is the test process, which is a live, non-
 /// zombie pid — the exact case a yielding daemon must stand down for.
+#[cfg(target_os = "linux")]
 fn hold_state_lock(socket: &Path) -> std::fs::File {
     let paths = state_lock_paths(socket);
     std::fs::create_dir_all(&paths.dir).expect("lease dir");
@@ -1152,6 +1154,7 @@ fn hold_state_lock(socket: &Path) -> std::fs::File {
 }
 
 /// Run `zoder daemon run` once and return (status, stderr).
+#[cfg(target_os = "linux")]
 fn run_daemon_once(
     zoder_bin: &Path,
     scratch_dir: &Path,
