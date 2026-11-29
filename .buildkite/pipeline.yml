@@ -1,0 +1,37 @@
+steps:
+  - label: ":macos: zoder macOS-native gate (seatbelt sandbox)"
+    key: "macos_gate"
+    if: "build.branch == 'master' || build.branch =~ /^wip.*/ || build.tag != null"
+    agents:
+      queue: "macos-large"
+    command: |
+      export CARGO_HOME=/tmp/cargo RUSTUP_HOME=/tmp/rustup
+      curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none --no-modify-path
+      rustup show active-toolchain || rustup toolchain install 1.96.1 --profile minimal
+      export PATH="/tmp/cargo/bin:$$PATH"
+      ulimit -n 10240 || true
+      cargo fmt --all -- --check
+      cargo clippy --workspace --all-targets --all-features -- -D warnings
+      cargo test --workspace --locked --all-features
+    timeout_in_minutes: 45
+
+  - label: ":package: zoder release binary + .deb -> APT (tags only)"
+    if: "build.tag != null"
+    depends_on: "macos_gate"
+    agents:
+      queue: "linux-large"
+    command: |
+      apt-get update -qq && apt-get install -y -qq build-essential pkg-config libssl-dev ca-certificates curl git
+      export CARGO_HOME=/tmp/cargo RUSTUP_HOME=/tmp/rustup
+      curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none --no-modify-path
+      rustup show active-toolchain || rustup toolchain install 1.96.1 --profile minimal
+      export PATH="/tmp/cargo/bin:$$PATH"
+      cargo build --release --locked -p zoder-cli
+      buildkite-agent artifact upload "target/release/zoder"
+      cargo install cargo-deb --locked
+      cargo deb -p zoder-cli
+      DEB=$$(ls target/debian/*.deb | head -1)
+      buildkite-agent artifact upload "$$DEB"
+      TOKEN=$$(buildkite-agent secret get REGISTRY_TOKEN)
+      curl -sS -f -X POST "https://api.buildkite.com/v2/packages/organizations/ncz-os/registries/ncz/packages" -H "Authorization: Bearer $$TOKEN" -F "file=@$$DEB" && echo published
+    timeout_in_minutes: 40
