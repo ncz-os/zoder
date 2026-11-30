@@ -224,12 +224,15 @@ impl<'a> Json<'a> {
                         b'n' => out.push(b'\n'),
                         b't' => out.push(b'\t'),
                         b'r' => out.push(b'\r'),
+                        b'/' => out.push(b'/'),
                         b'u' => {
                             let cp = self.hex4();
                             if (0xD800..=0xDBFF).contains(&cp) {
-                                // High surrogate: a following \uXXXX low
-                                // surrogate completes it. Anything else is
-                                // replaced, exactly as JSON requires.
+                                // High surrogate: only a well-formed `\uXXXX`
+                                // low surrogate completes the pair. Anything
+                                // else (missing, invalid or out-of-range) is
+                                // replaced by a single U+FFFD, per the JSON
+                                // spec.
                                 if self.b.get(self.i..self.i + 2) == Some(b"\\u") {
                                     self.i += 2;
                                     let lo = self.hex4();
@@ -240,9 +243,6 @@ impl<'a> Json<'a> {
                                         self.push_cp(&mut out, c);
                                         continue;
                                     }
-                                    self.push_cp(&mut out, 0xfffd);
-                                    self.push_cp(&mut out, lo);
-                                    continue;
                                 }
                                 self.push_cp(&mut out, 0xfffd);
                             } else if (0xDC00..=0xDFFF).contains(&cp) {
@@ -261,13 +261,20 @@ impl<'a> Json<'a> {
     }
 
     /// Read the four hex digits of a \uXXXX escape.
+    ///
+    /// If fewer than four bytes remain, parse only the digits that are
+    /// present (all invalid, so the value is replaced) and advance by the
+    /// actual count, never past the end of the buffer.
     fn hex4(&mut self) -> u32 {
-        let hex = std::str::from_utf8(self.b.get(self.i..self.i + 4).unwrap_or(&[]))
+        let n = 4.min(self.b.len().saturating_sub(self.i));
+        let hex = std::str::from_utf8(&self.b[self.i..self.i + n])
             .ok()
-            .and_then(|h| u32::from_str_radix(h, 16).ok())
-            .unwrap_or(0xfffd);
-        self.i += 4;
-        hex
+            .and_then(|h| u32::from_str_radix(h, 16).ok());
+        self.i += n;
+        match hex {
+            Some(v) => v,
+            None => 0xfffd,
+        }
     }
 
     fn push_cp(&self, out: &mut Vec<u8>, cp: u32) {
@@ -284,13 +291,24 @@ impl<'a> Json<'a> {
                 self.string();
             }
             Some(b'{') | Some(b'[') => {
+                let start_is_obj = self.peek() == Some(b'{');
                 let mut depth = 0i32;
                 while let Some(c) = self.peek() {
                     self.i += 1;
                     match c {
                         b'"' => {
                             self.i -= 1;
+                            // Inside an object the string is a key; consume
+                            // its trailing ':' too, otherwise the colon
+                            // would be scanned as value content and break
+                            // nested-depth tracking.
                             self.string();
+                            if start_is_obj {
+                                self.ws();
+                                if self.peek() == Some(b':') {
+                                    self.i += 1;
+                                }
+                            }
                         }
                         b'{' | b'[' => depth += 1,
                         b'}' | b']' => {
@@ -316,47 +334,62 @@ impl<'a> Json<'a> {
     }
 
     fn turns(&mut self) -> Vec<Turn> {
-        // Only a `"turns"` key at brace depth 1 belongs to the fixture object;
-        // a "turns" string inside turn content must not be mistaken for it.
+        // Only a `"turns"` key belongs to the fixture object: it must sit at
+        // brace depth 1 and in key position (right after `{` or `,`). A
+        // "turns" string inside turn content — followed by ':', or inside an
+        // array followed by a bare comma — must not be mistaken for it.
         let mut depth = 0i32;
-        let mut key = String::new();
+        let mut last_brace = false;
+        let mut key: Option<String> = None;
         while let Some(c) = self.peek() {
             match c {
                 b'"' => {
                     let s = self.string();
-                    // Look ahead: a key is a string followed by ':'.
-                    let save = self.i;
-                    self.ws();
-                    if self.peek() == Some(b':') {
-                        key = s;
-                        self.i = save;
-                    } else {
+                    if depth == 1 && last_brace {
+                        let save = self.i;
+                        self.ws();
+                        if self.peek() == Some(b':') {
+                            key = Some(s);
+                        }
                         self.i = save;
                     }
+                    last_brace = false;
                 }
                 b'{' => {
                     depth += 1;
                     self.i += 1;
+                    last_brace = true;
                 }
                 b'}' => {
                     depth -= 1;
                     self.i += 1;
+                    last_brace = false;
                     if depth <= 0 {
                         break;
                     }
+                }
+                b',' => {
+                    self.i += 1;
+                    self.ws();
+                    last_brace = self.peek() == Some(b'{');
+                    key = None;
                 }
                 b':' => {
                     self.i += 1;
                     self.ws();
                     // Only the top-level object's "turns" key is the array we
                     // want; turn content can itself contain the text "turns".
-                    if key == "turns" && depth == 1 && self.peek() == Some(b'[') {
+                    if key == Some("turns".to_string())
+                        && depth == 1
+                        && self.peek() == Some(b'[')
+                    {
                         self.i += 1;
                         let mut out = Vec::new();
                         self.objects(&mut out);
                         return out;
                     }
                     self.skip_value();
+                    key = None;
                 }
                 _ => self.i += 1,
             }
