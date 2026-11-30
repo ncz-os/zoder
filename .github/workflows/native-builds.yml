@@ -143,9 +143,12 @@ jobs:
           # The x86_64 artifact must target x86-64-v2; arm64 keeps the
           # toolchain default (no flag). Mirrors the in-repo
           # `.cargo/config.toml` pin so a config edit cannot silently lift
-          # the baseline.
+          # the baseline. The rustflags only reach rustc; ring's C/asm is
+          # built by the `cc` crate from the host compiler, so pin the C half
+          # with `-march=x86-64-v2` too (docs/adr/ADR-x86-64-v2-ring-c-asm.md).
           if [ "$TRIPLE" = "x86_64-unknown-linux-gnu" ]; then
             export RUSTFLAGS="-C target-cpu=x86-64-v2"
+            export CFLAGS_x86_64_unknown_linux_gnu="-march=x86-64-v2"
           fi
           cargo build --release --locked --bin zoder --target "$TRIPLE"
           # Baseline gate: compile a probe with the pinned
@@ -208,6 +211,23 @@ jobs:
           p = pathlib.Path('dist') / ('zoder-' + __import__('os').environ['TRIPLE'] + '.tar.gz')
           p.with_suffix(p.suffix + '.sha256').write_text(hashlib.sha256(p.read_bytes()).hexdigest() + '  ' + p.name + '\n')
           PY
+
+      # Execution gate for the x86_64 artifact: the cfg! probe above only
+      # covers Rust codegen; ring's AES-GCM is compiled by the `cc` crate
+      # from the host compiler and can carry `movbe`, which SIGILLs
+      # pre-MOVBE CPUs (Sandy/Ivy Bridge). Run the real zoder binary under
+      # qemu-x86_64 -cpu SandyBridge with a live TLS handshake. Fails on a
+      # movbe-carrying binary (exit 132), passes on one pinned to x86-64-v2.
+      # `ubuntu-latest` ships qemu-user and openssl; the script skips cleanly
+      # if a runner ever lacks them. Gated to zoder: the zerocode/zeroclaw
+      # engine binaries have their own CLIs (a different TLS-probe path) and
+      # are covered by the zeroclaw repo's own gate.
+      # See docs/adr/ADR-x86-64-v2-ring-c-asm.md.
+      - name: Legacy-CPU TLS regression (qemu SandyBridge)
+        if: matrix.triple == 'x86_64-unknown-linux-gnu'
+        run: |
+          set -euo pipefail
+          scripts/ci/qemu-legacy-cpu-tls.sh "target/${{ matrix.triple }}/release/zoder"
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:

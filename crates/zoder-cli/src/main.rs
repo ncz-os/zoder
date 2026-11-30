@@ -2831,6 +2831,13 @@ pub(crate) fn process_start_instant() -> std::time::Instant {
 /// Returns the missing feature names (e.g. `["avx2", "bmi1"]`). Empty means
 /// the CPU can run this binary. x86-only by construction: non-x86 targets
 /// take the fallback arm, which reports nothing.
+///
+/// SCOPE: this guard covers RUST codegen only. It cannot see instructions a
+/// dependency compiled in through the `cc` crate (ring's AES-GCM assembly,
+/// built from the host compiler and ignoring `-C target-cpu`). That half is
+/// covered by the `-march=x86-64-v2` C pin and by the QEMU SandyBridge TLS
+/// regression run, not by this function — see
+/// `docs/adr/ADR-x86-64-v2-ring-c-asm.md`.
 #[cfg(target_arch = "x86_64")]
 fn missing_cpu_features() -> Vec<&'static str> {
     // std-only CPUID detection: `std::arch::is_x86_feature_detected!`
