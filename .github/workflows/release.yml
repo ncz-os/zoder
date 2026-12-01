@@ -36,6 +36,11 @@ jobs:
       - name: Build
         env:
           RUSTFLAGS: ${{ matrix.target == 'x86_64-unknown-linux-gnu' && '-C target-cpu=x86-64-v2' || '' }}
+          # The rustflags pin only reaches rustc. ring's C/asm is built by the
+          # `cc` crate from the host compiler, which defaults above v2 on a v3
+          # image; `-march=x86-64-v2` for the C half keeps the whole artifact
+          # on the documented floor (SIGILL fix, ADR-x86-64-v2-ring-c-asm).
+          CFLAGS_x86_64_unknown_linux_gnu: ${{ matrix.target == 'x86_64-unknown-linux-gnu' && '-march=x86-64-v2' || '' }}
         shell: bash
         # x86_64 baseline pin (POOL-ZD-001): the shipped 0.2.1 x86_64 binary
         # died with SIGILL on pool hosts without AVX2/BMI/FMA. The x86_64
@@ -80,6 +85,25 @@ jobs:
           # identical to the Build step's RUSTFLAGS and the in-repo pin.
           rustc --edition 2021 -C target-cpu=x86-64-v2 /tmp/cpu-baseline-probe.rs -o /tmp/cpu-baseline-probe
           /tmp/cpu-baseline-probe
+
+      # Execution gate: the cfg! probe above only covers RUST codegen. It
+      # cannot see instructions a dependency compiled in through the `cc`
+      # crate (ring's AES-GCM), which ignores `-C target-cpu` — the SIGILL
+      # root cause. Run the actual release binary under qemu-x86_64
+      # -cpu SandyBridge (no movbe/avx2/bmi*) and make it do a REAL TLS
+      # handshake against a local HTTPS server. This fails on a binary that
+      # emits movbe (exit 132) and passes on one pinned to x86-64-v2.
+      # `ubuntu-latest` ships qemu-user and openssl; the script skips cleanly
+      # (exit 0 with a "skip" line) if a runner ever lacks them, so this step
+      # never mutates the runner and never turns a missing tool into a red
+      # build. See docs/adr/ADR-x86-64-v2-ring-c-asm.md.
+      - name: Legacy-CPU TLS regression (qemu SandyBridge)
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        shell: bash
+        run: |
+          set -euo pipefail
+          scripts/ci/qemu-legacy-cpu-tls.sh "target/${{ matrix.target }}/release/zoder${{ matrix.ext }}"
+
       - name: Package
         shell: bash
         run: |
