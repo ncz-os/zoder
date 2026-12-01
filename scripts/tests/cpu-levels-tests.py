@@ -14,6 +14,20 @@ What broke without these tests:
     not be loaded to test anything.
   * A level this CPU cannot run (v4 without avx512f) must be skipped, not
     attempted: the point of the exercise is to measure, not to SIGILL.
+  * `ld.so` only exists on Linux; the portability helper (`file_size`) and
+    the "source without a toolchain" path are what keep the harness from
+    failing on the first non-GNU host it meets.
+
+  Round 2 (review of the v4/decoder work):
+  * the JSON decoder reported `0xfffd` for a malformed `\\uXXXX` and consumed
+    a `\\u` prefix before checking the low surrogate: invalid JSON parsed as
+    valid data. It now rejects the input and never consumes speculatively.
+  * `time_cmd`/`time_bench` re-split command output into "samples", so a
+    multi-line `zoder config --validate` produced milliseconds in the hundreds
+    of thousands. Samples are one per invocation.
+  * the report was written after every per-level binary had been deleted, so
+    its `zoder_config_validate` row was missing, and its workload table had a
+    separator without a header.
 
 Run: `python3 scripts/tests/cpu-levels-tests.py`
 """
@@ -342,6 +356,22 @@ def build_micro() -> str | None:
     return str(binpath)
 
 
+def micro_stdout(binary: str, work: str, fixture: Path, iters: str = "1") -> str:
+    """Run one workload and return its checksum field (the first number).
+
+    The benchmark prints `<checksum> <median-ns>`; `tokens` used to be
+    documented without being implemented, so every workload is exercised
+    here rather than only the ones that happened to exist.
+    """
+    res = subprocess.run(
+        [binary, work, str(fixture), iters], capture_output=True, text=True
+    )
+    if res.returncode != 0:
+        fail_(f"micro_bench {work} failed: {res.stderr.strip()[:200]}")
+        return ""
+    return res.stdout.split()[0] if res.stdout.split() else ""
+
+
 def test_micro_bench_source_present() -> None:
     if not MICRO.is_file():
         fail_("bench/cpu-levels/micro_bench.rs is missing")
@@ -380,11 +410,10 @@ def test_micro_bench_token_accounting_matches_python() -> None:
         expected = sum(
             (len(t["content"].encode("utf-8")) + 3) // 4 for t in payload["turns"]
         )
-        res = subprocess.run(
-            [binary, "tokens", str(fixture)], capture_output=True, text=True
-        )
-        got = int(res.stdout.strip())
-        if got != expected:
+        got = micro_stdout(binary, "tokens", fixture)
+        if not got:
+            return
+        if int(got) != expected:
             fail_(f"token accounting {got} != python {expected}")
         else:
             pass_("micro_bench token accounting matches python byte/4")
@@ -402,22 +431,15 @@ def test_micro_bench_is_deterministic() -> None:
         return
     fixture = Path(tempfile.mkdtemp(prefix="micro-input-")) / "t.json"
     fixture.write_text(
-        '{"turns":[{"role":"tool","source":"a.rs","content":"diff --git a/x b/x\nTODO"}]}',
+        '{"turns":[{"role":"tool","source":"a.rs","content":"diff --git a/x b/x\\nTODO"}]}',
         encoding="utf-8",
     )
     try:
-        runs = [
-            subprocess.run(
-                [binary, work, str(fixture)], capture_output=True, text=True
-            ).stdout.strip()
-            for work in ("digest", "elide", "tokens", "hash")
-        ]
-        again = [
-            subprocess.run(
-                [binary, work, str(fixture)], capture_output=True, text=True
-            ).stdout.strip()
-            for work in ("digest", "elide", "tokens", "hash")
-        ]
+        works = ("digest", "elide", "tokens", "hash")
+        runs = [micro_stdout(binary, work, fixture) for work in works]
+        again = [micro_stdout(binary, work, fixture) for work in works]
+        if not all(runs):
+            return
         if runs != again:
             fail_(f"micro_bench is not deterministic: {runs} vs {again}")
         else:
@@ -425,6 +447,300 @@ def test_micro_bench_is_deterministic() -> None:
     finally:
         shutil.rmtree(fixture.parent, ignore_errors=True)
         shutil.rmtree(Path(binary).parent, ignore_errors=True)
+
+
+# ---------------------------------------------------------------------------
+# Round 2: the JSON decoder, the sample capture and the report plumbing.
+# ---------------------------------------------------------------------------
+
+# Every one of these is invalid JSON in a way the old decoder accepted by
+# substituting U+FFFD or by consuming bytes it had not validated.
+INVALID_FIXTURES = {
+    "malformed \\uXXXX hex": '{"turns":[{"content":"a\\u12G4b"}]}',
+    "truncated \\uXXXX": '{"turns":[{"content":"a\\u12"}]}',
+    "malformed low surrogate": '{"turns":[{"content":"\\ud800\\uZZZZ"}]}',
+    "high surrogate alone": '{"turns":[{"content":"\\ud800 ok"}]}',
+    "high surrogate at end": '{"turns":[{"content":"\\ud800"}]}',
+    "unpaired low surrogate": '{"turns":[{"content":"\\udc00"}]}',
+    "unknown escape": '{"turns":[{"content":"\\q"}]}',
+    "trailing data": '{"turns":[]}garbage',
+    "no turns key": '{"nope":[]}',
+    "unterminated array": '{"turns":[{"content":"x"}',
+}
+
+
+def run_micro(binary: str, work: str, text: str) -> subprocess.CompletedProcess:
+    fixture = Path(tempfile.mkdtemp(prefix="micro-input-")) / "t.json"
+    fixture.write_text(text, encoding="utf-8")
+    try:
+        return subprocess.run(
+            [binary, work, str(fixture)], capture_output=True, text=True
+        )
+    finally:
+        shutil.rmtree(fixture.parent, ignore_errors=True)
+
+
+def test_micro_bench_rejects_invalid_json() -> None:
+    """Invalid JSON must be a parse error, never a replacement character."""
+    if not MICRO.is_file():
+        return
+    binary = build_micro()
+    if binary is None:
+        skip_("no usable rustc; invalid-JSON test skipped")
+        return
+    try:
+        accepted = []
+        for name, text in INVALID_FIXTURES.items():
+            res = run_micro(binary, "digest", text)
+            if res.returncode == 0:
+                accepted.append(name)
+        if accepted:
+            fail_(f"micro_bench accepted invalid JSON: {accepted}")
+        else:
+            pass_("micro_bench rejects malformed \\u escapes, surrogates and structure")
+    finally:
+        shutil.rmtree(Path(binary).parent, ignore_errors=True)
+
+
+def test_micro_bench_decodes_valid_escapes() -> None:
+    """Escapes that are valid still decode: quotes, backslashes, pairs."""
+    if not MICRO.is_file():
+        return
+    binary = build_micro()
+    if binary is None:
+        skip_("no usable rustc; escape test skipped")
+        return
+    try:
+        # `tokens` counts ceil(bytes/4) over the decoded content, so the
+        # checksum is a direct read-out of what the decoder produced.
+        text = (
+            '{"turns":[{"content":"\\"q\\" \\\\ \\ud83e\\udd80 \\u2014"}]}'
+        )
+        content = '"q" \\ \U0001f980 \u2014'
+        expected = (len(content.encode("utf-8")) + 3) // 4
+        got = micro_stdout(binary, "tokens", _fixture(text))
+        if not got:
+            return
+        if int(got) != expected:
+            fail_(f"decoded content is {got} tokens, python says {expected}")
+        else:
+            pass_("micro_bench decodes quotes, backslashes and surrogate pairs")
+    finally:
+        shutil.rmtree(Path(binary).parent, ignore_errors=True)
+
+
+def _fixture(text: str) -> Path:
+    path = Path(tempfile.mkdtemp(prefix="micro-input-")) / "t.json"
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+def test_time_cmd_does_not_resplit_output() -> None:
+    """A multi-line command output is one sample, not one sample per line."""
+    if not have_bash():
+        skip_("bash not available; sample-capture test skipped")
+        return
+    # A fake workload that prints three lines per run: the sample must be
+    # the timing of the invocation, never one entry per printed line.
+    cmd = " ".join(
+        [
+            "log() { :; }; ",
+            f'source "{SCRIPT}"; ',
+            'OUT=$(mktemp -d); LOG_DIR="$OUT"; ',
+            # The fake command prints three lines; redirect only that call.
+            """time_cmd wl x86-64-v2 2 -- sh -c "printf 'a\\nb\\nc\\n'" | """
+            """while IFS= read -r s; do echo "S:${s%%[0-9]*}"; done""",
+        ]
+    )
+    res = subprocess.run(["bash", "-c", cmd], capture_output=True, text=True)
+    lines = [l[2:] for l in res.stdout.splitlines() if l.startswith("S:")]
+    if len(lines) != 2:
+        fail_(f"expected 2 samples (one per rep), got {len(lines)}: {res.stdout!r}")
+        return
+    if any(l.strip() and not l.strip().isdigit() for l in lines):
+        fail_(f"sample values are not timings: {lines}")
+        return
+    pass_("time_cmd emits one sample per invocation, not one per output line")
+
+
+def test_failed_workload_is_reported() -> None:
+    """A workload that always fails must record a failure, not pass silently."""
+    if not have_bash():
+        skip_("bash not available; failure test skipped")
+        return
+    script = (
+        'log() { :; }; '
+        f'source "{SCRIPT}"; '
+        'OUT=$(mktemp -d); LOG_DIR="$OUT"; '
+        # The `|| rc=$?` keeps `set -e` (inside run.sh) from ending the shell
+        # on time_cmd's expected non-zero status.
+        'time_cmd wl x86-64-v2 2 -- sh -c "exit 3" >/dev/null 2>&1 || rc=$?; '
+        'printf "rc=%s\\n" "${rc:-0}"; cat "$OUT/failures.tsv"'
+    )
+    res = subprocess.run(["bash", "-c", script], capture_output=True, text=True)
+    out = res.stdout
+    if "rc=1" not in out:
+        fail_(f"a failed workload did not report failure: {out!r}")
+        return
+    if "wl" not in out or "x86-64-v2" not in out:
+        fail_(f"failure was not recorded per workload/level: {out!r}")
+        return
+    pass_("an always-failing workload returns non-zero and records the failure")
+
+
+def test_build_one_keeps_its_binaries() -> None:
+    """The report re-runs the binaries, so build_one cannot delete them."""
+    text = read_script()
+    start = text.find("build_one() {")
+    if start < 0:
+        fail_("run.sh has no build_one helper")
+        return
+    body = text[start : text.find("\n}\n", start)]
+    if "rm -f" in body or "rm -rf \"$WORKDIR\"" in body:
+        fail_("build_one deletes the per-level binaries before the report runs")
+        return
+    if 'cp "$tdir/release/$bin_rel" "$WORKDIR/bin-$tag"' not in body:
+        fail_("build_one does not keep the built binary in $WORKDIR")
+        return
+    pass_("build_one keeps the per-level binaries for the report")
+
+
+def test_no_gnu_only_stat_or_date() -> None:
+    """`stat -c` and `date +%N` do not exist on BSD/macOS."""
+    text = read_script()
+    offenders = [
+        line.strip()
+        for line in text.splitlines()
+        if not line.lstrip().startswith("#")
+        and ('stat -c %s "$' in line or "date +%s%N" in line)
+    ]
+    if offenders:
+        fail_(f"run.sh uses a GNU-only utility: {offenders[:3]}")
+    else:
+        pass_("run.sh does not depend on `stat -c` or `date +%s%N`")
+
+
+def test_source_without_toolchain() -> None:
+    """Sourcing the helpers must not require cargo/rustc (no exit at load)."""
+    if not have_bash():
+        skip_("bash not available; source test skipped")
+        return
+    res = subprocess.run(
+        ["bash", "-c", f'source "{SCRIPT}"; declare -F build_one >/dev/null'],
+        capture_output=True,
+        text=True,
+        env={"PATH": "/usr/bin:/bin", "HOME": "/nonexistent"},
+    )
+    if res.returncode != 0:
+        fail_(f"sourcing run.sh without a toolchain failed: {res.stderr.strip()[:200]}")
+    else:
+        pass_("sourcing run.sh works without a Rust toolchain")
+
+
+def test_report_has_table_header() -> None:
+    """A markdown table with a separator and no header renders as text."""
+    text = read_script()
+    if 'p("| workload | level | samples | median | stddev | vs v2 |")' not in text:
+        fail_("run.sh's workload table has no header row")
+        return
+    if 'p("|---|---|---|---|---|---|")' not in text:
+        fail_("run.sh's workload table has no separator row")
+        return
+    pass_("run.sh emits a workload table with a header and separator")
+
+
+def test_build_time_delta_sign_is_documented() -> None:
+    """The build table must not label a slower build as 'faster'."""
+    text = read_script()
+    if 'p("| repo | level | build time | binary size | vs v2 (build time) |")' not in text:
+        fail_("run.sh's build table header changed; check the delta sign")
+        return
+    if "return (cur[0] - base[0]) / base[0] * 100.0" not in text:
+        fail_("build-time delta is not (higher - baseline) / baseline")
+        return
+    pass_("run.sh states the build-time delta as a change in build time")
+
+
+def test_fixture_builder_checked_before_use() -> None:
+    """A missing pack-json.py must fail with its path, not a python traceback."""
+    text = read_script()
+    if 'fixture builder missing' not in text:
+        fail_("prepare_inputs does not check for pack-json.py")
+    else:
+        pass_("prepare_inputs checks the fixture builder exists")
+
+
+def test_main_initialises_before_use() -> None:
+    """main() must detect the toolchain and create its scratch dirs first.
+
+    A regression here is invisible until the first real build: `$CARGO` and
+    `$RUSTC` expand to nothing under `set -u`, and the first timing log has
+    nowhere to go. Check the order of the statements in main()'s body.
+    """
+    text = read_script()
+    start = text.find("\nmain() {")
+    if start < 0:
+        fail_("run.sh has no main() function")
+        return
+    body = text[start : text.find("\n}\n", start)]
+    required = [
+        ("detect_toolchain (sets CARGO/RUSTC/PATH)", "detect_toolchain"),
+        ('mkdir -p "$WORKDIR" "$LOG_DIR"', 'mkdir -p "$WORKDIR" "$LOG_DIR"'),
+    ]
+    positions = {}
+    for label, needle in required:
+        at = body.find(needle)
+        if at < 0:
+            fail_(f"main() never runs {label}")
+            return
+        positions[label] = at
+    if positions["detect_toolchain (sets CARGO/RUSTC/PATH)"] > body.find(
+        "prepare_inputs"
+    ):
+        fail_("main() prepares inputs before detecting the toolchain")
+        return
+    if positions['mkdir -p "$WORKDIR" "$LOG_DIR"'] > body.find("build_one"):
+        fail_("main() creates WORKDIR/LOG_DIR too late (after build_one)")
+        return
+    # The build/timing paths expand $CARGO / $RUSTC long before main() runs:
+    # build_one and build_micro_bench are definitions, never executed at load,
+    # so the call in main() is what populates them.
+    for var, fn in (("$CARGO", "build_one"), ("$RUSTC", "build_micro_bench")):
+        user_start = text.find(f"\n{fn}() {{") if fn != "build_one" else text.find("build_one() {")
+        user_end = text.find("\n}\n", user_start)
+        if user_start < 0 or var not in text[user_start:user_end]:
+            fail_(f"{fn} does not actually use {var}; check the toolchain wiring")
+            return
+    pass_("main() detects the toolchain and creates WORKDIR/LOG_DIR before use")
+
+
+def test_main_rejects_tmpfs_workdir() -> None:
+    """Timing and size numbers are meaningless on RAM-backed storage."""
+    text = read_script()
+    start = text.find("\nmain() {")
+    body = text[start : text.find("\n}\n", start)] if start >= 0 else ""
+    if "findmnt" not in body or "tmpfs" not in body:
+        fail_("main() no longer runs the live findmnt tmpfs check")
+        return
+    if not body.find("findmnt") < body.find("prepare_inputs"):
+        fail_("the tmpfs check runs after work has already started")
+        return
+    pass_("main() aborts when WORKDIR is on tmpfs, before any build")
+
+
+def test_helpers_are_defined_before_main() -> None:
+    """Every helper main() and build_one() call must exist in the file."""
+    text = read_script()
+    defined = {
+        line.split("(")[0].strip()
+        for line in text.splitlines()
+        if line and not line[0].isspace() and "() {" in line
+    }
+    for needed in ("now_ms", "file_size", "human_size", "ms_to_secs", "log", "die"):
+        if needed not in defined:
+            fail_(f"run.sh is missing the {needed}() helper")
+            return
+    pass_("run.sh defines every helper its build and timing paths call")
 
 
 def main() -> int:
@@ -450,6 +766,19 @@ def main() -> int:
             test_micro_bench_no_external_crates,
             test_micro_bench_token_accounting_matches_python,
             test_micro_bench_is_deterministic,
+            test_micro_bench_rejects_invalid_json,
+            test_micro_bench_decodes_valid_escapes,
+            test_time_cmd_does_not_resplit_output,
+            test_failed_workload_is_reported,
+            test_build_one_keeps_its_binaries,
+            test_no_gnu_only_stat_or_date,
+            test_source_without_toolchain,
+            test_report_has_table_header,
+            test_build_time_delta_sign_is_documented,
+            test_fixture_builder_checked_before_use,
+            test_main_initialises_before_use,
+            test_main_rejects_tmpfs_workdir,
+            test_helpers_are_defined_before_main,
         ):
             fn()
     print(f"\n{PASSES} passed, {FAILS} failed, {SKIPS} skipped")
