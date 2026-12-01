@@ -570,10 +570,23 @@ pub fn read_daemon_leases(socket: &Path) -> Vec<DaemonLease> {
     // A socket with no (or an empty) parent names no directory at all; never
     // fall back to `./daemons` in the current directory. Same rule as the
     // writer, so the census and the registration agree on where leases live.
-    let dir = match socket.parent().filter(|d| !d.as_os_str().is_empty()) {
-        Some(d) => d.join(LEASE_DIR_NAME),
+    let parent = match socket.parent().filter(|d| !d.as_os_str().is_empty()) {
+        Some(d) => d,
         None => return Vec::new(),
     };
+    let dir = parent.join(LEASE_DIR_NAME);
+    // Validate exactly like the writer before reading: this path DELETES
+    // stale lease files, so following a symlinked `daemons` would let the
+    // census read from — and remove files in — a redirected directory. A
+    // root that does not resolve, or a lease dir that redirects, means no
+    // census at all, which is the same answer as a missing directory.
+    let canonical_root = match std::fs::canonicalize(parent) {
+        Ok(root) => root,
+        Err(_) => return Vec::new(),
+    };
+    if validate_lease_dir(&dir, &canonical_root).is_err() {
+        return Vec::new();
+    }
     let entries = match std::fs::read_dir(&dir) {
         Ok(e) => e,
         Err(_) => return Vec::new(),
@@ -1253,6 +1266,41 @@ mod lease_tests {
         assert!(
             read_daemon_leases(Path::new("")).is_empty(),
             "an empty socket path has no lease census"
+        );
+    }
+
+    /// The reader must not follow a symlinked `daemons`: it deletes stale
+    /// lease files, so a redirected census would let it read from — and
+    /// remove files in — a directory outside the socket root.
+    #[cfg(unix)]
+    #[test]
+    fn reading_leases_never_follows_a_symlinked_lease_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        // A plausible-looking stale lease for a dead pid, at the link target.
+        let mut child = std::process::Command::new("sh")
+            .arg("-c")
+            .arg("exit 0")
+            .spawn()
+            .unwrap();
+        let dead_pid = child.id();
+        child.wait().unwrap();
+        let victim = outside.join(dead_pid.to_string());
+        std::fs::write(&victim, format!("{dead_pid} 12345 1 1\n")).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join(LEASE_DIR_NAME)).unwrap();
+        let socket = root.join("daemon.sock");
+
+        let leases = read_daemon_leases(&socket);
+        assert!(
+            leases.is_empty(),
+            "a redirected census must yield no leases: {leases:?}"
+        );
+        assert!(
+            victim.exists(),
+            "the reader must not follow the symlink and delete outside the root"
         );
     }
 }
