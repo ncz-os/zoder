@@ -1,0 +1,62 @@
+{
+  "host": "h",
+  "stamp": "x",
+  "levels": [
+    "v2",
+    "v3",
+    "v4"
+  ],
+  "runs": 10,
+  "builds": [
+    {
+      "project": "zoder",
+      "level": "zoder-x86-64-v2",
+      "seconds": 60.0,
+      "bytes": 1000
+    }
+  ],
+  "timings": [
+    {
+      "workload": "zoder:scan",
+      "levels": {
+        "v2": {
+          "median_ms": 100.0,
+          "stddev_ms": 1.0,
+          "pct_vs_base": 0.0
+        },
+        "v3": {
+          "median_ms": 120.0,
+          "stddev_ms": 1.0,
+          "pct_vs_base": 20.0
+        },
+        "v4": {
+          "median_ms": 125.0,
+          "stddev_ms": 1.0,
+          "pct_vs_base": 25.0
+        }
+      }
+    }
+  ],
+  "median_delta_pct": {
+    "v3": 20.0,
+    "v4": 25.0
+  },
+  "gains_gt_5pct": {
+    "v3": [],
+    "v4": []
+  },
+  "regressions_gt_5pct": {
+    "v3": [
+      [
+        "zoder:scan",
+        20.0
+      ]
+    ],
+    "v4": [
+      [
+        "zoder:scan",
+        25.0
+      ]
+    ]
+  }
+}

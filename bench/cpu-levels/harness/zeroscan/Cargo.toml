@@ -1,0 +1,19 @@
+[package]
+name = "zeroscan"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Deterministic LLM-free harness for target-cpu A/B benchmarking of zoder workloads."
+
+[[bin]]
+name = "zeroscan"
+path = "src/main.rs"
+
+[dependencies]
+
+[profile.release]
+strip = true
+opt-level = 3
+
+# Standalone: benchmark harness is not part of the zoder workspace.
+[workspace]
