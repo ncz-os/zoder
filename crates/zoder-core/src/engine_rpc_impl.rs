@@ -437,20 +437,67 @@ fn lease_dir_for(socket: &Path) -> anyhow::Result<PathBuf> {
         .filter(|d| !d.as_os_str().is_empty())
         .ok_or_else(|| anyhow!("socket path {} has no parent directory", socket.display()))?;
     // Validate the root before touching the filesystem: it must exist and
-    // canonicalize, and the lease dir must remain its direct child.
-    let canonical_root = std::fs::canonicalize(dir)?;
-    let lease_dir = canonical_root.join("daemons");
-    std::fs::create_dir_all(&lease_dir)?;
-    // Confirm the created dir is the canonical root's direct child, so a
-    // symlink placed under the root cannot redirect the lease area.
-    if lease_dir.parent() != Some(canonical_root.as_path()) {
+    // canonicalize, so the lease dir is derived from a resolved directory.
+    let canonical_root = std::fs::canonicalize(dir).map_err(|e| {
+        anyhow!(
+            "cannot resolve the socket root {} for the daemon lease directory: {e}",
+            dir.display()
+        )
+    })?;
+    // Derive the lease dir from the caller's OWN root, so the path handed
+    // back to callers matches the one they reach through `socket.parent()`.
+    let lease_dir = dir.join(LEASE_DIR_NAME);
+    // Safety net only: the lease dir is built from a fixed name appended to
+    // the socket's own directory, so nothing the caller passes can redirect
+    // it. The pre-create check still refuses an already-resolving `daemons`
+    // that lands outside the root; a not-yet-existing one is left to
+    // `create_dir_all`, and a dangling symlink cannot be a redirect because
+    // the OS refuses to create a directory through it.
+    validate_lease_dir(&lease_dir, &canonical_root)?;
+    std::fs::create_dir_all(&lease_dir).map_err(|e| {
+        anyhow!(
+            "creating the daemon lease directory {}: {e}",
+            lease_dir.display()
+        )
+    })?;
+    Ok(lease_dir)
+}
+
+/// The directory name the lease census lives in, beside the daemon socket.
+const LEASE_DIR_NAME: &str = "daemons";
+
+/// Refuse a `daemons` entry that resolves anywhere other than its own name
+/// under `canonical_root`.
+///
+/// The entry must resolve to `canonical_root/daemons` exactly: a symlink to
+/// the socket root itself, or to a sibling directory inside it, is a redirect
+/// and is refused even though it stays within the root.
+fn validate_lease_dir(lease_dir: &Path, canonical_root: &Path) -> anyhow::Result<()> {
+    let resolved = match std::fs::canonicalize(lease_dir) {
+        Ok(resolved) => resolved,
+        // Not there yet. Nothing to redirect: `create_dir_all` builds a real
+        // directory here, and a dangling symlink at this name makes the OS
+        // refuse to create through it rather than follow it elsewhere.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            return Err(anyhow!(
+                "cannot resolve the daemon lease directory {}: {e}",
+                lease_dir.display()
+            ))
+        }
+    };
+    // The entry must resolve to this exact name under the canonical root: a
+    // symlink to the root itself or to a sibling inside it is a redirect too.
+    if resolved != canonical_root.join(LEASE_DIR_NAME) {
         return Err(anyhow!(
-            "lease directory {} escapes the socket root {}",
+            "lease directory {} resolves to {}, not to {}/{}",
             lease_dir.display(),
-            canonical_root.display()
+            resolved.display(),
+            canonical_root.display(),
+            LEASE_DIR_NAME
         ));
     }
-    Ok(lease_dir)
+    Ok(())
 }
 
 /// Write one lease file atomically: sibling temp file, then `rename`.
@@ -520,8 +567,11 @@ fn parse_lease_file(content: &str, expected_client: u32) -> Option<DaemonLease> 
 /// leases (dead client) are removed as a side effect so the directory cannot
 /// accumulate one file per historical client.
 pub fn read_daemon_leases(socket: &Path) -> Vec<DaemonLease> {
-    let dir = match socket.parent() {
-        Some(d) => d.join("daemons"),
+    // A socket with no (or an empty) parent names no directory at all; never
+    // fall back to `./daemons` in the current directory. Same rule as the
+    // writer, so the census and the registration agree on where leases live.
+    let dir = match socket.parent().filter(|d| !d.as_os_str().is_empty()) {
+        Some(d) => d.join(LEASE_DIR_NAME),
         None => return Vec::new(),
     };
     let entries = match std::fs::read_dir(&dir) {
@@ -1114,6 +1164,95 @@ mod lease_tests {
         assert!(
             second.refreshed_at_ns >= first.refreshed_at_ns,
             "the refresh time must not go backwards"
+        );
+    }
+
+    /// The lease directory is a direct child of the socket's own directory,
+    /// and the path handed back is spelled the way the caller reaches it.
+    #[test]
+    fn the_lease_dir_is_a_direct_child_of_the_socket_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("daemon.sock");
+        let lease_dir = lease_dir_for(&socket).expect("resolve the lease dir");
+        assert_eq!(lease_dir.parent(), Some(dir.path()));
+        assert_eq!(lease_dir.file_name().unwrap(), LEASE_DIR_NAME);
+        assert!(lease_dir.is_dir(), "the lease dir must be created");
+    }
+
+    /// A socket with no parent directory (`daemon.sock`, `.`) is refused
+    /// rather than resolved against the current directory.
+    #[test]
+    fn a_socket_without_a_parent_directory_is_refused() {
+        let err = lease_dir_for(Path::new("daemon.sock"))
+            .expect_err("a bare socket name has no parent directory");
+        assert!(
+            err.to_string().contains("no parent directory"),
+            "unexpected error: {err}"
+        );
+    }
+
+    /// A `daemons` entry that is a symlink out of the socket root must be
+    /// refused BEFORE it is entered: `create_dir_all` alone follows it and
+    /// would plant the lease census wherever the link points.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_lease_dir_that_escapes_the_root_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join(LEASE_DIR_NAME)).unwrap();
+        let socket = root.join("daemon.sock");
+
+        let err = lease_dir_for(&socket).expect_err("a symlinked lease dir must be refused");
+        assert!(
+            err.to_string().contains("resolves to"),
+            "unexpected error: {err}"
+        );
+        // Nothing was created at the link target.
+        assert!(
+            std::fs::read_dir(&outside).unwrap().next().is_none(),
+            "the refused path must not touch the link target"
+        );
+    }
+
+    /// A redirect that stays INSIDE the socket root is still a redirect: the
+    /// lease dir must be exactly `<root>/daemons`, not whatever a sibling
+    /// symlink resolves to.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_lease_dir_into_a_sibling_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        let sibling = root.join("sibling");
+        std::fs::create_dir_all(&sibling).unwrap();
+        std::os::unix::fs::symlink(&sibling, root.join(LEASE_DIR_NAME)).unwrap();
+        let socket = root.join("daemon.sock");
+
+        let err = lease_dir_for(&socket)
+            .expect_err("a lease dir redirecting to a sibling must be refused");
+        assert!(
+            err.to_string().contains("resolves to"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            std::fs::read_dir(&sibling).unwrap().next().is_none(),
+            "the refused path must not touch the sibling dir"
+        );
+    }
+
+    /// The reader obeys the same empty-parent rule as the writer: a bare
+    /// socket name must not make it read `./daemons` in the current dir.
+    #[test]
+    fn reading_leases_for_a_bare_socket_name_finds_nothing() {
+        assert!(
+            read_daemon_leases(Path::new("daemon.sock")).is_empty(),
+            "a socket with no parent directory has no lease census"
+        );
+        assert!(
+            read_daemon_leases(Path::new("")).is_empty(),
+            "an empty socket path has no lease census"
         );
     }
 }

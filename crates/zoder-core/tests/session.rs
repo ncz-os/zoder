@@ -32,14 +32,36 @@ fn path_like_session_ids_are_rejected() {
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path();
 
-    // An id with path separators is refused outright: no file is created,
-    // and nothing is written outside the sessions dir.
-    let rejected = Session::load_or_new(d, "../../etc/passwd");
-    assert!(rejected.is_err(), "a path-like session id must be rejected");
-    let rejected = Session::load_or_new(d, "a/b");
-    assert!(rejected.is_err(), "an id with a separator must be rejected");
-    let rejected = Session::load_or_new(d, "");
-    assert!(rejected.is_err(), "an empty session id must be rejected");
+    // Every id class the validator's docs promise to reject: separators and
+    // dot components (traversal), absolute forms, Windows drive-relative
+    // prefixes, control characters, and an empty id. All of them are refused
+    // by BOTH entry points — the reader and the locked writer.
+    let rejected = [
+        "",
+        ".",
+        "..",
+        "../../etc/passwd",
+        "a/b",
+        "/abs",
+        "..\\win",
+        "C:\\x",
+        "C:rel",
+        "tab\there",
+        "null\0byte",
+        "new\nline",
+    ];
+    for id in rejected {
+        let read = Session::load_or_new(d, id);
+        assert!(
+            read.is_err(),
+            "load_or_new must reject the id {id:?}, got Ok"
+        );
+        let mutate = zoder_core::Session::mutate_locked(d, id, |s| s.push("user", "x"));
+        assert!(
+            mutate.is_err(),
+            "mutate_locked must reject the id {id:?}, got Ok"
+        );
+    }
 
     // The dir stays empty: nothing was created for the rejected ids.
     let entries: Vec<_> = std::fs::read_dir(d)
@@ -49,22 +71,39 @@ fn path_like_session_ids_are_rejected() {
     assert_eq!(entries.len(), 0);
 }
 
+/// An over-long id is refused rather than producing a filename that would
+/// exceed `NAME_MAX` once `.json.lock` / temp / quarantine forms are derived
+/// from it.
+#[test]
+fn an_over_long_session_id_is_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let long = "a".repeat(129);
+    assert!(
+        Session::load_or_new(d, &long).is_err(),
+        "an id past the documented bound must be rejected"
+    );
+    let at_limit = "a".repeat(128);
+    assert!(
+        Session::load_or_new(d, &at_limit).is_ok(),
+        "an id at the documented bound must be accepted"
+    );
+}
+
 #[test]
 fn safe_session_id_round_trips() {
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path();
-    let mut s = Session::load_or_new(d, "shared-id").unwrap();
-    s.push("user", "x");
-    s.save(d).unwrap();
+    // Persist through the concurrent-safe path: a bare `save()` skips the
+    // per-session flock and re-introduces the lost-update race.
+    Session::mutate_locked(d, "shared-id", |s| s.push("user", "x")).unwrap();
     let reloaded = Session::load_or_new(d, "shared-id").unwrap();
     assert_eq!(reloaded.messages.len(), 1);
     let name = std::fs::read_dir(d)
         .unwrap()
         .filter_map(|e| e.ok())
-        .next()
-        .expect("one file")
-        .file_name()
-        .into_string()
-        .unwrap();
+        .map(|e| e.file_name().into_string().unwrap())
+        .find(|name| name.starts_with("shared-id"))
+        .expect("the session file");
     assert!(!name.contains('/'));
 }

@@ -137,36 +137,42 @@ pub fn cooldown_path_for(ledger_path: &Path) -> PathBuf {
 }
 
 /// Ensure that `marker_path` (derived from `ledger_path`) names exactly one
-/// file inside the ledger's own directory. The ledger path must resolve to
-/// a direct child of its parent, and the parent must exist and canonicalize
-/// without escaping. If the ledger itself is missing or points outside its
-/// own directory, the marker is not written.
+/// file inside the ledger's own directory.
+///
+/// `ledger_path` must be a bare file name (a direct child of its parent), so
+/// the marker derives from it as a sibling in that same directory. The
+/// caller's own parent-directory errors already prove that directory usable,
+/// so this check never rejects a path the ledger itself was written under —
+/// it only refuses inputs with no file component at all (`..`, `.`, `/`) and
+/// markers that do not actually sit next to the ledger.
+///
+/// Both paths are compared by [`Path::parent`], not by resolving the ledger's
+/// parent: a relative ledger like `ledger.jsonl` has a marker `ledger.jsonl.
+/// cooldown.json` whose paths are lexically comparable, while canonicalizing
+/// would compare an absolute directory against a relative marker and reject
+/// every relative ledger.
 fn validate_ledger_path(ledger_path: &Path, marker_path: &Path) -> anyhow::Result<()> {
-    let parent = ledger_path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "ledger path {} has no parent directory",
-                ledger_path.display()
-            )
-        })?;
+    // A bare file name (`Path::new("ledger.jsonl")`) has an empty parent; it
+    // means the current directory, and its marker is a sibling there too.
+    let parent = ledger_path.parent().unwrap_or_else(|| Path::new(""));
     // The ledger must be a direct child of its parent (no embedded separators
-    // in the file name itself).
-    let ledger_file_name = ledger_path.file_name();
-    if ledger_file_name.is_none() {
-        return Err(anyhow::anyhow!(
-            "ledger path {} is not a single file component",
-            ledger_path.display()
-        ));
+    // in the file name itself). `..` and `.` are rejected as final components,
+    // so a ledger cannot be addressed through its parent directory.
+    match ledger_path.file_name() {
+        Some(name) if name != "." && name != ".." => {}
+        _ => {
+            return Err(anyhow::anyhow!(
+                "ledger path {} is not a single file component",
+                ledger_path.display()
+            ))
+        }
     }
-    let canonical_parent = std::fs::canonicalize(parent)?;
     // The marker must stay in the same directory as the ledger.
-    if !marker_path.starts_with(&canonical_parent) {
+    if marker_path.parent() != Some(parent) {
         return Err(anyhow::anyhow!(
             "cooldown marker {} escapes the ledger directory {}",
             marker_path.display(),
-            canonical_parent.display()
+            parent.display()
         ));
     }
     Ok(())
@@ -764,5 +770,51 @@ mod tests {
         assert!(read_cooldown(&ledger).unwrap().is_none());
         // Clearing an absent marker is not an error.
         clear_cooldown(&ledger).unwrap();
+    }
+
+    /// The marker check must accept the paths the budget gate actually uses,
+    /// including a ledger whose parent is `.` (a bare relative file name, the
+    /// shape `write_cooldown(Path::new("ledger.jsonl"))` produces). Resolving
+    /// the parent and comparing it to the lexically relative marker path
+    /// rejected every such ledger (`$PWD` is absolute), turning a cap trip
+    /// into an error instead of host state.
+    #[test]
+    fn a_bare_relative_ledger_names_a_sibling_marker() {
+        let ledger = Path::new("ledger.jsonl");
+        let marker_path = cooldown_path_for(ledger);
+        assert_eq!(marker_path, PathBuf::from("ledger.jsonl.cooldown.json"));
+        validate_ledger_path(ledger, &marker_path)
+            .expect("a bare relative ledger must still pass validation");
+    }
+
+    /// A ledger whose final component is `..` names a DIRECTORY, not a file,
+    /// so it is refused before any marker is created beside it.
+    #[test]
+    fn a_parent_component_ledger_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let nested = dir.path().join("run");
+        std::fs::create_dir_all(&nested).unwrap();
+        let ledger = nested.join("..");
+        let path = cooldown_path_for(&ledger);
+        let err = validate_ledger_path(&ledger, &path)
+            .expect_err("a `..` ledger component must be refused");
+        assert!(
+            err.to_string().contains("single file component"),
+            "unexpected error: {err}"
+        );
+    }
+
+    /// The marker must be a sibling of the ledger: a marker derived for a
+    /// DIFFERENT directory is refused rather than written.
+    #[test]
+    fn a_marker_outside_the_ledger_directory_is_refused() {
+        let ledger = Path::new("/srv/z/ledger.jsonl");
+        let escaping = Path::new("/tmp/elsewhere/ledger.jsonl.cooldown.json");
+        let err = validate_ledger_path(ledger, escaping)
+            .expect_err("a marker outside the ledger dir must be refused");
+        assert!(
+            err.to_string().contains("escapes the ledger directory"),
+            "unexpected error: {err}"
+        );
     }
 }
