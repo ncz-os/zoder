@@ -10,8 +10,7 @@ separate repository and this job's delivery is zoder-only).
 
 ## What was inspected
 
-- Source: `ssh://jasonperlow@192.168.207.101/mnt/datapool/git/zeroclaw.git`
-  (ARGONAS mirror), `HEAD = 8238ce6313495f240e17be9f409671686cf14f81`
+- Source: the zeroclaw engine fork, `HEAD = 8238ce6313495f240e17be9f409671686cf14f81`
   ("Merge hv/bk-nf-zc-03-20261112").
 - Dependency chain (`Cargo.lock`): `rustls 0.23.46` → **`ring 0.17.14`**
   (identical to zoder) and **`cc 1.2.62`**. `aws-lc-rs 1.18.1` is also present

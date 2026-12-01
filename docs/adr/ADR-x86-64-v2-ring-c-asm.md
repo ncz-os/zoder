@@ -15,7 +15,7 @@ with `SIGILL` (exit 132) on every command that touches HTTPS:
 ```
 kernel: trap invalid opcode … in zoder
         … in thread "zoder-update-ch"     # the HTTPS update check
-zoder exec --dry-run --allowed-routes nvidia-eih=nvidia/nemotron-3-ultra-550b-a55b hi
+zoder exec --dry-run --allowed-routes <provider>=<model> hi
 ```
 
 Reproduced on two hosts:
