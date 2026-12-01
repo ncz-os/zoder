@@ -136,6 +136,42 @@ pub fn cooldown_path_for(ledger_path: &Path) -> PathBuf {
     PathBuf::from(path)
 }
 
+/// Ensure that `marker_path` (derived from `ledger_path`) names exactly one
+/// file inside the ledger's own directory. The ledger path must resolve to
+/// a direct child of its parent, and the parent must exist and canonicalize
+/// without escaping. If the ledger itself is missing or points outside its
+/// own directory, the marker is not written.
+fn validate_ledger_path(ledger_path: &Path, marker_path: &Path) -> anyhow::Result<()> {
+    let parent = ledger_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "ledger path {} has no parent directory",
+                ledger_path.display()
+            )
+        })?;
+    // The ledger must be a direct child of its parent (no embedded separators
+    // in the file name itself).
+    let ledger_file_name = ledger_path.file_name();
+    if ledger_file_name.is_none() {
+        return Err(anyhow::anyhow!(
+            "ledger path {} is not a single file component",
+            ledger_path.display()
+        ));
+    }
+    let canonical_parent = std::fs::canonicalize(parent)?;
+    // The marker must stay in the same directory as the ledger.
+    if !marker_path.starts_with(&canonical_parent) {
+        return Err(anyhow::anyhow!(
+            "cooldown marker {} escapes the ledger directory {}",
+            marker_path.display(),
+            canonical_parent.display()
+        ));
+    }
+    Ok(())
+}
+
 /// Read the host cooldown marker beside `ledger_path`.
 ///
 /// Returns `Ok(None)` when there is no marker, when the marker is expired,
@@ -225,6 +261,7 @@ pub fn cooldown_active(ledger_path: &Path) -> bool {
 /// short. Returns the marker as written.
 pub fn write_cooldown(ledger_path: &Path, marker: &HostCooldown) -> anyhow::Result<HostCooldown> {
     let path = cooldown_path_for(ledger_path);
+    validate_ledger_path(ledger_path, &path)?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("creating host cooldown directory {}", parent.display()))?;

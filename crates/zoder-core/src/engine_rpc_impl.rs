@@ -434,9 +434,22 @@ pub fn remove_daemon_lease(socket: &Path, client_pid: u32) {
 fn lease_dir_for(socket: &Path) -> anyhow::Result<PathBuf> {
     let dir = socket
         .parent()
+        .filter(|d| !d.as_os_str().is_empty())
         .ok_or_else(|| anyhow!("socket path {} has no parent directory", socket.display()))?;
-    let lease_dir = dir.join("daemons");
+    // Validate the root before touching the filesystem: it must exist and
+    // canonicalize, and the lease dir must remain its direct child.
+    let canonical_root = std::fs::canonicalize(dir)?;
+    let lease_dir = canonical_root.join("daemons");
     std::fs::create_dir_all(&lease_dir)?;
+    // Confirm the created dir is the canonical root's direct child, so a
+    // symlink placed under the root cannot redirect the lease area.
+    if lease_dir.parent() != Some(canonical_root.as_path()) {
+        return Err(anyhow!(
+            "lease directory {} escapes the socket root {}",
+            lease_dir.display(),
+            canonical_root.display()
+        ));
+    }
     Ok(lease_dir)
 }
 
