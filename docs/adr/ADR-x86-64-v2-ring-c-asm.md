@@ -7,6 +7,8 @@
   never claimed — and must not claim — to cover the C/assembly built by the
   `cc` crate on behalf of a dependency.
 
+> **Verification note (2026-12-01):** the fixed build still contains `movbe` instructions (12 against 17 in the crashing build), yet it runs on Ivy Bridge and Sandy Bridge hardware (dell i7-3537U, cyclops i5-2415M), where the crashing build exited 132 on every HTTPS command. The `-march=x86-64-v2` pin on the C/asm half is what cured the crash; which exact instruction faulted is not proven. Treat the instruction-level explanation above as the working hypothesis.
+
 ## Symptom (fleet evidence)
 
 The fleet `zoder` binary (`sha256 78a5875a…`, built on a GitHub runner) dies
