@@ -49,6 +49,9 @@ bench/raw/
 /t
 /.tmpbuild/
 /.tmp-cpu-baseline/
+# Scratch for scripts/ci/qemu-legacy-cpu-tls.sh (removed on exit; ignored so a
+# killed run never leaves an untracked dir in the checkout).
+/.qemu-legacy-tls/
 
 # Local build target for this job workspace (kept on local disk, never /tmp).
 /.build-target/

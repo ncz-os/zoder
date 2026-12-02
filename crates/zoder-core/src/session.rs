@@ -82,6 +82,12 @@ fn now() -> i64 {
     chrono::Utc::now().timestamp()
 }
 
+/// Maximum length of a session id. The value is not a hard filesystem limit
+/// (`NAME_MAX` allows 255 bytes), but an arbitrary bound that keeps any
+/// derived filename (`<id>.json`, `<id>.json.lock`, and the temp/quarantine
+/// forms) comfortably within it.
+const MAX_SESSION_ID_LEN: usize = 128;
+
 fn safe_id(id: &str) -> String {
     // Keep session ids filesystem-safe; never allow path traversal.
     id.chars()
@@ -93,6 +99,24 @@ fn safe_id(id: &str) -> String {
             }
         })
         .collect()
+}
+
+/// Validate that `id` names exactly one file inside the sessions directory.
+///
+/// The check is a direct allow-list over the original string, not a
+/// round-trip through [`safe_id`]: every character must be alphanumeric
+/// ASCII, `-`, or `_`. That rejects empty input, separators (`/` and
+/// `\`), path components (`.` and `..`), absolute forms (`/...`, `\...`),
+/// null bytes, control characters, and Windows drive-relative prefixes
+/// (`C:...`, `C:\...`) because they contain `:` or `\`. The sanitized
+/// result is also length-bounded so derived filenames stay within
+/// `NAME_MAX`. Returns `true` when the id is accepted; `false` otherwise.
+fn is_safe_session_id(id: &str) -> bool {
+    if id.is_empty() || id.len() > MAX_SESSION_ID_LEN {
+        return false;
+    }
+    id.chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
 impl Session {
@@ -138,6 +162,12 @@ impl Session {
     /// file cannot OOM the loader; the call then returns a fresh empty
     /// session (DEFECT 2 fix).
     pub fn load_or_new(dir: &Path, id: &str) -> anyhow::Result<Self> {
+        if !is_safe_session_id(id) {
+            return Err(anyhow::anyhow!(
+                "invalid session id: must be a single safe path component (got {:?})",
+                id
+            ));
+        }
         let path = Self::path_in(dir, id);
         if path.exists() {
             // Size-cap check via metadata before the body read. We
@@ -383,6 +413,12 @@ impl Session {
     /// intended to merge with whatever another process may be writing
     /// concurrently (i.e. ALWAYS in `zoder exec --session <id>`).
     pub fn mutate_locked(dir: &Path, id: &str, f: impl FnOnce(&mut Session)) -> anyhow::Result<()> {
+        if !is_safe_session_id(id) {
+            return Err(anyhow::anyhow!(
+                "invalid session id: must be a single safe path component (got {:?})",
+                id
+            ));
+        }
         std::fs::create_dir_all(dir)?;
         let path = Self::path_in(dir, id);
         let lock_path = Self::lockfile_path(&path);

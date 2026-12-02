@@ -25,7 +25,7 @@ permissions:
 env:
   IMAGE: ghcr.io/ncz-os/zoder
   ENGINE_REPO: gitlab.com/ncz-os/zeroclaw.git
-  ENGINE_BRANCH: zoder-integration
+  ENGINE_BRANCH: master
 
 jobs:
   build:
@@ -46,7 +46,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Resolve engine SHA (zoder-integration HEAD)
+      - name: Resolve engine SHA (master HEAD)
         id: sha
         env:
           ENGINE_USER: ${{ secrets.GITLAB_ENGINE_USER }}

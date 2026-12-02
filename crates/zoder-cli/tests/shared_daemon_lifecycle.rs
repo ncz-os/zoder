@@ -166,26 +166,37 @@ fn tail(path: &Path, max: usize) -> String {
 const FAKE_ZEROCLAW_PY: &str = r#"#!/usr/bin/env python3
 import json, os, signal, socket, sys, threading, time
 
+# argv[0] is the executable (this script when it is installed as the
+# `zeroclaw` shim), so the subcommand is the first element after it.
 argv = sys.argv[1:]
-SOCKET = None
+SOCKET = os.environ.get("ZEROCLAW_SOCKET")
 STATE = None
 MODEL = "codestral/codestral-2405"
-i = 0
+if argv and argv[0] != "daemon":
+    sys.stderr.write("error: unrecognized subcommand '%s'\n" % argv[0])
+    sys.exit(2)
+i = 1
 while i < len(argv):
     a = argv[i]
-    if a == "--socket" and i + 1 < len(argv):
-        SOCKET = argv[i + 1]
-        i += 2
+    if a == "--ephemeral":
+        # A boolean flag: present once, carries no value.
+        i += 1
     elif a == "--state-dir" and i + 1 < len(argv):
         STATE = argv[i + 1]
         i += 2
     elif a == "--config-dir" and i + 1 < len(argv):
         cfg = argv[i + 1]
-        SOCKET = os.path.join(cfg, "data", "daemon.sock")
-        STATE = os.path.join(cfg, "data")
+        if SOCKET is None:
+            SOCKET = os.path.join(cfg, "data", "daemon.sock")
+        if STATE is None:
+            STATE = os.path.join(cfg, "data")
         i += 2
     else:
-        i += 1
+        # The deployed engine's clap parser: any argument it does not
+        # know (notably a `--socket` flag, which `daemon` never had) is
+        # refused by name and exit 2, exactly as the real binary does.
+        sys.stderr.write("error: unexpected argument '%s' found\n" % a)
+        sys.exit(2)
 
 if SOCKET is None or STATE is None:
     sys.stderr.write("zeroclaw: no socket path given\n")
@@ -392,6 +403,11 @@ struct FakeDaemon {
 
 /// Start the stand-in daemon directly. The socket and the state files live
 /// under `data_dir`.
+///
+/// The socket travels in `ZEROCLAW_SOCKET`, as the engine reads it in
+/// production: the stand-in refuses any `--socket` flag the way the
+/// deployed binary does, so a fixture that still spelled the endpoint as a
+/// flag would fail here too.
 fn start_fake_daemon(data_dir: &Path, socket: &Path) -> FakeDaemon {
     let py = data_dir.join("stand_in_daemon.py");
     std::fs::write(&py, FAKE_ZEROCLAW_PY).expect("write the stand-in daemon script");
@@ -399,10 +415,10 @@ fn start_fake_daemon(data_dir: &Path, socket: &Path) -> FakeDaemon {
     let err = std::fs::File::create(&err_path).expect("create the daemon stderr file");
     let child = Command::new("python3")
         .arg(&py)
-        .arg("--socket")
-        .arg(socket)
+        .arg("daemon")
         .arg("--state-dir")
         .arg(data_dir)
+        .env("ZEROCLAW_SOCKET", socket)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::from(err))

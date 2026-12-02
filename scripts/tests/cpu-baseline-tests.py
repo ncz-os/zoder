@@ -14,6 +14,13 @@ plus the release/nightly workflows, and adds an early runtime guard in
 of dying with SIGILL when a binary built for a higher baseline lands on
 an older CPU.
 
+Scope note (2026-11-30): the rustflags pin and the `main()` guard cover RUST
+codegen only. ring's AES-GCM C/asm is built by the `cc` crate, which ignores
+`-C target-cpu`, so it floated with the host compiler and carried `movbe` —
+the actual fleet SIGILL (see docs/adr/ADR-x86-64-v2-ring-c-asm.md). The tests
+below assert the `-march=x86-64-v2` C pin AND that a qemu-SandyBridge TLS
+regression runs the real release binary.
+
 Each test fails on the OLD code (no pin, no guard) and passes on the NEW
 one. Run: `python3 scripts/tests/cpu-baseline-tests.py`
 """
@@ -303,11 +310,101 @@ def test_baseline_artifact_has_no_avx2_bmi_fma() -> None:
         shutil.rmtree(workdir, ignore_errors=True)
 
 
+def test_cc_asm_baseline_pin() -> None:
+    """ring's C/asm is built by the `cc` crate, which ignores `-C target-cpu`.
+
+    The rustflags pin therefore does NOT cover ring's AES-GCM: cc picks its
+    `-march` from the host compiler, which on a v3-baseline runner emits
+    `movbe` that SIGILLs pre-MOVBE CPUs (Ivy/Sandy Bridge). The fix pins the C
+    half too via `CFLAGS_x86_64_unknown_linux_gnu=-march=x86-64-v2`, which
+    cc-rs maps onto the C compiler for this target.
+    """
+    cfg = REPO_ROOT / ".cargo" / "config.toml"
+    try:
+        data = _read_toml(cfg)
+    except Exception as exc:  # noqa: BLE001 -- report, don't crash the suite
+        fail_(f".cargo/config.toml does not parse: {exc}")
+        return
+    env = data.get("env") or {}
+    cflags = env.get("CFLAGS_x86_64_unknown_linux_gnu")
+    if cflags and "x86-64-v2" in str(cflags):
+        pass_("cargo config pins the cc C/asm half to -march=x86-64-v2")
+    else:
+        fail_(
+            ".cargo/config.toml does not set "
+            "CFLAGS_x86_64_unknown_linux_gnu='-march=x86-64-v2' "
+            f"(env={env!r}); ring's C/asm would float with the host compiler"
+        )
+
+
+def test_workflows_export_cc_baseline() -> None:
+    """Both release workflows must export the cc baseline for x86_64 builds."""
+    for workflow in ("release.yml", "native-builds.yml"):
+        path = REPO_ROOT / ".github" / "workflows" / workflow
+        if not path.is_file():
+            fail_(f".github/workflows/{workflow} is missing")
+            continue
+        text = path.read_text()
+        if "CFLAGS_x86_64_unknown_linux_gnu" in text and "-march=x86-64-v2" in text:
+            pass_(f"{workflow} exports the cc baseline (-march=x86-64-v2)")
+        else:
+            fail_(f"{workflow} does not export CFLAGS_x86_64_unknown_linux_gnu=-march=x86-64-v2")
+
+
+def test_qemu_legacy_cpu_regression_wired() -> None:
+    """The execution gate (qemu SandyBridge + real TLS handshake) must exist,
+    must keep its scratch inside the checkout (never /tmp or /var/tmp), and
+    must be wired into both release workflows without a runtime apt-get."""
+    script = REPO_ROOT / "scripts" / "ci" / "qemu-legacy-cpu-tls.sh"
+    if not script.is_file():
+        fail_("scripts/ci/qemu-legacy-cpu-tls.sh is missing")
+        return
+    text = script.read_text()
+    for token in ("-cpu SandyBridge", "qemu-x86_64", "openssl", "--version", "health --probe"):
+        if token not in text:
+            fail_(f"qemu-legacy-cpu-tls.sh does not exercise {token!r}")
+            return
+    pass_("qemu-legacy-cpu-tls.sh runs the binary under -cpu SandyBridge + TLS")
+    # Scratch must never land on /tmp or /var/tmp (tmpfs on many hosts, and the
+    # job rules forbid off-workspace temp). The default is $PWD/.qemu-legacy-tls.
+    # Comments may NAME those paths to explain why they are avoided; only an
+    # actual default/assignment that uses them is a failure.
+    bad_defaults = (":-/tmp", ":-/var/tmp", '"-/tmp', "'-/tmp", "/tmp/qemu")
+    if any(tok in text for tok in bad_defaults):
+        fail_("qemu-legacy-cpu-tls.sh defaults its scratch to /tmp or /var/tmp")
+    else:
+        pass_("qemu-legacy-cpu-tls.sh keeps scratch in-checkout (no /tmp, /var/tmp)")
+    for workflow in ("release.yml", "native-builds.yml"):
+        path = REPO_ROOT / ".github" / "workflows" / workflow
+        if not path.is_file():
+            fail_(f".github/workflows/{workflow} is missing")
+            continue
+        wtext = path.read_text()
+        if "qemu-legacy-cpu-tls.sh" not in wtext:
+            fail_(f"{workflow} does not run scripts/ci/qemu-legacy-cpu-tls.sh")
+            continue
+        pass_(f"{workflow} runs the qemu SandyBridge TLS regression")
+        # The gate must not mutate the runner with a runtime apt-get; it relies
+        # on the pre-installed qemu/openssl (ubuntu-latest ships both) and skips
+        # cleanly otherwise.
+        if "apt-get install" in wtext and "qemu-legacy-cpu-tls.sh" in wtext:
+            # Only fail when the apt-get shares the step region with the gate.
+            gate_pos = wtext.find("qemu-legacy-cpu-tls.sh")
+            window = wtext[max(0, gate_pos - 800):gate_pos]
+            if "apt-get install" in window:
+                fail_(f"{workflow} installs qemu/openssl via apt-get in the gate step")
+                continue
+        pass_(f"{workflow} does not mutate the runner for the gate")
+
+
 def main() -> int:
     test_cargo_config_pins_x86_64_v2()
     test_release_workflows_pin_baseline()
     test_no_higher_baseline_in_build_configs()
     test_runtime_guard_present()
+    test_cc_asm_baseline_pin()
+    test_workflows_export_cc_baseline()
+    test_qemu_legacy_cpu_regression_wired()
     test_baseline_artifact_has_no_avx2_bmi_fma()
     print(f"\n{PASSES} passed; {FAILS} failed; {SKIPS} skipped")
     return 0 if FAILS == 0 else 1

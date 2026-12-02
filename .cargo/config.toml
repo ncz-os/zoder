@@ -13,6 +13,20 @@
 [target.x86_64-unknown-linux-gnu]
 rustflags = ["-C", "target-cpu=x86-64-v2"]
 
+# The rustflags above only reach rustc-owned codegen. Dependencies that build C
+# and assembly through the `cc` crate (ring, via rustls) ignore `-C
+# target-cpu`, `RUSTFLAGS` and `CARGO_CFG_TARGET_FEATURE`; cc-rs picks its
+# `-march` from the *host compiler*, so a runner whose gcc defaults above v2
+# (e.g. a v3-baseline image) emits `movbe`/AVX2 into ring's object files even
+# under the pin. That SIGILLs on pre-MOVBE CPUs (Ivy Bridge/Sandy Bridge) —
+# see docs/adr/ADR-x86-64-v2-ring-c-asm.md. cc-rs maps
+# `CFLAGS_<target-with-underscores>` onto the C compiler for this exact
+# target, which pins the C/asm half to the same v2 floor as the Rust half.
+# The release workflows export the same variable so a config edit cannot
+# silently drop it.
+[env]
+CFLAGS_x86_64_unknown_linux_gnu = "-march=x86-64-v2"
+
 # Windows gives the main thread 1 MiB where Linux gives 8 MiB, and zoder
 # overflows it at startup. Reserve 16 MiB at link time (GNU and MSVC linkers).
 [target.x86_64-pc-windows-gnu]
