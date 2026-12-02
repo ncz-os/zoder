@@ -789,26 +789,36 @@ fn wait_for_file(path: &Path, budget: Duration) -> bool {
 const SILENT_ZEROCLAW_PY: &str = r#"#!/usr/bin/env python3
 import json, os, signal, socket, sys, threading, time
 
+# argv[0] is the executable (this script when it is installed as the
+# `zeroclaw` shim), so the subcommand is the first element after it.
 argv = sys.argv[1:]
-SOCKET = None
+SOCKET = os.environ.get("ZEROCLAW_SOCKET")
 STATE = None
 MODEL = "fake-model"
-i = 0
+if argv and argv[0] != "daemon":
+    sys.stderr.write("error: unrecognized subcommand '%s'\n" % argv[0])
+    sys.exit(2)
+i = 1
 while i < len(argv):
     a = argv[i]
-    if a == "--socket" and i + 1 < len(argv):
-        SOCKET = argv[i + 1]
-        i += 2
+    if a == "--ephemeral":
+        # A boolean flag: present once, carries no value.
+        i += 1
     elif a == "--state-dir" and i + 1 < len(argv):
         STATE = argv[i + 1]
         i += 2
     elif a == "--config-dir" and i + 1 < len(argv):
         cfg = argv[i + 1]
-        SOCKET = os.path.join(cfg, "data", "daemon.sock")
-        STATE = os.path.join(cfg, "data")
+        if SOCKET is None:
+            SOCKET = os.path.join(cfg, "data", "daemon.sock")
+        if STATE is None:
+            STATE = os.path.join(cfg, "data")
         i += 2
     else:
-        i += 1
+        # The deployed engine's clap parser refuses an unknown argument by
+        # name (a `--socket` flag on `daemon` was exactly that) and exits 2.
+        sys.stderr.write("error: unexpected argument '%s' found\n" % a)
+        sys.exit(2)
 
 if SOCKET is None or STATE is None:
     sys.stderr.write("zeroclaw: no socket path given\n")
