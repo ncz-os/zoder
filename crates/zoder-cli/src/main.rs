@@ -10093,6 +10093,41 @@ sys.stdout.flush()
             1,
             "the subcommand must appear exactly once: {argv:?}"
         );
+        // Named explicitly, not merely implied by ALLOWED_ARGS: the deployed
+        // engine has no `daemon --socket`, so a `--socket` in the argv is the
+        // exact regression this contract exists to catch.
+        assert!(
+            !argv.iter().any(|a| a == "--socket"),
+            "the daemon must never be handed --socket: {argv:?}"
+        );
+    }
+
+    /// The socket travels in the environment, not on the argv. Read it
+    /// straight off the built `Command` so the env contract is asserted
+    /// independently of any fixture that happens to read it.
+    #[test]
+    fn the_socket_travels_in_the_environment_not_the_argv() {
+        let config_dir = std::env::temp_dir().join("zoder-env-socket-test");
+        let cmd = super::daemon_command(std::path::Path::new("/bin/true"), &config_dir);
+
+        let socket: Option<&std::ffi::OsStr> = cmd
+            .get_envs()
+            .find(|(k, _)| *k == std::ffi::OsStr::new("ZEROCLAW_SOCKET"))
+            .and_then(|(_, v)| v);
+        assert_eq!(
+            socket.map(std::ffi::OsStr::to_os_string),
+            Some(super::engine_socket_path().into_os_string()),
+            "the built daemon command must carry ZEROCLAW_SOCKET = the resolved socket"
+        );
+
+        let argv: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            !argv.iter().any(|a| a == "--socket"),
+            "the socket is never a flag: {argv:?}"
+        );
     }
 
     /// The regression: an engine that rejects unknown flags starts fine,
