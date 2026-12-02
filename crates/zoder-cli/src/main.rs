@@ -10039,12 +10039,45 @@ sys.stdout.flush()
 
     /// The argv the production builder hands the engine, re-derived here so
     /// the assertion names the exact set rather than restating the builder.
+    ///
+    /// A flag is any element that starts with `-`; the element after
+    /// `--config-dir` is its positionally-consumed VALUE, not a flag, and
+    /// must never be measured against [`ALLOWED_ARGS`].
     fn assert_argv_vocabulary(argv: &[String]) {
-        assert!(
-            argv.iter()
-                .all(|a| !a.starts_with('-') || ALLOWED_ARGS.contains(&a.as_str())),
-            "the daemon spawn may only use {ALLOWED_ARGS:?}: {argv:?}"
-        );
+        let config_dir_at = argv
+            .iter()
+            .position(|a| a == "--config-dir")
+            .expect("--config-dir must be present");
+
+        for (i, a) in argv.iter().enumerate() {
+            // `daemon` is the subcommand, and it comes first.
+            if i == 0 {
+                assert_eq!(
+                    a, "daemon",
+                    "the first argument must be the `daemon` subcommand: {argv:?}"
+                );
+                continue;
+            }
+            if !a.starts_with('-') {
+                // A positional value is only ever allowed as the argument
+                // immediately after `--config-dir`.
+                assert_eq!(
+                    i,
+                    config_dir_at + 1,
+                    "unexpected positional argument {a:?} at index {i}: {argv:?}"
+                );
+                assert!(
+                    !a.is_empty(),
+                    "--config-dir must be followed by a non-empty value: {argv:?}"
+                );
+                continue;
+            }
+            assert!(
+                ALLOWED_ARGS.contains(&a.as_str()),
+                "the daemon spawn may only use {ALLOWED_ARGS:?}, got {a:?}: {argv:?}"
+            );
+        }
+
         assert_eq!(
             argv.iter().filter(|a| *a == "--ephemeral").count(),
             1,
@@ -10054,6 +10087,11 @@ sys.stdout.flush()
             argv.iter().filter(|a| *a == "--config-dir").count(),
             1,
             "exactly one --config-dir: {argv:?}"
+        );
+        assert_eq!(
+            argv.iter().filter(|a| *a == "daemon").count(),
+            1,
+            "the subcommand must appear exactly once: {argv:?}"
         );
     }
 
@@ -10109,7 +10147,51 @@ sys.stdout.flush()
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
         assert_argv_vocabulary(&argv);
-        assert_eq!(argv.first().map(String::as_str), Some("daemon"));
+    }
+
+    /// The vocabulary check measures FLAGS against the allowed set, and
+    /// treats the element after `--config-dir` as that flag's positional
+    /// value. A directory name is not a flag, and `--config-dir` consuming
+    /// it must not make the check fail; an unknown flag (and a stray
+    /// positional) must fail.
+    #[test]
+    fn the_vocabulary_check_separates_flags_from_the_config_dir_value() {
+        let ok = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        // The production shape, including a value that is not in the set.
+        assert_argv_vocabulary(&ok(&["daemon", "--ephemeral", "--config-dir", "/tmp/dir"]));
+        // A `-`-prefixed directory is still a VALUE, not a flag: it is
+        // consumed by `--config-dir`, so only the flag itself is measured.
+        assert_argv_vocabulary(&ok(&[
+            "daemon",
+            "--ephemeral",
+            "--config-dir",
+            "/tmp/-dash",
+        ]));
+
+        // An unknown flag is refused.
+        let bad = ok(&[
+            "daemon",
+            "--ephemeral",
+            "--socket",
+            "/tmp/x.sock",
+            "--config-dir",
+            "/tmp/dir",
+        ]);
+        let err = std::panic::catch_unwind(|| assert_argv_vocabulary(&bad))
+            .expect_err("an unknown flag must fail the vocabulary check");
+        let msg = err
+            .downcast_ref::<String>()
+            .cloned()
+            .or_else(|| err.downcast_ref::<&str>().map(|s| s.to_string()))
+            .unwrap_or_default();
+        assert!(msg.contains("--socket"), "the failure must name it: {msg}");
+
+        // A stray positional (not consumed by `--config-dir`) is refused.
+        let stray = ok(&["daemon", "--ephemeral", "stray", "--config-dir", "/tmp/dir"]);
+        assert!(
+            std::panic::catch_unwind(|| assert_argv_vocabulary(&stray)).is_err(),
+            "a positional argument outside `--config-dir` must fail"
+        );
     }
 }
 
