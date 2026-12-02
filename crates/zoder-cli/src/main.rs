@@ -10005,16 +10005,20 @@ while i < len(argv):
     if a == "--ephemeral":
         ephemeral += 1
         i += 1
-    elif a == "--config-dir":
+        continue
+    if a == "--config-dir":
         if i + 1 >= len(argv):
             sys.stderr.write("error: a value is required for '--config-dir <CONFIG_DIR>' but none was supplied\n")
             sys.exit(2)
+        # Consume the value as data: never re-read it as a flag. `i += 2`
+        # advances PAST the value so the next loop iteration starts at the
+        # argument after it.
         cfg = argv[i + 1]
         i += 2
-    else:
-        sys.stderr.write("error: unexpected argument '%s' found\n" % a)
-        sys.stderr.write("\nUsage: zeroclaw daemon --ephemeral\n")
-        sys.exit(2)
+        continue
+    sys.stderr.write("error: unexpected argument '%s' found\n" % a)
+    sys.stderr.write("\nUsage: zeroclaw daemon --ephemeral\n")
+    sys.exit(2)
 
 if ephemeral > 1:
     sys.stderr.write("error: the argument '--ephemeral' cannot be used multiple times\n")
@@ -10155,7 +10159,20 @@ sys.stdout.flush()
             .collect();
         assert_argv_vocabulary(&argv);
 
+        // The env the child will inherit must name the socket THIS process
+        // resolved — the same value we later require the engine to honour.
         let socket = super::engine_socket_path();
+        let env_socket = cmd
+            .get_envs()
+            .find(|(key, _)| *key == std::ffi::OsStr::new("ZEROCLAW_SOCKET"))
+            .and_then(|(_, value)| value)
+            .map(PathBuf::from)
+            .expect("the daemon's env must carry ZEROCLAW_SOCKET");
+        assert_eq!(
+            env_socket, socket,
+            "ZEROCLAW_SOCKET must name the socket this process resolved"
+        );
+
         let mut child = cmd
             .stdout(std::process::Stdio::piped())
             .spawn()
@@ -10165,20 +10182,30 @@ sys.stdout.flush()
         let _ = stdout.read_to_string(&mut out);
         let status = child.wait().expect("wait for the strict engine");
 
-        // BASE: the builder passe `--socket`, the strict engine refuses it
+        // BASE: the builder passes `--socket`, the strict engine refuses it
         // with exit 2, and startup is dead. On the fix the argv is clean.
         assert!(
             status.success(),
             "the engine must accept the daemon argv (no `--socket`): exit {status:?}, \
              argv {argv:?}, output {out:?}"
         );
-        // What the engine actually honoured is the env socket, not a flag.
+        // OUTCOME: the engine recorded the socket it actually resolved, and
+        // it is the env socket — not the `--config-dir` default, not a flag
+        // (the engine would have exited above had one been present).
         let recorded = std::fs::read_to_string(config_dir.join("data").join("resolved_socket"))
             .expect("the engine records the socket it resolved");
+        let recorded = PathBuf::from(recorded.trim());
         assert_eq!(
-            PathBuf::from(recorded.trim()),
-            socket,
+            recorded, socket,
             "the engine must bind the socket ZEROCLAW_SOCKET names"
+        );
+        // Guard against a vacuous pass: the config-dir default would be a
+        // different path, so a match proves the env value won.
+        let config_default = config_dir.join("data").join("daemon.sock");
+        assert_ne!(
+            socket, config_default,
+            "the env socket must differ from the config-dir default, or the \
+             outcome assertion proves nothing"
         );
     }
 
@@ -10192,6 +10219,53 @@ sys.stdout.flush()
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
         assert_argv_vocabulary(&argv);
+    }
+
+    /// The strict shim rescans its argv one element at a time: the value
+    /// after `--config-dir` is DATA and must never be re-read as a flag,
+    /// even when it starts with `--`. A `--config-dir` with no value must be
+    /// a clean clap-style exit 2, not an IndexError crash.
+    #[test]
+    fn the_strict_shim_consumes_the_config_dir_value_as_data() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let engine = install_strict_engine(dir.path(), "strict-zeroclaw-scan");
+        let mut cfg_parent = dir.path().to_path_buf();
+        // The value itself looks like a flag; the shim must treat it as data.
+        cfg_parent.push("--looks-like-a-flag");
+        let cfg = cfg_parent.clone();
+
+        // `daemon --config-dir <flag-looking-value>` must be ACCEPTED.
+        let out = std::process::Command::new(&engine)
+            .arg("daemon")
+            .arg("--config-dir")
+            .arg(&cfg)
+            .env("ZEROCLAW_SOCKET", "/tmp/scan.sock")
+            .output()
+            .expect("run the strict shim");
+        assert!(
+            out.status.success(),
+            "a flag-looking --config-dir value is data, not a flag: {out:?}"
+        );
+        let recorded = std::fs::read_to_string(cfg.join("data").join("resolved_socket"))
+            .expect("the shim resolved a socket");
+        assert_eq!(recorded.trim(), "/tmp/scan.sock");
+
+        // `daemon --config-dir` with no value is a clean exit 2, not a crash.
+        let out = std::process::Command::new(&engine)
+            .arg("daemon")
+            .arg("--config-dir")
+            .output()
+            .expect("run the strict shim");
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "a missing --config-dir value must be exit 2, not an IndexError: {out:?}"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("--config-dir"),
+            "the error must name the flag: {stderr}"
+        );
     }
 
     /// The vocabulary check measures FLAGS against the allowed set, and
