@@ -1,10 +1,10 @@
 {
   "source": "public: litellm+openrouter pricing + public bench overlay + ncz known-good swe overlay",
-  "arena_date": "2026-11-29",
-  "generated": "2026-11-29",
-  "count": 4796,
+  "arena_date": "2026-12-01",
+  "generated": "2026-12-01",
+  "count": 4800,
   "routable": 78,
-  "scored": 3111,
+  "scored": 3116,
   "models": [
     {
       "id": "abliteration/abliterated-model",
@@ -199,6 +199,57 @@
       "id": "aiand/deepseek-ai/deepseek-v4-pro",
       "host": "aiand",
       "leaf": "deepseek-ai/deepseek-v4-pro",
+      "family": "aiand",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 1.0,
+        "output_usd_per_mtok": 2.5,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.25
+      },
+      "agentic_score": 0.536,
+      "w_swe": 0.901,
+      "capability": {
+        "scale_seal": {
+          "acc": 27.15,
+          "source": "scale-seal"
+        },
+        "swe_verified": {
+          "acc": 96.4,
+          "cost_per_test": 0.1031,
+          "latency_s": 240.4,
+          "source": "vals.ai"
+        },
+        "terminal_bench": {
+          "acc": 6.67,
+          "date": "2026-08-13",
+          "harness": "Claude Code",
+          "source": "terminal-bench"
+        }
+      },
+      "workflows": {
+        "single_pass": 0.9,
+        "grind": 0.85
+      },
+      "arena_coding_elo": 1581.4,
+      "arena_webdev_elo": 1581.4,
+      "preference": {
+        "arena_webdev": {
+          "rank": 50,
+          "rating": 1581.4,
+          "source": "arena.ai",
+          "votes": 4592
+        }
+      }
+    },
+    {
+      "id": "aiand/deepseek-ai/deepseek-v4-pro-0813",
+      "host": "aiand",
+      "leaf": "deepseek-ai/deepseek-v4-pro-0813",
       "family": "aiand",
       "kind": "chat",
       "route_candidate": false,
@@ -486,6 +537,52 @@
           "rating": 1658.4,
           "source": "arena.ai",
           "votes": 23561
+        }
+      }
+    },
+    {
+      "id": "aiand/moonshotai/kimi-k3.1-pro",
+      "host": "aiand",
+      "leaf": "moonshotai/kimi-k3.1-pro",
+      "family": "aiand",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 2.0,
+        "output_usd_per_mtok": 10.0,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.19999999999999998
+      },
+      "agentic_score": 0.653,
+      "w_swe": 0.986,
+      "capability": {
+        "terminal_bench": {
+          "acc": 59.7,
+          "date": "2026-10-24",
+          "harness": "Claude Code",
+          "source": "terminal-bench"
+        }
+      },
+      "workflows": {
+        "single_pass": 0.8,
+        "grind": 0.52
+      },
+      "arena_coding_elo": 1682.9,
+      "arena_webdev_elo": 1682.9,
+      "preference": {
+        "arena_agent": {
+          "rank": 24,
+          "score": 0.0392,
+          "source": "arena.ai"
+        },
+        "arena_webdev": {
+          "rank": 17,
+          "rating": 1682.9,
+          "source": "arena.ai",
+          "votes": 6207
         }
       }
     },
@@ -5665,35 +5762,6 @@
           "source": "arena.ai",
           "votes": 13158
         }
-      }
-    },
-    {
-      "id": "anthropic/claude-sonnet-4.5:batch",
-      "host": "anthropic",
-      "leaf": "claude-sonnet-4.5:batch",
-      "family": "anthropic",
-      "kind": "chat",
-      "route_candidate": false,
-      "free": false,
-      "paid": true,
-      "gated_reason": "paid (non-zero public price)",
-      "economics": {
-        "input_usd_per_mtok": 1.5,
-        "output_usd_per_mtok": 7.5,
-        "source": "openrouter"
-      },
-      "agentic_score": 0.77,
-      "w_swe": 0.77,
-      "capability": {
-        "swe_verified": {
-          "acc": 77.0,
-          "source": "ncz-known-good",
-          "harness": "curated"
-        }
-      },
-      "workflows": {
-        "single_pass": 0.96,
-        "grind": 0.96
       }
     },
     {
@@ -14001,6 +14069,23 @@
       }
     },
     {
+      "id": "azure_ai/MAI-Code-2-Flash",
+      "host": "azure_ai",
+      "leaf": "MAI-Code-2-Flash",
+      "family": "azure_ai",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 0.049999999999999996,
+        "output_usd_per_mtok": 0.25,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.005
+      }
+    },
+    {
       "id": "azure_ai/MAI-Cyber-1-Flash",
       "host": "azure_ai",
       "leaf": "MAI-Cyber-1-Flash",
@@ -16124,6 +16209,90 @@
       "w_swe": 0.989
     },
     {
+      "id": "azure_ai/gpt-6.2-astra",
+      "host": "azure_ai",
+      "leaf": "gpt-6.2-astra",
+      "family": "azure_ai",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 8.0,
+        "output_usd_per_mtok": 40.0,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.39999999999999997
+      },
+      "agentic_score": 0.731,
+      "arena_coding_elo": 1760.7,
+      "arena_webdev_elo": 1760.7,
+      "capability": {
+        "terminal_bench": {
+          "acc": 62.12,
+          "date": "2026-11-17",
+          "harness": "Codex",
+          "source": "terminal-bench"
+        }
+      },
+      "preference": {
+        "arena_agent": {
+          "rank": 7,
+          "score": 0.1391,
+          "source": "arena.ai"
+        },
+        "arena_webdev": {
+          "rank": 7,
+          "rating": 1760.7,
+          "source": "arena.ai",
+          "votes": 2170
+        }
+      },
+      "w_swe": 1.0
+    },
+    {
+      "id": "azure_ai/gpt-6.2-sol",
+      "host": "azure_ai",
+      "leaf": "gpt-6.2-sol",
+      "family": "azure_ai",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 2.0,
+        "output_usd_per_mtok": 10.0,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.09999999999999999
+      },
+      "agentic_score": 0.713,
+      "arena_coding_elo": 1754.8,
+      "arena_webdev_elo": 1754.8,
+      "capability": {
+        "terminal_bench": {
+          "acc": 61.52,
+          "date": "2026-11-17",
+          "harness": "Codex",
+          "source": "terminal-bench"
+        }
+      },
+      "preference": {
+        "arena_agent": {
+          "rank": 11,
+          "score": 0.1128,
+          "source": "arena.ai"
+        },
+        "arena_webdev": {
+          "rank": 8,
+          "rating": 1754.8,
+          "source": "arena.ai",
+          "votes": 2336
+        }
+      },
+      "w_swe": 1.0
+    },
+    {
       "id": "azure_ai/gpt-chat-latest",
       "host": "azure_ai",
       "leaf": "gpt-chat-latest",
@@ -16936,7 +17105,8 @@
       "economics": {
         "input_usd_per_mtok": 0.7,
         "output_usd_per_mtok": 2.0999999999999996,
-        "source": "litellm"
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.07
       },
       "agentic_score": 0.376,
       "w_swe": 0.894,
@@ -56909,8 +57079,8 @@
       "paid": true,
       "gated_reason": "paid (non-zero public price)",
       "economics": {
-        "input_usd_per_mtok": 0.0999,
-        "output_usd_per_mtok": 5.0,
+        "input_usd_per_mtok": 0.111,
+        "output_usd_per_mtok": 4.300000000000001,
         "source": "openrouter"
       },
       "agentic_score": 0.536,
@@ -57004,8 +57174,8 @@
       "paid": true,
       "gated_reason": "paid (non-zero public price)",
       "economics": {
-        "input_usd_per_mtok": 0.15,
-        "output_usd_per_mtok": 0.6,
+        "input_usd_per_mtok": 0.02,
+        "output_usd_per_mtok": 0.19999999999999998,
         "source": "openrouter"
       },
       "agentic_score": 0.487,
@@ -63138,6 +63308,40 @@
         }
       },
       "w_swe": 0.762
+    },
+    {
+      "id": "fireworks_ai/accounts/fireworks/models/inkling-2-mini",
+      "host": "fireworks_ai",
+      "leaf": "accounts/fireworks/models/inkling-2-mini",
+      "family": "fireworks_ai",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 0.15,
+        "output_usd_per_mtok": 0.5,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.015
+      },
+      "agentic_score": 0.547,
+      "arena_coding_elo": 1559.8,
+      "arena_webdev_elo": 1559.8,
+      "preference": {
+        "arena_agent": {
+          "rank": 55,
+          "score": -0.0774,
+          "source": "arena.ai"
+        },
+        "arena_webdev": {
+          "rank": 54,
+          "rating": 1559.8,
+          "source": "arena.ai",
+          "votes": 1312
+        }
+      },
+      "w_swe": 0.883
     },
     {
       "id": "fireworks_ai/accounts/fireworks/models/inkling-2-small",
@@ -70514,10 +70718,10 @@
       "paid": true,
       "gated_reason": "paid (non-zero public price)",
       "economics": {
-        "input_usd_per_mtok": 2.0,
-        "output_usd_per_mtok": 10.0,
+        "input_usd_per_mtok": 4.0,
+        "output_usd_per_mtok": 20.0,
         "source": "litellm",
-        "cache_read_usd_per_mtok": 0.09999999999999999
+        "cache_read_usd_per_mtok": 0.19999999999999998
       },
       "agentic_score": 0.66,
       "arena_coding_elo": 1682.1,
@@ -70556,10 +70760,10 @@
       "paid": true,
       "gated_reason": "paid (non-zero public price)",
       "economics": {
-        "input_usd_per_mtok": 2.0,
-        "output_usd_per_mtok": 10.0,
+        "input_usd_per_mtok": 4.0,
+        "output_usd_per_mtok": 20.0,
         "source": "litellm",
-        "cache_read_usd_per_mtok": 0.09999999999999999
+        "cache_read_usd_per_mtok": 0.19999999999999998
       },
       "agentic_score": 0.759,
       "arena_coding_elo": 1769.0,
@@ -71866,10 +72070,10 @@
       "paid": true,
       "gated_reason": "paid (non-zero public price)",
       "economics": {
-        "input_usd_per_mtok": 2.0,
-        "output_usd_per_mtok": 10.0,
+        "input_usd_per_mtok": 4.0,
+        "output_usd_per_mtok": 20.0,
         "source": "litellm",
-        "cache_read_usd_per_mtok": 0.09999999999999999
+        "cache_read_usd_per_mtok": 0.19999999999999998
       },
       "agentic_score": 0.759,
       "arena_coding_elo": 1769.0,
@@ -78954,7 +79158,7 @@
       "gated_reason": "paid (non-zero public price)",
       "economics": {
         "input_usd_per_mtok": 0.08,
-        "output_usd_per_mtok": 0.16,
+        "output_usd_per_mtok": 0.44999999999999996,
         "source": "openrouter"
       },
       "agentic_score": 0.049,
@@ -78978,8 +79182,8 @@
       "paid": true,
       "gated_reason": "paid (non-zero public price)",
       "economics": {
-        "input_usd_per_mtok": 0.04,
-        "output_usd_per_mtok": 0.049999999999999996,
+        "input_usd_per_mtok": 0.049999999999999996,
+        "output_usd_per_mtok": 0.09999999999999999,
         "source": "openrouter"
       }
     },
@@ -78994,8 +79198,8 @@
       "paid": true,
       "gated_reason": "paid (non-zero public price)",
       "economics": {
-        "input_usd_per_mtok": 0.0675,
-        "output_usd_per_mtok": 0.22499999999999998,
+        "input_usd_per_mtok": 0.09,
+        "output_usd_per_mtok": 0.3,
         "source": "openrouter"
       },
       "agentic_score": 0.429,
@@ -82584,22 +82788,6 @@
       }
     },
     {
-      "id": "inclusionai/ling-3.0-tiny",
-      "host": "inclusionai",
-      "leaf": "ling-3.0-tiny",
-      "family": "inclusionai",
-      "kind": "chat",
-      "route_candidate": false,
-      "free": false,
-      "paid": true,
-      "gated_reason": "paid (non-zero public price)",
-      "economics": {
-        "input_usd_per_mtok": 0.015,
-        "output_usd_per_mtok": 0.045,
-        "source": "openrouter"
-      }
-    },
-    {
       "id": "inclusionai/ling-3.1-flash",
       "host": "inclusionai",
       "leaf": "ling-3.1-flash",
@@ -82612,6 +82800,22 @@
       "economics": {
         "input_usd_per_mtok": 0.075,
         "output_usd_per_mtok": 0.22499999999999998,
+        "source": "openrouter"
+      }
+    },
+    {
+      "id": "inclusionai/ling-3.2-air",
+      "host": "inclusionai",
+      "leaf": "ling-3.2-air",
+      "family": "inclusionai",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 0.5,
+        "output_usd_per_mtok": 1.0,
         "source": "openrouter"
       }
     },
@@ -92425,38 +92629,6 @@
       }
     },
     {
-      "id": "moondream/moondream3-preview",
-      "host": "moondream",
-      "leaf": "moondream3-preview",
-      "family": "moondream",
-      "kind": "chat",
-      "route_candidate": false,
-      "free": false,
-      "paid": true,
-      "gated_reason": "paid (non-zero public price)",
-      "economics": {
-        "input_usd_per_mtok": 0.3,
-        "output_usd_per_mtok": 2.5,
-        "source": "openrouter"
-      }
-    },
-    {
-      "id": "moondream/moondream3.1-9b-a2b",
-      "host": "moondream",
-      "leaf": "moondream3.1-9b-a2b",
-      "family": "moondream",
-      "kind": "chat",
-      "route_candidate": false,
-      "free": false,
-      "paid": true,
-      "gated_reason": "paid (non-zero public price)",
-      "economics": {
-        "input_usd_per_mtok": 0.3,
-        "output_usd_per_mtok": 2.5,
-        "source": "openrouter"
-      }
-    },
-    {
       "id": "moonshot.kimi-k2-thinking",
       "host": "",
       "leaf": "moonshot.kimi-k2-thinking",
@@ -93150,8 +93322,8 @@
       "paid": true,
       "gated_reason": "paid (non-zero public price)",
       "economics": {
-        "input_usd_per_mtok": 0.6,
-        "output_usd_per_mtok": 3.0,
+        "input_usd_per_mtok": 0.63,
+        "output_usd_per_mtok": 3.5,
         "source": "openrouter"
       },
       "agentic_score": 0.738,
@@ -94653,6 +94825,52 @@
       }
     },
     {
+      "id": "nebius/deepseek-ai/DeepSeek-V4.1-Flash-1017-fast",
+      "host": "nebius",
+      "leaf": "deepseek-ai/DeepSeek-V4.1-Flash-1017-fast",
+      "family": "nebius",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 0.6,
+        "output_usd_per_mtok": 2.4,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.012
+      },
+      "agentic_score": 0.487,
+      "w_swe": 0.965,
+      "capability": {
+        "terminal_bench": {
+          "acc": 38.48,
+          "date": "2026-10-17",
+          "harness": "Claude Code",
+          "source": "terminal-bench"
+        }
+      },
+      "workflows": {
+        "single_pass": 0.9,
+        "grind": 0.85
+      },
+      "arena_coding_elo": 1658.6,
+      "arena_webdev_elo": 1658.6,
+      "preference": {
+        "arena_agent": {
+          "rank": 31,
+          "score": 0.0068,
+          "source": "arena.ai"
+        },
+        "arena_webdev": {
+          "rank": 22,
+          "rating": 1658.6,
+          "source": "arena.ai",
+          "votes": 18638
+        }
+      }
+    },
+    {
       "id": "nebius/google/gemma-3-27b-it",
       "host": "nebius",
       "leaf": "google/gemma-3-27b-it",
@@ -95563,54 +95781,6 @@
           "source": "arena.ai",
           "votes": 25005
         }
-      }
-    },
-    {
-      "id": "nex-agi/nex-n2.5-mini",
-      "host": "nex-agi",
-      "leaf": "nex-n2.5-mini",
-      "family": "nex-agi",
-      "kind": "chat",
-      "route_candidate": false,
-      "free": false,
-      "paid": true,
-      "gated_reason": "paid (non-zero public price)",
-      "economics": {
-        "input_usd_per_mtok": 0.024999999999999998,
-        "output_usd_per_mtok": 0.09999999999999999,
-        "source": "openrouter"
-      }
-    },
-    {
-      "id": "nex-agi/nex-n2.5-pro",
-      "host": "nex-agi",
-      "leaf": "nex-n2.5-pro",
-      "family": "nex-agi",
-      "kind": "chat",
-      "route_candidate": false,
-      "free": false,
-      "paid": true,
-      "gated_reason": "paid (non-zero public price)",
-      "economics": {
-        "input_usd_per_mtok": 0.075,
-        "output_usd_per_mtok": 0.25,
-        "source": "openrouter"
-      }
-    },
-    {
-      "id": "nex-agi/nex-n2.6",
-      "host": "nex-agi",
-      "leaf": "nex-n2.6",
-      "family": "nex-agi",
-      "kind": "chat",
-      "route_candidate": false,
-      "free": false,
-      "paid": true,
-      "gated_reason": "paid (non-zero public price)",
-      "economics": {
-        "input_usd_per_mtok": 0.12,
-        "output_usd_per_mtok": 0.39999999999999997,
-        "source": "openrouter"
       }
     },
     {
@@ -100110,35 +100280,6 @@
       }
     },
     {
-      "id": "nvidia/nemotron-3.5-content-safety",
-      "host": "nvidia",
-      "leaf": "nemotron-3.5-content-safety",
-      "family": "nvidia",
-      "kind": "chat",
-      "route_candidate": false,
-      "free": false,
-      "paid": true,
-      "gated_reason": "paid (non-zero public price)",
-      "economics": {
-        "input_usd_per_mtok": 0.19999999999999998,
-        "output_usd_per_mtok": 0.19999999999999998,
-        "source": "openrouter"
-      },
-      "agentic_score": 0.58,
-      "w_swe": 0.58,
-      "capability": {
-        "swe_verified": {
-          "acc": 58.0,
-          "source": "ncz-known-good",
-          "harness": "curated"
-        }
-      },
-      "workflows": {
-        "single_pass": 0.74,
-        "grind": 0.56
-      }
-    },
-    {
       "id": "nvidia/nemotron-3.5-lightning",
       "host": "nvidia",
       "leaf": "nemotron-3.5-lightning",
@@ -100149,7 +100290,7 @@
       "paid": true,
       "gated_reason": "paid (non-zero public price)",
       "economics": {
-        "input_usd_per_mtok": 0.049999999999999996,
+        "input_usd_per_mtok": 0.07,
         "output_usd_per_mtok": 0.19999999999999998,
         "source": "openrouter"
       },
@@ -100208,7 +100349,7 @@
       "gated_reason": "paid (non-zero public price)",
       "economics": {
         "input_usd_per_mtok": 0.15,
-        "output_usd_per_mtok": 0.44999999999999996,
+        "output_usd_per_mtok": 0.47,
         "source": "openrouter"
       },
       "agentic_score": 0.3,
@@ -105175,8 +105316,8 @@
       "paid": true,
       "gated_reason": "paid (non-zero public price)",
       "economics": {
-        "input_usd_per_mtok": 0.075,
-        "output_usd_per_mtok": 0.3,
+        "input_usd_per_mtok": 0.16999999999999998,
+        "output_usd_per_mtok": 0.36,
         "source": "openrouter"
       },
       "agentic_score": 0.5,
@@ -105233,8 +105374,8 @@
       "paid": true,
       "gated_reason": "paid (non-zero public price)",
       "economics": {
-        "input_usd_per_mtok": 0.075,
-        "output_usd_per_mtok": 0.3,
+        "input_usd_per_mtok": 0.16999999999999998,
+        "output_usd_per_mtok": 0.36,
         "source": "openrouter"
       },
       "agentic_score": 0.5,
@@ -105520,10 +105661,10 @@
       "paid": true,
       "gated_reason": "paid (non-zero public price)",
       "economics": {
-        "input_usd_per_mtok": 2.0,
-        "output_usd_per_mtok": 10.0,
+        "input_usd_per_mtok": 4.0,
+        "output_usd_per_mtok": 20.0,
         "source": "litellm",
-        "cache_read_usd_per_mtok": 0.09999999999999999
+        "cache_read_usd_per_mtok": 0.19999999999999998
       },
       "agentic_score": 0.66,
       "arena_coding_elo": 1682.1,
@@ -113148,7 +113289,7 @@
       "paid": true,
       "gated_reason": "paid (non-zero public price)",
       "economics": {
-        "input_usd_per_mtok": 0.3,
+        "input_usd_per_mtok": 0.25,
         "output_usd_per_mtok": 1.0,
         "source": "openrouter"
       },
@@ -114178,8 +114319,8 @@
       "paid": true,
       "gated_reason": "paid (non-zero public price)",
       "economics": {
-        "input_usd_per_mtok": 2.0,
-        "output_usd_per_mtok": 10.0,
+        "input_usd_per_mtok": 4.0,
+        "output_usd_per_mtok": 20.0,
         "source": "litellm"
       },
       "agentic_score": 0.759,
@@ -118602,6 +118743,39 @@
       }
     },
     {
+      "id": "stepfun/step-5",
+      "host": "stepfun",
+      "leaf": "step-5",
+      "family": "stepfun",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 1.0,
+        "output_usd_per_mtok": 2.7,
+        "source": "openrouter"
+      },
+      "agentic_score": 0.56,
+      "arena_coding_elo": 1570.2,
+      "arena_webdev_elo": 1570.2,
+      "preference": {
+        "arena_agent": {
+          "rank": 50,
+          "score": -0.0515,
+          "source": "arena.ai"
+        },
+        "arena_webdev": {
+          "rank": 53,
+          "rating": 1570.2,
+          "source": "arena.ai",
+          "votes": 8315
+        }
+      },
+      "w_swe": 0.892
+    },
+    {
       "id": "stepfun/step-5-preview",
       "host": "stepfun",
       "leaf": "step-5-preview",
@@ -120231,8 +120405,8 @@
       "paid": true,
       "gated_reason": "paid (non-zero public price)",
       "economics": {
-        "input_usd_per_mtok": 0.035,
-        "output_usd_per_mtok": 0.14049999999999999,
+        "input_usd_per_mtok": 0.07,
+        "output_usd_per_mtok": 0.28099999999999997,
         "source": "openrouter"
       },
       "agentic_score": 0.118,
@@ -124072,10 +124246,10 @@
       "paid": true,
       "gated_reason": "paid (non-zero public price)",
       "economics": {
-        "input_usd_per_mtok": 3.3000000000000003,
-        "output_usd_per_mtok": 19.8,
+        "input_usd_per_mtok": 3.375,
+        "output_usd_per_mtok": 20.25,
         "source": "litellm",
-        "cache_read_usd_per_mtok": 0.33
+        "cache_read_usd_per_mtok": 0.3375
       },
       "agentic_score": 0.74,
       "w_swe": 0.74,
@@ -124132,10 +124306,10 @@
       "paid": true,
       "gated_reason": "paid (non-zero public price)",
       "economics": {
-        "input_usd_per_mtok": 0.26399999999999996,
-        "output_usd_per_mtok": 1.584,
+        "input_usd_per_mtok": 0.27,
+        "output_usd_per_mtok": 1.6199999999999999,
         "source": "litellm",
-        "cache_read_usd_per_mtok": 0.0264
+        "cache_read_usd_per_mtok": 0.027
       },
       "agentic_score": 0.74,
       "w_swe": 0.74,
@@ -124162,10 +124336,10 @@
       "paid": true,
       "gated_reason": "paid (non-zero public price)",
       "economics": {
-        "input_usd_per_mtok": 2.64,
-        "output_usd_per_mtok": 15.840000000000002,
+        "input_usd_per_mtok": 2.7,
+        "output_usd_per_mtok": 16.2,
         "source": "litellm",
-        "cache_read_usd_per_mtok": 0.26399999999999996
+        "cache_read_usd_per_mtok": 0.27
       },
       "agentic_score": 0.74,
       "w_swe": 0.74,
@@ -129908,7 +130082,8 @@
       "economics": {
         "input_usd_per_mtok": 0.15,
         "output_usd_per_mtok": 0.6,
-        "source": "litellm"
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.0375
       },
       "agentic_score": 0.222,
       "capability": {
@@ -129933,7 +130108,8 @@
       "economics": {
         "input_usd_per_mtok": 0.075,
         "output_usd_per_mtok": 0.3,
-        "source": "litellm"
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.01875
       }
     },
     {
@@ -130396,10 +130572,10 @@
       "paid": true,
       "gated_reason": "paid (non-zero public price)",
       "economics": {
-        "input_usd_per_mtok": 2.0,
-        "output_usd_per_mtok": 10.0,
+        "input_usd_per_mtok": 4.0,
+        "output_usd_per_mtok": 20.0,
         "source": "litellm",
-        "cache_read_usd_per_mtok": 0.09999999999999999
+        "cache_read_usd_per_mtok": 0.19999999999999998
       },
       "agentic_score": 0.66,
       "arena_coding_elo": 1682.1,
@@ -130455,10 +130631,10 @@
       "paid": true,
       "gated_reason": "paid (non-zero public price)",
       "economics": {
-        "input_usd_per_mtok": 2.0,
-        "output_usd_per_mtok": 10.0,
+        "input_usd_per_mtok": 4.0,
+        "output_usd_per_mtok": 20.0,
         "source": "litellm",
-        "cache_read_usd_per_mtok": 0.09999999999999999
+        "cache_read_usd_per_mtok": 0.19999999999999998
       },
       "agentic_score": 0.759,
       "arena_coding_elo": 1769.0,
@@ -136376,8 +136552,8 @@
       "paid": true,
       "gated_reason": "paid (non-zero public price)",
       "economics": {
-        "input_usd_per_mtok": 0.6,
-        "output_usd_per_mtok": 2.2,
+        "input_usd_per_mtok": 0.39999999999999997,
+        "output_usd_per_mtok": 1.75,
         "source": "openrouter"
       },
       "agentic_score": 0.657,
@@ -136574,7 +136750,7 @@
       "gated_reason": "paid (non-zero public price)",
       "economics": {
         "input_usd_per_mtok": 0.007,
-        "output_usd_per_mtok": 6.8,
+        "output_usd_per_mtok": 5.800000000000001,
         "source": "openrouter"
       },
       "agentic_score": 0.623,
@@ -136609,35 +136785,6 @@
           "source": "arena.ai",
           "votes": 17818
         }
-      }
-    },
-    {
-      "id": "z-ai/glm-5.2:batch",
-      "host": "z-ai",
-      "leaf": "glm-5.2:batch",
-      "family": "z-ai",
-      "kind": "chat",
-      "route_candidate": false,
-      "free": false,
-      "paid": true,
-      "gated_reason": "paid (non-zero public price)",
-      "economics": {
-        "input_usd_per_mtok": 0.322,
-        "output_usd_per_mtok": 0.989,
-        "source": "openrouter"
-      },
-      "agentic_score": 0.68,
-      "w_swe": 0.68,
-      "capability": {
-        "swe_verified": {
-          "acc": 68.0,
-          "source": "ncz-known-good",
-          "harness": "curated"
-        }
-      },
-      "workflows": {
-        "single_pass": 0.86,
-        "grind": 0.78
       }
     },
     {
@@ -136702,8 +136849,8 @@
       "paid": true,
       "gated_reason": "paid (non-zero public price)",
       "economics": {
-        "input_usd_per_mtok": 0.15,
-        "output_usd_per_mtok": 0.5,
+        "input_usd_per_mtok": 0.0356,
+        "output_usd_per_mtok": 0.08149999999999999,
         "source": "openrouter"
       },
       "agentic_score": 0.632,
@@ -138175,8 +138322,8 @@
       "paid": true,
       "gated_reason": "paid (non-zero public price)",
       "economics": {
-        "input_usd_per_mtok": 0.036,
-        "output_usd_per_mtok": 0.5,
+        "input_usd_per_mtok": 0.02,
+        "output_usd_per_mtok": 0.19999999999999998,
         "source": "openrouter"
       },
       "agentic_score": 0.68,
@@ -138233,8 +138380,8 @@
       "paid": true,
       "gated_reason": "paid (non-zero public price)",
       "economics": {
-        "input_usd_per_mtok": 0.04532,
-        "output_usd_per_mtok": 0.13596,
+        "input_usd_per_mtok": 0.045599999999999995,
+        "output_usd_per_mtok": 0.27,
         "source": "openrouter"
       },
       "agentic_score": 0.864,
@@ -138263,6 +138410,22 @@
       }
     },
     {
+      "id": "~google/gemini-carbon-latest",
+      "host": "~google",
+      "leaf": "gemini-carbon-latest",
+      "family": "~google",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 2.0,
+        "output_usd_per_mtok": 10.0,
+        "source": "openrouter"
+      }
+    },
+    {
       "id": "~google/gemini-flash-latest",
       "host": "~google",
       "leaf": "gemini-flash-latest",
@@ -138275,6 +138438,38 @@
       "economics": {
         "input_usd_per_mtok": 1.5,
         "output_usd_per_mtok": 7.5,
+        "source": "openrouter"
+      }
+    },
+    {
+      "id": "~google/gemini-hydrogen-latest",
+      "host": "~google",
+      "leaf": "gemini-hydrogen-latest",
+      "family": "~google",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 1.5,
+        "output_usd_per_mtok": 7.5,
+        "source": "openrouter"
+      }
+    },
+    {
+      "id": "~google/gemini-neon-latest",
+      "host": "~google",
+      "leaf": "gemini-neon-latest",
+      "family": "~google",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 3.0,
+        "output_usd_per_mtok": 15.0,
         "source": "openrouter"
       }
     },
@@ -138316,6 +138511,35 @@
       "economics": {
         "input_usd_per_mtok": 0.1453,
         "output_usd_per_mtok": 12.289399999999999,
+        "source": "openrouter"
+      },
+      "agentic_score": 0.6,
+      "w_swe": 0.6,
+      "capability": {
+        "swe_verified": {
+          "acc": 60.0,
+          "source": "ncz-known-good",
+          "harness": "curated"
+        }
+      },
+      "workflows": {
+        "single_pass": 0.8,
+        "grind": 0.52
+      }
+    },
+    {
+      "id": "~moonshotai/kimi-pro-latest",
+      "host": "~moonshotai",
+      "leaf": "kimi-pro-latest",
+      "family": "~moonshotai",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 0.2403,
+        "output_usd_per_mtok": 8.1523,
         "source": "openrouter"
       },
       "agentic_score": 0.6,
@@ -138497,8 +138721,8 @@
       "paid": true,
       "gated_reason": "paid (non-zero public price)",
       "economics": {
-        "input_usd_per_mtok": 0.0699,
-        "output_usd_per_mtok": 1.4,
+        "input_usd_per_mtok": 0.0698,
+        "output_usd_per_mtok": 1.32,
         "source": "openrouter"
       },
       "agentic_score": 0.58,

@@ -1,76 +1,104 @@
-# CPU-level (target-cpu) builds: methodology
+# CPU-level builds: measurement harness
 
-zoder ships with a deliberate x86-64 **v2** pin (`.cargo/config.toml`,
-POOL-ZD-001 — see `scripts/tests/cpu-baseline-tests.py`). The question this
-directory answers is whether building one level higher (v3 / AVX2, or v4 /
-AVX-512) is *worth any packaging change at all*. Nothing here changes product
-code or the pin; it measures first.
+Answers one question before anyone touches packaging: **does building for a
+higher x86-64 microarchitecture level make the shipped binaries measurably
+faster on the CPU-bound work they do without a model?**
 
-## What runs
+Today zoder pins `target-cpu=x86-64-v2` in `.cargo/config.toml` (the fleet's
+compatibility floor, see POOL-ZD-001) and zeroclaw lets the toolchain default
+to `x86-64` (v1). Raising either level shrinks the set of CPUs that can run the
+artifact, so it has to buy something first.
 
-`run.sh` builds the same sources three times — `-C target-cpu=x86-64-v2`,
-`-x86-64-v3`, `-x86-64-v4` — and records build wall time and binary size for
-each, then times the CPU-bound, LLM-free paths of both projects. All builds and
-scratch data stay under one workdir (default `<repo>/.bench-work`, on a real
-disk — the script refuses a tmpfs/ramfs via `findmnt`) and every `target/` tree
-is deleted at the end unless `KEEP_TARGETS=1`. There is no network access and no
-LLM call anywhere in the measurement.
+## What it does
 
-| Workload | What it exercises |
-| --- | --- |
-| `zoder:scan` | repo walk + read + byte classification (lines/words/bytes) of a 2.2k-file, 92 MB checkout |
-| `zoder:diff` | unified-diff parsing: per-file +/- counts, hunk headers, added/removed bytes |
-| `zoder:pack` | context-optimizer shape: token estimate, 64 KiB tool-output cap, stale-turn elision, digest folding |
-| `zoder:json` | transcript (de)serialization: JSON writer over wide records + a byte-scan parse |
-| `zoder:hash` | hashing/checksums over every file in the tree |
-| `zoder:regex` | regex-free grep: literal `contains` per line (the memchr path a regex prefilter takes) |
-| `zoder:config-validate` | the real `zoder` binary loading + validating its config/corpus (100 invocations/run) |
-| `zeroclaw:startup` | the real `zeroclaw` binary's arg-parse + dispatch path (50 invocations/run) |
-| `zeroclaw:providers-list` | provider/integration registry render from config (10 invocations/run) |
-| `zeroclaw:doctor` | host diagnostics: config, env, tool probes, workspace (one invocation/run) |
+`run.sh` builds the release binary of both repos three times, once per level,
+then times the CPU-bound paths that ship in those binaries and run locally.
+No network, no model calls, no product code is changed.
 
-The first six run through `bench/cpu-levels/harness/zeroscan`, a small,
-dependency-free Rust program so the harness itself is built for the same level as
-the thing it measures and the workload is a pure function of the input. In
-`--digest` mode it prints a hash of every workload's result; `run.sh` diffs
-those across levels, so a faster number can only be believed when the output is
-byte-identical.
+1. **Build.** `RUSTFLAGS="-C target-cpu=<level>"` overrides the repo's pinned
+   level for that one build. Every other flag in the repo's `.cargo/config.toml`
+   or profile still applies (zeroclaw's `opt-level = "z"` + fat LTO, zoder's
+   thin LTO), because RUSTFLAGS only replaces the target-cpu value. Build time
+   is wall-clock with a cold target dir; size is the release artifact.
+2. **Run only what this CPU supports.** Levels come from glibc's own answer,
+   the "supported" lines of `ld.so --help` (x86-64 defined them in the first
+   place). v4 is only run when the CPU advertises it; a host without avx512f
+   sees v4 skipped, not SIGILL. A host with no glibc loader — the probe is
+   `/lib64/ld-linux-x86-64.so.2`, or `ld.so` on `PATH` — reports no supported
+   levels and benchmarks nothing rather than guessing at an ISA level.
+3. **Time.** A timed loop, ten runs per workload per level by default; every
+   sample is kept, so median and stddev come from the raw values. A run whose
+   command fails is reported and its sample dropped; a workload that fails
+   every rep becomes a `failed` row in the report and fails the harness,
+   instead of quietly disappearing from the table.
+4. **Report.** Writes the table to `bench/cpu-levels/<hostname>-<date>.md`
+   (the run above produced `proteus-20261130.md`).
 
-## How it is timed and reported
+Build dirs live in `.cpu-levels-work/` inside the repo checkout and are deleted
+after each build and at the end. The workspace itself is findmnt-checked
+against tmpfs before anything is measured: wall-clock and binary size on
+RAM-backed storage are numbers nobody should trust.
 
-`hyperfine` when present (`--warmup 2 --runs N`), otherwise a timed loop of the
-same `N` runs. Each workload's per-run marker is the median wall time across
-runs; `report.py` renders median, sample stddev, and % vs the v2 baseline, plus
-the conclusion: which levels beat v2 by >5% on any workload, and the build/size
-cost of getting there.
+## Workloads
 
-The host's CPU decides what may run: `run.sh` reads the supported levels from
-`ld.so --help` (falling back to `/proc/cpuinfo` flags), intersects them with the
-requested set, and never runs a binary the CPU cannot execute.
+| workload | times |
+|---|---|
+| `zoder_config_validate` | the released `zoder config --validate`: startup + config parse |
+| `context_digest` | `context_opt::digest_turns`: line scan, diff-path/decision/todo extraction |
+| `context_elide` | `context_opt::elide_stale`: byte checks + stub rendering over every turn |
+| `content_hash` | FNV-1a over the raw transcript bytes |
 
-## Regression test
+The last three run through `micro_bench.rs`, a standard-library-only port of
+zoder's `context_opt` passes compiled with `rustc -C target-cpu=<level>`. That
+matters: piping through `python3` or system `grep` would time the *same* binary
+at every level and only measure noise. Here the level changes the machine code
+being timed, which is the whole point.
 
-`scripts/tests/cpu-levels-harness-tests.py` pins the property that makes the
-report trustworthy: the harness must *see* an ISA effect. It builds `zeroscan`
-for v2 and v3 and asserts that the auto-vectorizable probe (`probe_hash`,
-SSE2 → AVX2) is materially faster at v3 relative to a probe whose codegen is
-level-insensitive (`probe_ctz`) — a ratio test, so ordinary machine noise cancels
-out. It also checks that the driver keeps its guardrails (tmpfs refusal,
-supported-level check, level override *appended* to repo rustflags rather than
-replacing them, target cleanup) and that the report renderer emits the required
-table and >5% conclusion. Without the harness it fails outright (no
-`bench/cpu-levels/harness`), which is the point: "no difference measured" and
-"cannot measure a difference" must not look the same.
+The micro-benchmark's JSON reader is deliberately strict: a malformed
+`\uXXXX` escape, a lone surrogate, a bad number or trailing data is a parse
+error (exit 2), never a silently substituted replacement character. A fixture
+it cannot decode is a bug in the fixture, and a benchmark that "measures" a
+mis-parsed input is worse than one that stops. The shipped binaries, which
+read the same transcripts today, are the reason this is pinned by tests.
 
-## Notes on the zeroclaw comparison
+`micro_bench.rs` also implements `tokens` (`estimate_tokens` over every turn),
+which the offline test suite uses to read back what the decoder produced; it is
+not part of the harness's timing table because byte/4 accounting is a division,
+not a workload.
 
-zeroclaw sets no `target-cpu`, so rustc's default (x86-64 v1) is what it ships
-today. Its release profile is size-oriented (`opt-level = "z"`, `lto = "fat"`,
-`codegen-units = 1`, `panic = "abort"`), which makes its default-feature build a
-single long fat-LTO compile; on this operator host that compile did not finish
-within a 25-minute cap. The timing-comparable target is therefore the lean
-`agent-runtime` binary (`--no-default-features --features agent-runtime`), which
-is the agent itself without the gateway/channel/prometheus/schema-export
-bundles. This is sufficient for the question "do the CPU paths benefit from a
-higher level?" — it is not a claim about the full default build's size cost,
-which is reported separately when it completes.
+When the host does not advertise the level under test, the micro-benchmark is
+built for the host's floor (`micro_bench_level`, e.g. v2 on a v2/v3 host) so
+it can actually run; the report states which codegen each row used.
+
+Input is a transcript-shaped JSON built from the zeroclaw checkout (every
+`.rs`/`.toml`/`.md` file as one turn), so the tree scan and context packing run
+over realistic source code.
+
+## Use
+
+```sh
+bench/cpu-levels/run.sh                       # full run, writes the report
+LEVELS="x86-64-v2 x86-64-v3" bench/cpu-levels/run.sh
+RUNS=10 bench/cpu-levels/run.sh
+SKIP_BUILD=1 bench/cpu-levels/run.sh          # reuse a previous build tree
+SKIP_ZEROCLAW=1 bench/cpu-levels/run.sh       # zoder only, no second checkout
+ZEROCLAW_DIR=/path/to/zeroclaw bench/cpu-levels/run.sh
+```
+
+Raw per-run samples and logs land in `.cpu-levels-out/` (gitignored). Reviewing
+the harness:
+
+```sh
+python3 scripts/tests/cpu-levels-tests.py     # offline; no builds, no network
+```
+
+## Reading the result
+
+`vs v2` is the change in the measured time: **positive means the higher level
+finished faster**. The build table uses the same word for the same signed
+quantity, so a negative entry there means the *build* was slower, which is what
+the column header says.
+
+The conclusion states, per workload, the v3 and v4 gain over v2 and whether
+any exceeds **5%** — the threshold at which a narrower hardware floor is worth
+considering. A result below 5% means the artifact should keep targeting v2.

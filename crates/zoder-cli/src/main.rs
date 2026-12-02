@@ -2831,6 +2831,13 @@ pub(crate) fn process_start_instant() -> std::time::Instant {
 /// Returns the missing feature names (e.g. `["avx2", "bmi1"]`). Empty means
 /// the CPU can run this binary. x86-only by construction: non-x86 targets
 /// take the fallback arm, which reports nothing.
+///
+/// SCOPE: this guard covers RUST codegen only. It cannot see instructions a
+/// dependency compiled in through the `cc` crate (ring's AES-GCM assembly,
+/// built from the host compiler and ignoring `-C target-cpu`). That half is
+/// covered by the `-march=x86-64-v2` C pin and by the QEMU SandyBridge TLS
+/// regression run, not by this function — see
+/// `docs/adr/ADR-x86-64-v2-ring-c-asm.md`.
 #[cfg(target_arch = "x86_64")]
 fn missing_cpu_features() -> Vec<&'static str> {
     // std-only CPUID detection: `std::arch::is_x86_feature_detected!`
@@ -9356,19 +9363,35 @@ fn daemon_command(bin: &Path, config_dir: &Path) -> std::process::Command {
     // implementation-defined downstream, and the signal must be
     // unambiguous.
     //
-    // `--socket` pins the daemon to the socket THIS process resolved
-    // (`ZEROCLAW_SOCKET` wins over the config dir), so the daemon serves
-    // the socket whose state lock the yield decision probes.
+    // The socket is pinned through `ZEROCLAW_SOCKET`, not a `--socket`
+    // flag: the deployed zeroclaw (0.9.0) has no `daemon --socket`
+    // argument, so passing one made clap exit 2 with "unexpected argument
+    // '--socket' found" and every cold-started engine died in about a
+    // second. The engine reads `ZEROCLAW_SOCKET` when it resolves the
+    // endpoint it binds (`socket_path` in zeroclaw-runtime's local RPC,
+    // which returns the env value before the config-dir default), so the
+    // env route serves the socket THIS process resolved (`ZEROCLAW_SOCKET`
+    // wins over the config dir here too), which is the socket whose state
+    // lock the yield decision probes.
+    let (socket_key, socket_path) = daemon_socket_env();
     cmd.arg("daemon")
         .arg("--ephemeral")
-        .arg("--socket")
-        .arg(engine_socket_path())
         .arg("--config-dir")
         .arg(config_dir)
+        .env(socket_key, socket_path)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .current_dir(&working_dir);
     cmd
+}
+
+/// The environment entry that pins the daemon's socket: `ZEROCLAW_SOCKET`
+/// set to the socket this process resolved. It is the ONLY way the socket
+/// is conveyed to the engine — the deployed `zeroclaw daemon` has no
+/// `--socket` flag, so passing one made clap exit 2 ("unexpected argument
+/// '--socket' found") and every cold-started engine died in about a second.
+fn daemon_socket_env() -> (&'static str, std::path::PathBuf) {
+    ("ZEROCLAW_SOCKET", engine_socket_path())
 }
 
 /// Say what was started and from where — at the call site, not inside the
@@ -9858,8 +9881,14 @@ mod daemon_state_lock_yield_tests {
     /// service daemon tell "a job's ephemeral daemon owns the state" from
     /// "another service owns it". A service daemon is started WITHOUT this
     /// flag (the unit's `ExecStart` has no `--ephemeral`).
+    ///
+    /// The socket is pinned through `ZEROCLAW_SOCKET`, never a `--socket`
+    /// flag: the deployed engine has no `--socket` on `daemon`, so a
+    /// flag-pinned argv is exactly the cold-start failure this test now
+    /// pins out (`error: unexpected argument '--socket' found`).
     #[test]
     fn a_client_spawns_its_daemon_as_ephemeral() {
+        let socket = super::engine_socket_path();
         let cmd = super::daemon_command(std::path::Path::new("/bin/true"), &std::env::temp_dir());
         let argv: Vec<String> = cmd
             .get_args()
@@ -9874,19 +9903,24 @@ mod daemon_state_lock_yield_tests {
             1,
             "a client's daemon must be marked ephemeral exactly once: {argv:?}"
         );
+        // The engine has no `--socket` on `daemon`: passing one made clap
+        // exit 2 and killed every cold-started engine. The socket travels
+        // in the environment instead.
         assert_eq!(
             argv.iter().filter(|a| *a == "--socket").count(),
-            1,
-            "the daemon must get exactly one `--socket`: {argv:?}"
+            0,
+            "the daemon must NOT get a `--socket` flag (the engine has no \
+             such argument): {argv:?}"
         );
         assert_eq!(
             argv.iter().filter(|a| *a == "--config-dir").count(),
             1,
             "the daemon must get exactly one `--config-dir`: {argv:?}"
         );
-        // `--socket` names a path, and `--config-dir` names a dir: both
-        // flags must be followed by their value, not by another flag.
-        for flag in ["--socket", "--config-dir"] {
+        // `--config-dir` names a dir: it must be followed by its value, not
+        // by another flag.
+        {
+            let flag = "--config-dir";
             let at = argv.iter().position(|a| a == flag).expect("flag present");
             let value = argv.get(at + 1).expect("flag has a value");
             assert!(
@@ -9894,14 +9928,388 @@ mod daemon_state_lock_yield_tests {
                 "`{flag}` must be followed by its value, got {value:?}: {argv:?}"
             );
         }
+        // The resolved socket path must reach the child through the env the
+        // engine actually reads.
+        let env_socket = cmd
+            .get_envs()
+            .find(|(key, _)| *key == std::ffi::OsStr::new("ZEROCLAW_SOCKET"))
+            .and_then(|(_, value)| value)
+            .map(std::path::PathBuf::from)
+            .expect("the daemon's env must carry ZEROCLAW_SOCKET");
+        assert_eq!(
+            env_socket, socket,
+            "ZEROCLAW_SOCKET must name the socket this process resolved"
+        );
+        // The socket travels ONLY in the env: it must not also appear as a
+        // bare argument (the engine would read it as an unexpected token).
+        assert!(
+            !argv.iter().any(|a| std::path::Path::new(a) == socket),
+            "the socket path must reach the daemon through ZEROCLAW_SOCKET, \
+             not as an argument: {argv:?}"
+        );
         // `daemon_command` must never hand a value that looks like a flag:
         // a boolean-flag re-reader then sees a phantom second occurrence.
         assert!(
-            argv.iter().all(|a| !a.starts_with("--")
-                || *a == "--ephemeral"
-                || *a == "--socket"
-                || *a == "--config-dir"),
-            "every option-looking argument must be one of the three known flags: {argv:?}"
+            argv.iter()
+                .all(|a| !a.starts_with("--") || *a == "--ephemeral" || *a == "--config-dir"),
+            "every option-looking argument must be one of the two known flags: {argv:?}"
+        );
+    }
+}
+
+/// A cold-started daemon must never be handed a flag the deployed engine
+/// does not have.
+///
+/// The 2026-11-27 daemon-yield series started passing `--socket` to
+/// `zeroclaw daemon`. The engine on every fleet host (zeroclaw 0.9.0) has
+/// no such argument, so clap exited 2 with `unexpected argument '--socket'
+/// found` and every job on a host without a supervised daemon died in about
+/// a second with exit 20 / `reviewer_unavailable`.
+///
+/// This test drives the PRODUCTION spawn builder against a fixture that
+/// rejects any unknown argument the way clap does, so re-introducing a flag
+/// the engine lacks fails here (on the base, `--socket` was passed and the
+/// fixture refused it) instead of on the fleet.
+#[cfg(all(test, unix))]
+mod daemon_argv_contract_tests {
+    use std::io::Read;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::{Path, PathBuf};
+
+    /// The ONLY argument vocabulary the deployed `zeroclaw daemon` accepts
+    /// for the flags zoder passes. Anything else must be proved against the
+    /// engine before zoder sends it.
+    const ALLOWED_ARGS: &[&str] = &["daemon", "--ephemeral", "--config-dir"];
+
+    /// A stand-in engine that parses its argv the way the deployed clap
+    /// parser does: the subcommand, each allowed flag (rejecting a repeat
+    /// of a boolean flag), and `--config-dir <dir>`. Anything else is
+    /// `error: unexpected argument '<arg>' found` and exit 2, verbatim.
+    ///
+    /// On success it binds the socket it resolved from `ZEROCLAW_SOCKET`
+    /// and writes the resolved path to `<cfg>/data/resolved_socket` so the
+    /// test can see what the engine actually honoured.
+    const STRICT_ZEROCLAW_PY: &str = r#"#!/usr/bin/env python3
+import os, sys
+
+argv = sys.argv[1:]
+cfg = None
+ephemeral = 0
+i = 0
+if not argv or argv[0] != "daemon":
+    sys.stderr.write("error: unrecognized subcommand '%s'\n" % (argv[0] if argv else ""))
+    sys.exit(2)
+i = 1
+while i < len(argv):
+    a = argv[i]
+    if a == "--ephemeral":
+        ephemeral += 1
+        i += 1
+        continue
+    if a == "--config-dir":
+        if i + 1 >= len(argv):
+            sys.stderr.write("error: a value is required for '--config-dir <CONFIG_DIR>' but none was supplied\n")
+            sys.exit(2)
+        # Consume the value as data: never re-read it as a flag. `i += 2`
+        # advances PAST the value so the next loop iteration starts at the
+        # argument after it.
+        cfg = argv[i + 1]
+        i += 2
+        continue
+    sys.stderr.write("error: unexpected argument '%s' found\n" % a)
+    sys.stderr.write("\nUsage: zeroclaw daemon --ephemeral\n")
+    sys.exit(2)
+
+if ephemeral > 1:
+    sys.stderr.write("error: the argument '--ephemeral' cannot be used multiple times\n")
+    sys.exit(2)
+if cfg is None:
+    sys.stderr.write("error: the following required arguments were not provided: --config-dir\n")
+    sys.exit(2)
+
+# The engine's own endpoint resolution: ZEROCLAW_SOCKET wins over the
+# platform default under the data dir.
+sock = os.environ.get("ZEROCLAW_SOCKET")
+if not sock:
+    sock = os.path.join(cfg, "data", "daemon.sock")
+data = os.path.join(cfg, "data")
+os.makedirs(data, exist_ok=True)
+with open(os.path.join(data, "resolved_socket"), "w") as f:
+    f.write(sock + "\n")
+sys.stdout.write("ready\n")
+sys.stdout.flush()
+"#;
+
+    fn install_strict_engine(dir: &Path, name: &str) -> PathBuf {
+        let path = dir.join(name);
+        std::fs::write(&path, STRICT_ZEROCLAW_PY).expect("write the strict engine");
+        let mut perms = std::fs::metadata(&path)
+            .expect("stat the strict engine")
+            .permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&path, perms).expect("make the strict engine executable");
+        path
+    }
+
+    /// The argv the production builder hands the engine, re-derived here so
+    /// the assertion names the exact set rather than restating the builder.
+    ///
+    /// A flag is any element that starts with `-`; the element after
+    /// `--config-dir` is its positionally-consumed VALUE, not a flag, and
+    /// must never be measured against [`ALLOWED_ARGS`].
+    fn assert_argv_vocabulary(argv: &[String]) {
+        let config_dir_at = argv
+            .iter()
+            .position(|a| a == "--config-dir")
+            .expect("--config-dir must be present");
+
+        for (i, a) in argv.iter().enumerate() {
+            // `daemon` is the subcommand, and it comes first.
+            if i == 0 {
+                assert_eq!(
+                    a, "daemon",
+                    "the first argument must be the `daemon` subcommand: {argv:?}"
+                );
+                continue;
+            }
+            if !a.starts_with('-') {
+                // A positional value is only ever allowed as the argument
+                // immediately after `--config-dir`.
+                assert_eq!(
+                    i,
+                    config_dir_at + 1,
+                    "unexpected positional argument {a:?} at index {i}: {argv:?}"
+                );
+                assert!(
+                    !a.is_empty(),
+                    "--config-dir must be followed by a non-empty value: {argv:?}"
+                );
+                continue;
+            }
+            assert!(
+                ALLOWED_ARGS.contains(&a.as_str()),
+                "the daemon spawn may only use {ALLOWED_ARGS:?}, got {a:?}: {argv:?}"
+            );
+        }
+
+        assert_eq!(
+            argv.iter().filter(|a| *a == "--ephemeral").count(),
+            1,
+            "exactly one --ephemeral: {argv:?}"
+        );
+        assert_eq!(
+            argv.iter().filter(|a| *a == "--config-dir").count(),
+            1,
+            "exactly one --config-dir: {argv:?}"
+        );
+        assert_eq!(
+            argv.iter().filter(|a| *a == "daemon").count(),
+            1,
+            "the subcommand must appear exactly once: {argv:?}"
+        );
+        // Named explicitly, not merely implied by ALLOWED_ARGS: the deployed
+        // engine has no `daemon --socket`, so a `--socket` in the argv is the
+        // exact regression this contract exists to catch.
+        assert!(
+            !argv.iter().any(|a| a == "--socket"),
+            "the daemon must never be handed --socket: {argv:?}"
+        );
+    }
+
+    /// The socket travels in the environment, not on the argv. Read it
+    /// straight off the built `Command` so the env contract is asserted
+    /// independently of any fixture that happens to read it.
+    #[test]
+    fn the_socket_travels_in_the_environment_not_the_argv() {
+        let config_dir = std::env::temp_dir().join("zoder-env-socket-test");
+        let cmd = super::daemon_command(std::path::Path::new("/bin/true"), &config_dir);
+
+        let socket: Option<&std::ffi::OsStr> = cmd
+            .get_envs()
+            .find(|(k, _)| *k == std::ffi::OsStr::new("ZEROCLAW_SOCKET"))
+            .and_then(|(_, v)| v);
+        assert_eq!(
+            socket.map(std::ffi::OsStr::to_os_string),
+            Some(super::engine_socket_path().into_os_string()),
+            "the built daemon command must carry ZEROCLAW_SOCKET = the resolved socket"
+        );
+
+        let argv: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            !argv.iter().any(|a| a == "--socket"),
+            "the socket is never a flag: {argv:?}"
+        );
+    }
+
+    /// The regression: an engine that rejects unknown flags starts fine,
+    /// because the argv carries no flag the engine does not have.
+    #[test]
+    fn a_strict_engine_that_rejects_unknown_flags_starts() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config_dir = dir.path().join("cfg");
+        let engine = install_strict_engine(dir.path(), "strict-zeroclaw");
+
+        let mut cmd = super::daemon_command(&engine, &config_dir);
+        let argv: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_argv_vocabulary(&argv);
+
+        // The env the child will inherit must name the socket THIS process
+        // resolved — the same value we later require the engine to honour.
+        let socket = super::engine_socket_path();
+        let env_socket = cmd
+            .get_envs()
+            .find(|(key, _)| *key == std::ffi::OsStr::new("ZEROCLAW_SOCKET"))
+            .and_then(|(_, value)| value)
+            .map(PathBuf::from)
+            .expect("the daemon's env must carry ZEROCLAW_SOCKET");
+        assert_eq!(
+            env_socket, socket,
+            "ZEROCLAW_SOCKET must name the socket this process resolved"
+        );
+
+        let mut child = cmd
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn the strict engine through the production builder");
+        let mut stdout = child.stdout.take().expect("piped stdout");
+        let mut out = String::new();
+        let _ = stdout.read_to_string(&mut out);
+        let status = child.wait().expect("wait for the strict engine");
+
+        // BASE: the builder passes `--socket`, the strict engine refuses it
+        // with exit 2, and startup is dead. On the fix the argv is clean.
+        assert!(
+            status.success(),
+            "the engine must accept the daemon argv (no `--socket`): exit {status:?}, \
+             argv {argv:?}, output {out:?}"
+        );
+        // OUTCOME: the engine recorded the socket it actually resolved, and
+        // it is the env socket — not the `--config-dir` default, not a flag
+        // (the engine would have exited above had one been present).
+        let recorded = std::fs::read_to_string(config_dir.join("data").join("resolved_socket"))
+            .expect("the engine records the socket it resolved");
+        let recorded = PathBuf::from(recorded.trim());
+        assert_eq!(
+            recorded, socket,
+            "the engine must bind the socket ZEROCLAW_SOCKET names"
+        );
+        // Guard against a vacuous pass: the config-dir default would be a
+        // different path, so a match proves the env value won.
+        let config_default = config_dir.join("data").join("daemon.sock");
+        assert_ne!(
+            socket, config_default,
+            "the env socket must differ from the config-dir default, or the \
+             outcome assertion proves nothing"
+        );
+    }
+
+    /// Pin the vocabulary so a future flag needs the engine to support it
+    /// first: no argument outside `{daemon, --ephemeral, --config-dir}`.
+    #[test]
+    fn the_daemon_spawn_uses_no_unknown_flag() {
+        let cmd = super::daemon_command(std::path::Path::new("/bin/true"), &std::env::temp_dir());
+        let argv: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_argv_vocabulary(&argv);
+    }
+
+    /// The strict shim rescans its argv one element at a time: the value
+    /// after `--config-dir` is DATA and must never be re-read as a flag,
+    /// even when it starts with `--`. A `--config-dir` with no value must be
+    /// a clean clap-style exit 2, not an IndexError crash.
+    #[test]
+    fn the_strict_shim_consumes_the_config_dir_value_as_data() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let engine = install_strict_engine(dir.path(), "strict-zeroclaw-scan");
+        let mut cfg_parent = dir.path().to_path_buf();
+        // The value itself looks like a flag; the shim must treat it as data.
+        cfg_parent.push("--looks-like-a-flag");
+        let cfg = cfg_parent.clone();
+
+        // `daemon --config-dir <flag-looking-value>` must be ACCEPTED.
+        let out = std::process::Command::new(&engine)
+            .arg("daemon")
+            .arg("--config-dir")
+            .arg(&cfg)
+            .env("ZEROCLAW_SOCKET", "/tmp/scan.sock")
+            .output()
+            .expect("run the strict shim");
+        assert!(
+            out.status.success(),
+            "a flag-looking --config-dir value is data, not a flag: {out:?}"
+        );
+        let recorded = std::fs::read_to_string(cfg.join("data").join("resolved_socket"))
+            .expect("the shim resolved a socket");
+        assert_eq!(recorded.trim(), "/tmp/scan.sock");
+
+        // `daemon --config-dir` with no value is a clean exit 2, not a crash.
+        let out = std::process::Command::new(&engine)
+            .arg("daemon")
+            .arg("--config-dir")
+            .output()
+            .expect("run the strict shim");
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "a missing --config-dir value must be exit 2, not an IndexError: {out:?}"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("--config-dir"),
+            "the error must name the flag: {stderr}"
+        );
+    }
+
+    /// The vocabulary check measures FLAGS against the allowed set, and
+    /// treats the element after `--config-dir` as that flag's positional
+    /// value. A directory name is not a flag, and `--config-dir` consuming
+    /// it must not make the check fail; an unknown flag (and a stray
+    /// positional) must fail.
+    #[test]
+    fn the_vocabulary_check_separates_flags_from_the_config_dir_value() {
+        let ok = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        // The production shape, including a value that is not in the set.
+        assert_argv_vocabulary(&ok(&["daemon", "--ephemeral", "--config-dir", "/tmp/dir"]));
+        // A `-`-prefixed directory is still a VALUE, not a flag: it is
+        // consumed by `--config-dir`, so only the flag itself is measured.
+        assert_argv_vocabulary(&ok(&[
+            "daemon",
+            "--ephemeral",
+            "--config-dir",
+            "/tmp/-dash",
+        ]));
+
+        // An unknown flag is refused.
+        let bad = ok(&[
+            "daemon",
+            "--ephemeral",
+            "--socket",
+            "/tmp/x.sock",
+            "--config-dir",
+            "/tmp/dir",
+        ]);
+        let err = std::panic::catch_unwind(|| assert_argv_vocabulary(&bad))
+            .expect_err("an unknown flag must fail the vocabulary check");
+        let msg = err
+            .downcast_ref::<String>()
+            .cloned()
+            .or_else(|| err.downcast_ref::<&str>().map(|s| s.to_string()))
+            .unwrap_or_default();
+        assert!(msg.contains("--socket"), "the failure must name it: {msg}");
+
+        // A stray positional (not consumed by `--config-dir`) is refused.
+        let stray = ok(&["daemon", "--ephemeral", "stray", "--config-dir", "/tmp/dir"]);
+        assert!(
+            std::panic::catch_unwind(|| assert_argv_vocabulary(&stray)).is_err(),
+            "a positional argument outside `--config-dir` must fail"
         );
     }
 }
