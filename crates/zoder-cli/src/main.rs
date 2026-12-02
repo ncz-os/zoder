@@ -9373,15 +9373,25 @@ fn daemon_command(bin: &Path, config_dir: &Path) -> std::process::Command {
     // env route serves the socket THIS process resolved (`ZEROCLAW_SOCKET`
     // wins over the config dir here too), which is the socket whose state
     // lock the yield decision probes.
+    let (socket_key, socket_path) = daemon_socket_env();
     cmd.arg("daemon")
         .arg("--ephemeral")
         .arg("--config-dir")
         .arg(config_dir)
-        .env("ZEROCLAW_SOCKET", engine_socket_path())
+        .env(socket_key, socket_path)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .current_dir(&working_dir);
     cmd
+}
+
+/// The environment entry that pins the daemon's socket: `ZEROCLAW_SOCKET`
+/// set to the socket this process resolved. It is the ONLY way the socket
+/// is conveyed to the engine — the deployed `zeroclaw daemon` has no
+/// `--socket` flag, so passing one made clap exit 2 ("unexpected argument
+/// '--socket' found") and every cold-started engine died in about a second.
+fn daemon_socket_env() -> (&'static str, std::path::PathBuf) {
+    ("ZEROCLAW_SOCKET", engine_socket_path())
 }
 
 /// Say what was started and from where — at the call site, not inside the
