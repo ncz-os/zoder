@@ -3798,9 +3798,17 @@
   "w_swe": 0.645
  },
  "qwen4": {
-  "agentic_score": 0.83,
+  "agentic_score": 0.584,
   "arena_coding_elo": 1752.1,
   "arena_webdev_elo": 1752.1,
+  "capability": {
+   "terminal_bench": {
+    "acc": 45.15,
+    "date": "2026-11-16",
+    "harness": "mini-swe-agent",
+    "source": "terminal-bench"
+   }
+  },
   "preference": {
    "arena_agent": {
     "rank": 18,
