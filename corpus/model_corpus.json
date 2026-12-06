@@ -1,10 +1,10 @@
 {
   "source": "public: litellm+openrouter pricing + public bench overlay + ncz known-good swe overlay",
-  "arena_date": "2026-12-05",
-  "generated": "2026-12-05",
-  "count": 4836,
+  "arena_date": "2026-12-06",
+  "generated": "2026-12-06",
+  "count": 4828,
   "routable": 81,
-  "scored": 3151,
+  "scored": 3148,
   "models": [
     {
       "id": "abliteration/abliterated-model",
@@ -57398,8 +57398,8 @@
       "paid": true,
       "gated_reason": "paid (non-zero public price)",
       "economics": {
-        "input_usd_per_mtok": 0.0458,
-        "output_usd_per_mtok": 0.27,
+        "input_usd_per_mtok": 0.06,
+        "output_usd_per_mtok": 0.18,
         "source": "openrouter"
       },
       "agentic_score": 0.865,
@@ -93457,42 +93457,6 @@
       }
     },
     {
-      "id": "mistralai/devstral-2512",
-      "host": "mistralai",
-      "leaf": "devstral-2512",
-      "family": "mistralai",
-      "kind": "chat",
-      "route_candidate": false,
-      "free": false,
-      "paid": true,
-      "gated_reason": "paid (non-zero public price)",
-      "economics": {
-        "input_usd_per_mtok": 0.39999999999999997,
-        "output_usd_per_mtok": 2.0,
-        "source": "openrouter"
-      },
-      "agentic_score": 0.454,
-      "arena_coding_elo": 1072.0,
-      "arena_webdev_elo": 1072.0,
-      "capability": {
-        "swe_verified": {
-          "acc": 62.8,
-          "cost_per_test": 0.7472,
-          "latency_s": 243.5,
-          "source": "vals.ai"
-        }
-      },
-      "preference": {
-        "arena_webdev": {
-          "rank": 165,
-          "rating": 1072.0,
-          "source": "arena.ai",
-          "votes": 833
-        }
-      },
-      "w_swe": 0.814
-    },
-    {
       "id": "mistralai/ministral-14b-2512",
       "host": "mistralai",
       "leaf": "ministral-14b-2512",
@@ -93554,66 +93518,6 @@
         "input_usd_per_mtok": 0.075,
         "output_usd_per_mtok": 0.075,
         "source": "openrouter"
-      }
-    },
-    {
-      "id": "mistralai/mistral-large",
-      "host": "mistralai",
-      "leaf": "mistral-large",
-      "family": "mistralai",
-      "kind": "chat",
-      "route_candidate": false,
-      "free": false,
-      "paid": true,
-      "gated_reason": "paid (non-zero public price)",
-      "economics": {
-        "input_usd_per_mtok": 2.0,
-        "output_usd_per_mtok": 6.0,
-        "source": "openrouter"
-      },
-      "agentic_score": 0.414,
-      "w_swe": 0.707,
-      "capability": {
-        "swe_verified": {
-          "acc": 41.4,
-          "cost_per_test": 0.3217,
-          "latency_s": 187.0,
-          "source": "vals.ai"
-        }
-      },
-      "workflows": {
-        "single_pass": 0.66,
-        "grind": 0.48
-      }
-    },
-    {
-      "id": "mistralai/mistral-large-2407",
-      "host": "mistralai",
-      "leaf": "mistral-large-2407",
-      "family": "mistralai",
-      "kind": "chat",
-      "route_candidate": false,
-      "free": false,
-      "paid": true,
-      "gated_reason": "paid (non-zero public price)",
-      "economics": {
-        "input_usd_per_mtok": 2.0,
-        "output_usd_per_mtok": 6.0,
-        "source": "openrouter"
-      },
-      "agentic_score": 0.414,
-      "w_swe": 0.707,
-      "capability": {
-        "swe_verified": {
-          "acc": 41.4,
-          "cost_per_test": 0.3217,
-          "latency_s": 187.0,
-          "source": "vals.ai"
-        }
-      },
-      "workflows": {
-        "single_pass": 0.66,
-        "grind": 0.48
       }
     },
     {
@@ -93778,22 +93682,6 @@
       }
     },
     {
-      "id": "mistralai/mistral-saba",
-      "host": "mistralai",
-      "leaf": "mistral-saba",
-      "family": "mistralai",
-      "kind": "chat",
-      "route_candidate": false,
-      "free": false,
-      "paid": true,
-      "gated_reason": "paid (non-zero public price)",
-      "economics": {
-        "input_usd_per_mtok": 0.19999999999999998,
-        "output_usd_per_mtok": 0.6,
-        "source": "openrouter"
-      }
-    },
-    {
       "id": "mistralai/mistral-small-24b-instruct-2501",
       "host": "mistralai",
       "leaf": "mistral-small-24b-instruct-2501",
@@ -93870,22 +93758,6 @@
       "economics": {
         "input_usd_per_mtok": 0.075,
         "output_usd_per_mtok": 0.19999999999999998,
-        "source": "openrouter"
-      }
-    },
-    {
-      "id": "mistralai/mixtral-8x22b-instruct",
-      "host": "mistralai",
-      "leaf": "mixtral-8x22b-instruct",
-      "family": "mistralai",
-      "kind": "chat",
-      "route_candidate": false,
-      "free": false,
-      "paid": true,
-      "gated_reason": "paid (non-zero public price)",
-      "economics": {
-        "input_usd_per_mtok": 2.0,
-        "output_usd_per_mtok": 6.0,
         "source": "openrouter"
       }
     },
@@ -94662,7 +94534,7 @@
       "gated_reason": "paid (non-zero public price)",
       "economics": {
         "input_usd_per_mtok": 0.253,
-        "output_usd_per_mtok": 8.8,
+        "output_usd_per_mtok": 8.1,
         "source": "openrouter"
       },
       "agentic_score": 0.655,
@@ -103673,54 +103545,6 @@
       }
     },
     {
-      "id": "openai/gpt-3.5-turbo-0613",
-      "host": "openai",
-      "leaf": "gpt-3.5-turbo-0613",
-      "family": "openai",
-      "kind": "chat",
-      "route_candidate": false,
-      "free": false,
-      "paid": true,
-      "gated_reason": "paid (non-zero public price)",
-      "economics": {
-        "input_usd_per_mtok": 1.0,
-        "output_usd_per_mtok": 2.0,
-        "source": "openrouter"
-      }
-    },
-    {
-      "id": "openai/gpt-3.5-turbo-16k",
-      "host": "openai",
-      "leaf": "gpt-3.5-turbo-16k",
-      "family": "openai",
-      "kind": "chat",
-      "route_candidate": false,
-      "free": false,
-      "paid": true,
-      "gated_reason": "paid (non-zero public price)",
-      "economics": {
-        "input_usd_per_mtok": 3.0,
-        "output_usd_per_mtok": 4.0,
-        "source": "openrouter"
-      }
-    },
-    {
-      "id": "openai/gpt-4",
-      "host": "openai",
-      "leaf": "gpt-4",
-      "family": "openai",
-      "kind": "chat",
-      "route_candidate": false,
-      "free": false,
-      "paid": true,
-      "gated_reason": "paid (non-zero public price)",
-      "economics": {
-        "input_usd_per_mtok": 30.0,
-        "output_usd_per_mtok": 60.0,
-        "source": "openrouter"
-      }
-    },
-    {
       "id": "openai/gpt-4.1",
       "host": "openai",
       "leaf": "gpt-4.1",
@@ -106643,8 +106467,8 @@
       "paid": true,
       "gated_reason": "paid (non-zero public price)",
       "economics": {
-        "input_usd_per_mtok": 0.16999999999999998,
-        "output_usd_per_mtok": 0.36,
+        "input_usd_per_mtok": 0.03,
+        "output_usd_per_mtok": 0.13,
         "source": "openrouter"
       },
       "agentic_score": 0.5,
@@ -112655,8 +112479,8 @@
       "paid": true,
       "gated_reason": "paid (non-zero public price)",
       "economics": {
-        "input_usd_per_mtok": 0.109,
-        "output_usd_per_mtok": 0.8150000000000001,
+        "input_usd_per_mtok": 0.12,
+        "output_usd_per_mtok": 0.8999999999999999,
         "source": "openrouter"
       },
       "agentic_score": 0.6,
