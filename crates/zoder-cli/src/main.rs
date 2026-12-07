@@ -19756,24 +19756,19 @@ async fn cmd_quota(provider: &str, local: bool, json: bool) -> anyhow::Result<()
         let lock_path = path.with_extension("lock");
         let now = chrono::Utc::now();
         let siblings: Vec<String> = std::iter::once(p.id.clone())
-            .chain(
-                eng.cfg
-                    .providers
-                    .iter()
-                    .filter_map(|provider| {
-                        if zoder_core::minimax::is_minimax_provider_id(&provider.id)
-                            && provider.id != p.id
-                            && provider.base_url == p.base_url
-                            && provider.auth == p.auth
-                        {
-                            Some(provider.id.clone())
-                        } else {
-                            None
-                        }
-                    }),
-            )
+            .chain(eng.cfg.providers.iter().filter_map(|provider| {
+                if zoder_core::minimax::is_minimax_provider_id(&provider.id)
+                    && provider.id != p.id
+                    && provider.base_url == p.base_url
+                    && format!("{:?}", provider.auth) == format!("{:?}", p.auth)
+                {
+                    Some(provider.id.clone())
+                } else {
+                    None
+                }
+            }))
             .collect();
-        let apply_update = |state: &mut zoder_core::minimax::State| {
+        let apply_update = |state: &mut zoder_core::minimax::QuotaState| {
             for id in &siblings {
                 state.record_remains(id, r.clone(), now);
             }
@@ -19784,7 +19779,13 @@ async fn cmd_quota(provider: &str, local: bool, json: bool) -> anyhow::Result<()
                 );
             }
         };
-        let lock_acquired = if let Ok(file) = std::fs::OpenOptions::new().create(true).read(true).write(true).open(&lock_path) {
+        let lock_acquired = if let Ok(file) = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+        {
             match fs2::FileExt::lock_exclusive(&file) {
                 Ok(_lock) => {
                     // Load state strictly after acquiring the lock to avoid stale snapshots.
@@ -19793,18 +19794,12 @@ async fn cmd_quota(provider: &str, local: bool, json: bool) -> anyhow::Result<()
                     true
                 }
                 Err(e) => {
-                    crate::oplog!(
-                        "zoder",
-                        "zoder: warning: could not acquire quota lock: {e}"
-                    );
+                    crate::oplog!("zoder", "zoder: warning: could not acquire quota lock: {e}");
                     false
                 }
             }
         } else {
-            crate::oplog!(
-                "zoder",
-                "zoder: warning: could not open quota lock file"
-            );
+            crate::oplog!("zoder", "zoder: warning: could not open quota lock file");
             false
         };
         if !lock_acquired {

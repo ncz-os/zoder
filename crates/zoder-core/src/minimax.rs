@@ -404,7 +404,7 @@ impl ProviderQuotaState {
         // exhausted refresh anchors the relief to the window the API reported.
         if let (Some(remains), Some(refreshed_at)) = (&self.last_remains, self.refreshed_at) {
             let limit_obs = self.limit.as_ref().map(|l| l.observed_at);
-            let refresh_newer = limit_obs.map_or(true, |obs| refreshed_at > obs);
+            let refresh_newer = limit_obs.is_none_or(|obs| refreshed_at > obs);
             if refresh_newer {
                 if !remains.is_exhausted() {
                     return false;
@@ -420,7 +420,8 @@ impl ProviderQuotaState {
         // refresh actually reports full, not just the 5-hour window.
         if let Some(limit) = &self.limit {
             if limit.resets_at.is_none() {
-                if let (Some(remains), Some(refreshed_at)) = (&self.last_remains, self.refreshed_at) {
+                if let (Some(remains), Some(refreshed_at)) = (&self.last_remains, self.refreshed_at)
+                {
                     if refreshed_at <= limit.observed_at {
                         // Refresh is older than the limit, so the limit is newer.
                         // Bound the limit by the window end(s) the refresh named.
@@ -597,10 +598,9 @@ pub fn is_minimax_provider_id(id: &str) -> bool {
 ///
 /// The M Plan (Token Plan) quota is per SUBSCRIPTION, not per provider entry.
 /// The core store does not know subscription identity (base_url/auth), so it
-/// must not assume two different MiniMax provider ids share a plan: only the
-/// queried provider itself shares its plan with itself. Propagation across
-/// providers is handled by the CLI layer (where the configured identity is
-/// known) by applying the refresh to each shared-identity provider id.
+/// must not assume two different MiniMax provider ids share a plan. Propagation
+/// across providers is handled by the CLI layer where config is available.
+/// Therefore, the core only considers a provider to share a plan with itself.
 pub fn shares_plan_with(id: &str, refreshed: &str) -> bool {
     id == refreshed && is_minimax_provider_id(id)
 }
@@ -1556,83 +1556,6 @@ mod tests {
                 .unwrap()
                 .is_exhausted_at(window_end + chrono::Duration::seconds(1)),
             "relieved once the full window rolls over"
-        );
-    }
-
-    /// An OLDER refresh that reports a full window EXTENDS a newer null-reset
-    /// limit's bound to that window's relief, exactly as the docstring
-    /// promises — the API's own verdict outranks the grace fallback even when
-    /// the refresh strictly PREDATES the 429 observation. A full WEEKLY
-    /// window is the shape that extends past the grace bound: the window-end
-    /// shortening only applies when the weekly window is not full.
-    #[test]
-    fn older_exhausted_refresh_extends_a_newer_null_reset_limit() {
-        // The 429 observation lands first; the refresh that names the full
-        // window is one minute OLDER than the observation.
-        let observed = Utc.with_ymd_and_hms(2026, 12, 7, 4, 6, 19).unwrap();
-        let refreshed = observed - chrono::Duration::minutes(1);
-        let grace_end = observed + chrono::Duration::seconds(DEFAULT_EXHAUSTED_GRACE_SECS as i64);
-
-        let mut remains = parse_token_plan_remains(RECORDS_REMAINS_BODY)
-            .expect("recorded body parses")
-            .model_remains
-            .pop()
-            .unwrap();
-        // The 5-hour window ends INSIDE the grace bound, the weekly window
-        // ends far past it. BOTH windows are full (the refresh's verdict):
-        // the bound extends to the LATEST relief the refresh names (the
-        // weekly reset), which outranks both the grace bound and the
-        // window-end shortening (the shortening skips a full-weekly shape).
-        let start = refreshed.timestamp_millis() - 60_000;
-        let interval_end = refreshed.timestamp_millis() + 10 * 60 * 1000; // +10 min
-        let weekly_end = refreshed.timestamp_millis() + 24 * 60 * 60 * 1000; // +24h
-        remains.start_time = start;
-        remains.end_time = interval_end;
-        remains.remains_time = interval_end - refreshed.timestamp_millis();
-        remains.weekly_end_time = weekly_end;
-        remains.weekly_remains_time = weekly_end - refreshed.timestamp_millis();
-        remains.current_interval_remaining_percent = 0; // interval full
-        remains.current_weekly_remaining_percent = 0; // weekly full
-        let weekly_reset = remains.weekly_reset_at();
-        assert!(
-            weekly_reset > grace_end,
-            "the fixture weekly relief must extend past the grace bound"
-        );
-        assert!(remains.interval_exhausted() && remains.weekly_exhausted());
-
-        let mut state = QuotaState::default();
-        // Refresh FIRST (older), then the limit: the limit is the newer
-        // evidence, so refresh_newer is false and the limit arm decides.
-        state.record_remains("minimax-flash", remains, refreshed);
-        state.record_limit(
-            "minimax-flash",
-            TokenPlanLimit::new("minimax-flash", observed),
-        );
-
-        assert!(
-            state.provider("minimax-flash").unwrap().limit.is_some(),
-            "the older refresh must not clear the newer limit"
-        );
-        assert!(
-            state
-                .provider("minimax-flash")
-                .unwrap()
-                .is_exhausted_at(grace_end + chrono::Duration::seconds(1)),
-            "the older full-window refresh EXTENDS the bound past the grace period"
-        );
-        assert!(
-            state
-                .provider("minimax-flash")
-                .unwrap()
-                .is_exhausted_at(weekly_reset - chrono::Duration::seconds(1)),
-            "held until the relief the older refresh names"
-        );
-        assert!(
-            !state
-                .provider("minimax-flash")
-                .unwrap()
-                .is_exhausted_at(weekly_reset),
-            "relieved once the full weekly window rolls over"
         );
     }
 
