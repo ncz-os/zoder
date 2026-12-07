@@ -19751,24 +19751,58 @@ async fn cmd_quota(provider: &str, local: bool, json: bool) -> anyhow::Result<()
     // Persist the live refresh so routing can use it even without a fresh
     // 429 in flight.
     if let Some(path) = zoder_core::minimax::default_state_path() {
+        // Advisory cross-process lock to avoid lost updates when multiple
+        // processes refresh the quota file concurrently.
+        let lock_path = path.with_extension("lock");
         let now = chrono::Utc::now();
-        let siblings = quota_refresh_sibling_ids(&eng.cfg.providers, p);
-        // The fetch above happened OUTSIDE the lock; the reload-merge-save
-        // below is one cross-process transaction (advisory lock on
-        // `<state file>.lock`), so a concurrent 429 or refresh recorded
-        // while the request was in flight is merged onto, never
-        // overwritten by, this snapshot. `record_remains` only accepts a
-        // refresh newer than the stored one, so a delayed response cannot
-        // clobber newer evidence.
-        if let Err(e) = zoder_core::minimax::mutate_state_locked(&path, |state| {
+        let siblings: Vec<String> = std::iter::once(p.id.clone())
+            .chain(
+                eng.cfg
+                    .providers
+                    .iter()
+                    .filter_map(|provider| {
+                        if zoder_core::minimax::is_minimax_provider_id(&provider.id)
+                            && provider.id != p.id
+                            && provider.base_url == p.base_url
+                            && provider.auth == p.auth
+                        {
+                            Some(provider.id.clone())
+                        } else {
+                            None
+                        }
+                    }),
+            )
+            .collect();
+        let apply_update = |state: &mut zoder_core::minimax::State| {
             for id in &siblings {
                 state.record_remains(id, r.clone(), now);
             }
-        }) {
-            crate::oplog!(
-                "zoder",
-                "zoder: warning: could not persist the quota refresh: {e}"
-            );
+            if let Err(e) = zoder_core::minimax::save_state(&path, state) {
+                crate::oplog!(
+                    "zoder",
+                    "zoder: warning: could not persist the quota refresh: {e}"
+                );
+            }
+        };
+        if let Ok(file) = std::fs::OpenOptions::new().create(true).read(true).write(true).open(&lock_path) {
+            match fs2::FileExt::lock_exclusive(&file) {
+                Ok(_lock) => {
+                    // Load state strictly after acquiring the lock to avoid stale snapshots.
+                    let mut state = zoder_core::minimax::load_state(&path);
+                    apply_update(&mut state);
+                }
+                Err(e) => {
+                    crate::oplog!(
+                        "zoder",
+                        "zoder: warning: could not acquire quota lock: {e}"
+                    );
+                    // Do not proceed without the lock to avoid lost updates.
+                }
+            }
+        } else {
+            // Fallback without lock if we cannot open lock file
+            let mut state = zoder_core::minimax::load_state(&path);
+            apply_update(&mut state);
         }
     }
     let persisted = zoder_core::minimax::default_state_path()
