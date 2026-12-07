@@ -2071,7 +2071,6 @@ pub(crate) fn build_reviewer_plan(
             anyhow::bail!("--reviewer-pool-routes requires --reviewer-allowed-routes");
         }
         let pool = crate::parse_route_list(raw_pool, "--reviewer-pool-routes")?;
-        let routing = crate::RoutingContext::load(&eng.cfg)?;
         let health = crate::config_cache::health_store(&eng.cfg.health_path);
         let author_routes = crate::resolve_chain(cli, eng, &health)?;
         let primary = out.first().cloned().ok_or_else(|| {
@@ -2085,7 +2084,17 @@ pub(crate) fn build_reviewer_plan(
             if model == &primary || author_routes.primary.contains(model) {
                 anyhow::bail!("secondary reviewer pool must not contain the primary reviewer or an author route");
             }
-            let actual = routing.real_provider_for_model(&eng.cfg, model);
+            // Validate CONFIGURATION BACKING, not live routing: which provider
+            // is configured to serve this model. `routing.real_provider_for_model`
+            // applies quota fall-through (a temporarily exhausted MiniMax
+            // provider is skipped in favour of its sibling), so a pool member
+            // whose provider is mid-quota-wall would look "unbacked" and fail
+            // the whole run as a CONFIG error — the 2026-12-07 fault: 20 jobs
+            // exited 40 on "reviewer pin ... is not backed by that exact
+            // provider" while the live API reported 53% headroom. An exhausted
+            // pool member is skipped later by `healthy_models`, never a hard
+            // error, so the backing check must be quota-independent.
+            let actual = eng.cfg.real_provider_for_model(model);
             if actual.is_none_or(|actual| actual.id != *provider) {
                 anyhow::bail!("secondary reviewer pool route {provider}={model} is not backed by that exact provider");
             }
@@ -26442,6 +26451,238 @@ data: [DONE]\n\n";
         );
         // No reviewer was ever dispatched.
         assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    /// The secondary reviewer pool check must validate CONFIGURATION BACKING,
+    /// not live quota routing. The 2026-12-07 fault: a pool member whose
+    /// provider was temporarily M Plan quota-exhausted made
+    /// `routing.real_provider_for_model` fall through to the sibling, the
+    /// backing check saw the wrong provider, and the whole run failed as a
+    /// CONFIG error ("is not backed by that exact provider") — 20 jobs, exit
+    /// 40, while the live API reported 53% headroom. An exhausted pool member
+    /// is skipped later by `healthy_models`, never a hard error.
+    ///
+    /// The quota fall-through is driven through the REAL persisted
+    /// `minimax-quota.json` state (the same file `filter_token_plan_exhausted`
+    /// reads), so this test fails if the backing check ever goes back through
+    /// the quota-aware router.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pool_backing_check_ignores_quota_fallthrough() {
+        let home_dir = tempfile::tempdir().unwrap();
+        let home = home_dir.path();
+        let server = MockServer::start().await;
+        // ONE guard restores all three variables (under ENV_LOCK) when it
+        // drops: the engine registry is process-global, so the fixture home
+        // and an isolated engine config must both be pinned or the test reads
+        // the host's registry.
+        let mut env_guard = zoder_test_support::EnvGuard::new();
+        env_guard
+            .set("ZODER_HOME", home)
+            .set("ZEROCLAW_SOCKET", home.join("daemon.sock"))
+            .set("ZEROCLAW_CONFIG_DIR", home.join("engine-cfg"));
+        let engine_cfg = home.join("engine-cfg");
+        std::fs::create_dir_all(&engine_cfg).unwrap();
+        // Isolated engine registry: the three fixture providers, endpoints
+        // matching their zoder config so `bind_engine_provider_refs` accepts
+        // them. No host profiles leak into the fixture.
+        std::fs::write(
+            engine_cfg.join("config.toml"),
+            format!(
+                r#"
+[providers.models.custom.wiremock_broken]
+model = "broken-model/coder"
+kind = "openai-chat"
+uri = "{uri}/broken/v1"
+
+[providers.models.custom.minimax_flash]
+model = "minimax-flash/reviewer"
+kind = "openai-chat"
+uri = "{uri}/flash/v1"
+
+[providers.models.custom.minimax_m3]
+model = "minimax-m3/reviewer"
+kind = "openai-chat"
+uri = "{uri}/m3/v1"
+"#,
+                uri = server.uri()
+            ),
+        )
+        .unwrap();
+
+        write_corpus(
+            home,
+            &[
+                "broken-model/coder",
+                "minimax-flash/reviewer",
+                "minimax-m3/reviewer",
+            ],
+        );
+        // Two MiniMax providers on one M Plan, plus the author's provider.
+        // `minimax-flash` is the pool member; `minimax-m3` is its sibling on
+        // the same plan (the exact fault shape).
+        let body = serde_json::json!({
+            "providers": [
+                {
+                    "id": "wiremock-broken",
+                    "base_url": format!("{}/broken/v1", server.uri()),
+                    "kind": "openai-chat",
+                    "auth": {"type": "none"},
+                    "billing": "free",
+                    "serves": ["broken-model/"],
+                },
+                {
+                    "id": "minimax-flash",
+                    "base_url": format!("{}/flash/v1", server.uri()),
+                    "kind": "openai-chat",
+                    "auth": {"type": "none"},
+                    "billing": "subscription",
+                    "subscription": {
+                        "windows": [{"name": "5h", "hours": 5, "cap": 1000.0}],
+                    },
+                    "serves": ["minimax-flash/", "MiniMax-M3.1-Flash"],
+                },
+                {
+                    "id": "minimax-m3",
+                    "base_url": format!("{}/m3/v1", server.uri()),
+                    "kind": "openai-chat",
+                    "auth": {"type": "none"},
+                    "billing": "subscription",
+                    "subscription": {
+                        "windows": [{"name": "5h", "hours": 5, "cap": 1000.0}],
+                    },
+                    "serves": ["minimax-flash/", "minimax-m3/", "MiniMax-M3.1"],
+                },
+            ],
+            "default_provider": "wiremock-broken",
+            "strict_free": false,
+            "corpus_path": home.join("model_corpus.json"),
+            "ledger_path": home.join("ledger.jsonl"),
+            "health_path": home.join("health.json"),
+            "reviewer_model": "minimax-m3/reviewer",
+        });
+        std::fs::write(
+            home.join("config.json"),
+            serde_json::to_string_pretty(&body).unwrap(),
+        )
+        .unwrap();
+
+        // Seed the ledger so `minimax-flash`'s 5h window reads over its cap:
+        // the smart router demotes the subscription, the ledger-side
+        // condition that makes the quota-aware router fall through.
+        let ledger = zoder_core::ledger::Ledger::new(&home.join("ledger.jsonl"));
+        ledger
+            .record(&zoder_core::ledger::Entry {
+                ts_utc: chrono::Utc::now(),
+                provider: "minimax-flash".into(),
+                model: "minimax-flash/reviewer".into(),
+                host: String::new(),
+                tokens_in: 2000,
+                tokens_out: 0,
+                cost_usd: 0.0,
+                cost_unknown: false,
+                calls: 1,
+                violation: None,
+                tags: zoder_core::ledger::FinOpsTags::default(),
+                billing: Some("subscription".into()),
+                estimated_cost_usd: None,
+            })
+            .unwrap();
+
+        // Pin the pool member's provider as M Plan quota-exhausted through
+        // the REAL persisted state the router reads. A null-reset limit
+        // observed now is inside its grace bound, so
+        // `filter_token_plan_exhausted` skips `minimax-flash`: exactly the
+        // live fault.
+        let quota_path = home.join("minimax-quota.json");
+        let mut state = zoder_core::minimax::QuotaState::default();
+        state.record_limit(
+            "minimax-flash",
+            zoder_core::minimax::TokenPlanLimit::new("minimax-flash", chrono::Utc::now()),
+        );
+        zoder_core::minimax::save_state(&quota_path, &state).unwrap();
+        assert!(
+            zoder_core::minimax::load_state(&quota_path)
+                .provider("minimax-flash")
+                .unwrap()
+                .is_exhausted_at(chrono::Utc::now()),
+            "the fixture must actually read exhausted, or this test proves nothing"
+        );
+
+        let eng = crate::Engine::load().unwrap();
+        assert!(
+            eng.cfg.providers.iter().any(|p| p.id == "minimax-flash")
+                && eng.cfg.providers.iter().any(|p| p.id == "minimax-m3"),
+            "the fixture providers must load: {:?}",
+            eng.cfg
+                .providers
+                .iter()
+                .map(|p| p.id.clone())
+                .collect::<Vec<_>>()
+        );
+        // The quota-aware router skips the exhausted pool member and falls
+        // through to its sibling: this is the condition that used to make the
+        // backing check fail.
+        let routing = crate::RoutingContext::load(&eng.cfg).unwrap();
+        let routed = routing.real_provider_for_model(&eng.cfg, "minimax-flash/reviewer");
+        assert_ne!(
+            routed.map(|p| p.id.as_str()),
+            Some("minimax-flash"),
+            "the quota-exhausted pool member must not be the routed provider"
+        );
+
+        // The allowlist filter before the pool block legitimately uses the
+        // quota-aware router, so the fall-through pair (minimax-m3 serving
+        // the pool member's model) must also be allowed or the filter
+        // empties `out` before the pool check runs. The pool backing check
+        // itself validates the EXACT configured provider — that is the
+        // fault this test pins.
+        let cli = Cli::try_parse_from([
+            "zoder",
+            "review",
+            "-m",
+            "broken-model/coder",
+            "--reviewer-allowed-routes",
+            "minimax-flash=minimax-flash/reviewer,minimax-m3=minimax-flash/reviewer,minimax-m3=minimax-m3/reviewer",
+            "--reviewer-pool-routes",
+            "minimax-flash=minimax-flash/reviewer",
+        ])
+        .unwrap();
+        let plan = build_reviewer_plan(&cli, &eng, None, &[], &[]).unwrap_or_else(|err| {
+            panic!(
+                "a quota-exhausted pool member is configuration-backed and must not \
+                     fail the run as a CONFIG error: {err:#}"
+            )
+        });
+        // The pool member stays configured-backed; whether it is SELECTED
+        // depends on health (healthy_models), which is correct: an exhausted
+        // member is skipped there, never a hard error.
+        assert!(
+            !plan.candidates.is_empty(),
+            "the pool must yield a reviewer, got {:?}",
+            plan.candidates
+        );
+
+        // A genuinely wrong provider STILL fails: the model is configured to
+        // be served by `minimax-flash`, but the pool names `minimax-m3` for
+        // it. Backing validation must not be weakened into a no-op.
+        let wrong_cli = Cli::try_parse_from([
+            "zoder",
+            "review",
+            "-m",
+            "broken-model/coder",
+            "--reviewer-allowed-routes",
+            "minimax-flash=minimax-flash/reviewer,minimax-m3=minimax-flash/reviewer,minimax-m3=minimax-m3/reviewer",
+            "--reviewer-pool-routes",
+            "minimax-m3=minimax-flash/reviewer",
+        ])
+        .unwrap();
+        let err = build_reviewer_plan(&wrong_cli, &eng, None, &[], &[])
+            .expect_err("a pool member backed by a DIFFERENT provider must fail");
+        assert!(
+            err.to_string()
+                .contains("is not backed by that exact provider"),
+            "{err:#}"
+        );
     }
 }
 

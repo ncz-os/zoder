@@ -19551,7 +19551,29 @@ async fn cmd_quota(provider: &str, local: bool, json: bool) -> anyhow::Result<()
     // 429 in flight.
     if let Some(path) = zoder_core::minimax::default_state_path() {
         let mut state = zoder_core::minimax::load_state(&path);
-        state.record_remains(&p.id, r.clone(), chrono::Utc::now());
+        let now = chrono::Utc::now();
+        // The M Plan quota is per SUBSCRIPTION: every configured MiniMax
+        // provider sharing this plan sees the same `token_plan/remains`
+        // numbers. Refresh ALL of them, not only the one asked — a sibling
+        // whose own refresh stalled (the 2026-12-07 fault: `minimax-flash`
+        // froze at 04:06Z while `minimax-m3` kept refreshing) would otherwise
+        // keep reading "exhausted" off stale state for hours. Snapshot the ids
+        // into a Vec first: `state` is mutated per provider inside the loop,
+        // and a provider recorded mid-loop must not change the set refreshed.
+        let siblings: Vec<String> = std::iter::once(p.id.clone())
+            .chain(
+                eng.cfg
+                    .providers
+                    .iter()
+                    .map(|provider| provider.id.clone())
+                    .filter(|id| {
+                        zoder_core::minimax::is_minimax_provider_id(id) && id != p.id.as_str()
+                    }),
+            )
+            .collect();
+        for id in &siblings {
+            state.record_remains(id, r.clone(), now);
+        }
         if let Err(e) = zoder_core::minimax::save_state(&path, &state) {
             crate::oplog!(
                 "zoder",
