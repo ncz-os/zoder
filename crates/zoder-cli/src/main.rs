@@ -19497,6 +19497,41 @@ fn select_quota_provider(providers: &[Provider]) -> anyhow::Result<&Provider> {
     )
 }
 
+/// The provider ids the `zoder quota minimax` refresh may update: the
+/// queried provider plus every OTHER configured MiniMax provider that
+/// shares its subscription identity — the same base_url AND the same
+/// resolved credential (or both credential-less).
+///
+/// The M Plan quota is per SUBSCRIPTION, not per provider entry: a refresh
+/// proves headroom (or a full window) for the subscription the queried
+/// provider belongs to, so a sibling on the SAME subscription sees the same
+/// numbers and may be updated from it. A separate MiniMax account (different
+/// endpoint or key) is a DIFFERENT subscription: updating it from this
+/// refresh would clear a genuinely exhausted account's limit or block an
+/// unrelated usable one, so it is excluded — when no shared identity is
+/// known, only the queried provider is updated.
+fn quota_refresh_sibling_ids(providers: &[Provider], queried: &Provider) -> Vec<String> {
+    let token = queried.auth.resolve();
+    let shares_identity = |other: &Provider| -> bool {
+        other.id != queried.id
+            && zoder_core::minimax::is_minimax_provider_id(&other.id)
+            && other.base_url == queried.base_url
+            && match (&other.auth, token.as_deref()) {
+                (zoder_core::config::Auth::None, None) => true,
+                (zoder_core::config::Auth::Bearer { token }, Some(t)) => token == t,
+                _ => false,
+            }
+    };
+    std::iter::once(queried.id.clone())
+        .chain(
+            providers
+                .iter()
+                .filter(|provider| shares_identity(provider))
+                .map(|provider| provider.id.clone()),
+        )
+        .collect()
+}
+
 /// `zoder quota minimax` — live M Plan (Token Plan) quota via the provider's
 /// own usage API (`GET /v1/token_plan/remains`), plus the last observed
 /// quota-wall state persisted when the 429/2056 was hit.
@@ -19550,61 +19585,24 @@ async fn cmd_quota(provider: &str, local: bool, json: bool) -> anyhow::Result<()
     // Persist the live refresh so routing can use it even without a fresh
     // 429 in flight.
     if let Some(path) = zoder_core::minimax::default_state_path() {
-        // Advisory cross-process lock to avoid lost updates when multiple
-        // processes refresh the quota file concurrently.
-        let lock_path = path.with_extension("lock");
         let now = chrono::Utc::now();
-        let siblings: Vec<String> = std::iter::once(p.id.clone())
-            .chain(eng.cfg.providers.iter().filter_map(|provider| {
-                if zoder_core::minimax::is_minimax_provider_id(&provider.id)
-                    && provider.id != p.id
-                    && provider.base_url == p.base_url
-                    && format!("{:?}", provider.auth) == format!("{:?}", p.auth)
-                {
-                    Some(provider.id.clone())
-                } else {
-                    None
-                }
-            }))
-            .collect();
-        let apply_update = |state: &mut zoder_core::minimax::QuotaState| {
+        let siblings = quota_refresh_sibling_ids(&eng.cfg.providers, p);
+        // The fetch above happened OUTSIDE the lock; the reload-merge-save
+        // below is one cross-process transaction (advisory lock on
+        // `<state file>.lock`), so a concurrent 429 or refresh recorded
+        // while the request was in flight is merged onto, never
+        // overwritten by, this snapshot. `record_remains` only accepts a
+        // refresh newer than the stored one, so a delayed response cannot
+        // clobber newer evidence.
+        if let Err(e) = zoder_core::minimax::mutate_state_locked(&path, |state| {
             for id in &siblings {
                 state.record_remains(id, r.clone(), now);
             }
-            if let Err(e) = zoder_core::minimax::save_state(&path, state) {
-                crate::oplog!(
-                    "zoder",
-                    "zoder: warning: could not persist the quota refresh: {e}"
-                );
-            }
-        };
-        let lock_acquired = if let Ok(file) = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .read(true)
-            .write(true)
-            .open(&lock_path)
-        {
-            match fs2::FileExt::lock_exclusive(&file) {
-                Ok(_lock) => {
-                    // Load state strictly after acquiring the lock to avoid stale snapshots.
-                    let mut state = zoder_core::minimax::load_state(&path);
-                    apply_update(&mut state);
-                    true
-                }
-                Err(e) => {
-                    crate::oplog!("zoder", "zoder: warning: could not acquire quota lock: {e}");
-                    false
-                }
-            }
-        } else {
-            crate::oplog!("zoder", "zoder: warning: could not open quota lock file");
-            false
-        };
-        if !lock_acquired {
-            // Fallback to best-effort unprotected update to avoid discarding the API refresh.
-            let mut state = zoder_core::minimax::load_state(&path);
-            apply_update(&mut state);
+        }) {
+            crate::oplog!(
+                "zoder",
+                "zoder: warning: could not persist the quota refresh: {e}"
+            );
         }
     }
     let persisted = zoder_core::minimax::default_state_path()
@@ -28940,5 +28938,120 @@ mod staleness_warning_tests {
             .staleness_warning(day("2026-10-26"), stale_threshold_days())
             .is_none());
         restore(saved);
+    }
+}
+
+#[cfg(test)]
+mod quota_refresh_sibling_tests {
+    use super::*;
+    use zoder_core::config::{Auth, Provider};
+
+    fn provider(id: &str, base_url: &str, auth: Auth) -> Provider {
+        Provider {
+            id: id.into(),
+            base_url: base_url.into(),
+            auth,
+            kind: "openai-chat".into(),
+            paid: false,
+            billing: zoder_core::config::BillingMode::Subscription,
+            subscription: None,
+            serves: vec![format!("{id}/")],
+            model_aliases: Vec::new(),
+            engine_provider_ref: None,
+            azure_api_version: None,
+            max_context_tokens: None,
+            overload_backoff_min_s: None,
+            first_token_timeout_s: None,
+            stream: None,
+            rate_limit_group: None,
+            max_concurrent: None,
+            max_requests_per_minute: None,
+        }
+    }
+
+    /// A refresh updates the queried provider and its SAME-PLAN siblings
+    /// (same base_url + same credential), and leaves a separate MiniMax
+    /// account (different endpoint or key) untouched: the M Plan quota is
+    /// per subscription, and a separate account is a different one.
+    #[test]
+    fn refresh_propagates_only_to_same_subscription_providers() {
+        let base = "https://api.minimax.io";
+        let queried = provider(
+            "minimax-flash",
+            base,
+            Auth::Bearer {
+                token: "key-a".into(),
+            },
+        );
+        let same_plan = provider(
+            "minimax-m3",
+            base,
+            Auth::Bearer {
+                token: "key-a".into(),
+            },
+        );
+        let other_account = provider(
+            "minimax-cn",
+            "https://api.minimax.chat",
+            Auth::Bearer {
+                token: "key-b".into(),
+            },
+        );
+        let same_base_other_key = provider(
+            "minimax-alt",
+            base,
+            Auth::Bearer {
+                token: "key-c".into(),
+            },
+        );
+        let non_minimax = provider("enterprise-gateway", base, Auth::None);
+
+        let siblings = quota_refresh_sibling_ids(
+            &[
+                queried.clone(),
+                same_plan,
+                other_account,
+                same_base_other_key,
+                non_minimax,
+            ],
+            &queried,
+        );
+        assert!(
+            siblings.contains(&"minimax-flash".to_string()),
+            "the queried provider is always updated: {siblings:?}"
+        );
+        assert!(
+            siblings.contains(&"minimax-m3".to_string()),
+            "a same-endpoint same-key sibling shares the subscription: {siblings:?}"
+        );
+        assert!(
+            !siblings.contains(&"minimax-cn".to_string()),
+            "a separate MiniMax account is a different subscription: {siblings:?}"
+        );
+        assert!(
+            !siblings.contains(&"minimax-alt".to_string()),
+            "a different key on the same endpoint is a different subscription: {siblings:?}"
+        );
+        assert!(
+            !siblings.contains(&"enterprise-gateway".to_string()),
+            "a non-MiniMax provider is not on the MiniMax plan: {siblings:?}"
+        );
+    }
+
+    /// Credential-less MiniMax providers share identity by base_url alone
+    /// (both resolve no credential, so the endpoint is the whole identity).
+    #[test]
+    fn credential_less_providers_share_identity_by_base_url() {
+        let base = "https://api.minimax.io";
+        let queried = provider("minimax-flash", base, Auth::None);
+        let sibling = provider("minimax-m3", base, Auth::None);
+        let other_base = provider("minimax-cn", "https://api.minimax.chat", Auth::None);
+
+        let siblings = quota_refresh_sibling_ids(&[queried.clone(), sibling, other_base], &queried);
+        assert!(siblings.contains(&"minimax-m3".to_string()), "{siblings:?}");
+        assert!(
+            !siblings.contains(&"minimax-cn".to_string()),
+            "{siblings:?}"
+        );
     }
 }

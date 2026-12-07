@@ -26608,6 +26608,19 @@ uri = "{uri}/m3/v1"
             "the fixture must actually read exhausted, or this test proves nothing"
         );
 
+        // Give the SECONDARY a fresh reachable health record so the pool's
+        // `healthy_models` admits it: the exhausted member is skipped by
+        // health, the healthy sibling is selected. Without this the pool
+        // yields only the primary and the fall-through is untested.
+        let mut health = HealthStore::load(&home.join("health.json"));
+        health.record_classified_success(
+            "minimax-flash/reviewer",
+            25.0,
+            "minimax-m3",
+            zoder_core::Classification::Reachable,
+        );
+        health.save().unwrap();
+
         let eng = crate::Engine::load().unwrap();
         assert!(
             eng.cfg.providers.iter().any(|p| p.id == "minimax-flash")
@@ -26660,6 +26673,95 @@ uri = "{uri}/m3/v1"
             !plan.candidates.is_empty(),
             "the pool must yield a reviewer, got {:?}",
             plan.candidates
+        );
+
+        // FINDING 5: a nonempty candidate list does not prove WHAT the
+        // dispatch path does with the exhausted pool member. Drive the
+        // real dispatch (`complete_once` -> the candidate walk ->
+        // `dispatch_reviewer_for_model`) against the wiremock endpoints and
+        // assert the actual wire traffic: the exhausted provider's endpoint
+        // is NEVER called, the expected sibling IS called, and the pair the
+        // dispatch lands on is one the allowlist lists (never a silently
+        // unlisted provider/model pair).
+        let flash_hits = Arc::new(AtomicUsize::new(0));
+        let m3_hits = Arc::new(AtomicUsize::new(0));
+        let flash_counter = Arc::clone(&flash_hits);
+        let m3_counter = Arc::clone(&m3_hits);
+        Mock::given(method("POST"))
+            .and(path("/flash/v1/chat/completions"))
+            .respond_with(move |_: &wiremock::Request| {
+                flash_counter.fetch_add(1, Ordering::SeqCst);
+                ResponseTemplate::new(200).set_body_string(openai_review_completion(
+                    "exhausted provider must never be dispatched",
+                ))
+            })
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/m3/v1/chat/completions"))
+            .respond_with(move |_: &wiremock::Request| {
+                m3_counter.fetch_add(1, Ordering::SeqCst);
+                ResponseTemplate::new(200).set_body_string(openai_review_completion("sibling"))
+            })
+            .mount(&server)
+            .await;
+
+        // Same CLI shape as the plan above: the author is pinned, the pool
+        // names the exhausted member, and the allowlist covers both the
+        // pool member's own pair and the sibling fall-through pair.
+        let dispatch_cli = Cli::try_parse_from([
+            "zoder",
+            "review",
+            "-m",
+            "broken-model/coder",
+            "--retries",
+            "0",
+            "--quiet",
+            "--reviewer-allowed-routes",
+            "minimax-flash=minimax-flash/reviewer,minimax-m3=minimax-flash/reviewer,minimax-m3=minimax-m3/reviewer",
+            "--reviewer-pool-routes",
+            "minimax-flash=minimax-flash/reviewer",
+        ])
+        .unwrap();
+        let completion = complete_once(&dispatch_cli, None, &[], REVIEW_SYSTEM, "diff", 2048, None)
+            .await
+            .expect("the pool review must dispatch through the healthy sibling");
+        assert_eq!(
+            flash_hits.load(Ordering::SeqCst),
+            0,
+            "the quota-exhausted provider must NEVER be dispatched: {} call(s) hit /flash/",
+            flash_hits.load(Ordering::SeqCst)
+        );
+        assert!(
+            m3_hits.load(Ordering::SeqCst) >= 1,
+            "the expected sibling must actually be dispatched: {} call(s) hit /m3/",
+            m3_hits.load(Ordering::SeqCst)
+        );
+        let receipts = &completion.receipts[0];
+        let served_provider = receipts["provider"].as_str().unwrap_or_default();
+        let requested_model = receipts["requested_model"].as_str().unwrap_or_default();
+        assert_eq!(
+            served_provider, "minimax-m3",
+            "the exhausted provider must not serve the dispatch, got provider {served_provider}"
+        );
+        // The dispatched pair must be one the allowlist lists — never a
+        // silently unlisted provider/model pair. The sibling serves the
+        // pool member's model under its own id, so the fall-through pair
+        // (minimax-m3, minimax-flash/reviewer) is the listed one.
+        let listed = [
+            ("minimax-flash", "minimax-flash/reviewer"),
+            ("minimax-m3", "minimax-flash/reviewer"),
+            ("minimax-m3", "minimax-m3/reviewer"),
+        ];
+        assert!(
+            listed
+                .iter()
+                .any(|(provider, model)| *provider == served_provider && *model == requested_model),
+            "the dispatched pair {served_provider}={requested_model} is not in the allowlist"
+        );
+        assert_eq!(
+            completion.model, requested_model,
+            "the completion's model must match the requested model the receipts record"
         );
 
         // A genuinely wrong provider STILL fails: the model is configured to

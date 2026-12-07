@@ -256,15 +256,30 @@ impl TokenPlanRemains {
         (self.end_time > 0).then(|| epoch_ms_to_utc(self.end_time))
     }
 
-    /// Like [`Self::exhausted_until`], but measured from `base` with the
-    /// `remains_time` fields instead of the absolute window ends.
-    fn exhausted_until_from(&self, base: DateTime<Utc>) -> Option<DateTime<Utc>> {
-        let interval = self
-            .interval_exhausted()
-            .then(|| base + chrono::TimeDelta::milliseconds(self.remains_time));
-        let weekly = self
-            .weekly_exhausted()
-            .then(|| base + chrono::TimeDelta::milliseconds(self.weekly_remains_time));
+    /// When the wall lifts per THIS row, measured from `base`: the 5-hour
+    /// reset when only the 5-hour window is full, the weekly reset when the
+    /// weekly window is full, the later of the two when both are full. The
+    /// remaining-time fields are the primary anchor (they are measured from
+    /// `base`, the instant the row was observed); the absolute window ends
+    /// only back them up when a row carries no remaining time. A full window
+    /// is never held past the API's own boundary, and a full weekly window
+    /// is never released at the 5-hour boundary. `None` when the row reports
+    /// no full window.
+    pub fn exhausted_until_from_base(&self, base: DateTime<Utc>) -> Option<DateTime<Utc>> {
+        let interval = self.interval_exhausted().then(|| {
+            if self.remains_time > 0 {
+                base + chrono::TimeDelta::milliseconds(self.remains_time)
+            } else {
+                self.interval_reset_at()
+            }
+        });
+        let weekly = self.weekly_exhausted().then(|| {
+            if self.weekly_remains_time > 0 {
+                base + chrono::TimeDelta::milliseconds(self.weekly_remains_time)
+            } else {
+                self.weekly_reset_at()
+            }
+        });
         interval.into_iter().chain(weekly).max()
     }
 }
@@ -347,91 +362,113 @@ pub struct ProviderQuotaState {
 impl ProviderQuotaState {
     /// Whether this provider must be skipped in routing at `now`.
     ///
-    /// Precedence: a limit event with an explicit reset time wins; then a
-    /// live usage refresh that shows headroom (which clears a stale
-    /// null-reset limit); then a null-reset limit bounded by the plan window
-    /// end when the last refresh named one, else the grace period after the
-    /// observation. A null-reset limit therefore always EXPIRES; it is never
-    /// a permanent "exhausted" verdict.
+    /// The two observation kinds are ordered by their timestamps and only
+    /// the NEWEST one decides:
     ///
-    /// The relief is the reset of the window that is full: the 5-hour reset
-    /// for a full 5-hour window, the weekly reset for a full weekly window
-    /// (the later of the two when both are full).
+    /// * An explicit-reset limit is authoritative until its reset — a refresh
+    ///   (usable or not) never lifts a machine-observed window boundary, and
+    ///   a refresh postdating the reset is irrelevant because the wall is
+    ///   already down.
+    /// * A refresh strictly postdating any limit clears a null-reset limit
+    ///   when it shows headroom; when it shows a full window it holds the
+    ///   provider until the LATEST reset of the windows it reports full — the
+    ///   5-hour reset for a full 5-hour window, the weekly reset for a full
+    ///   weekly window, the later of the two when both are full (a full
+    ///   weekly window must not be released at the 5-hour boundary).
+    /// * A newer null-reset limit overrides an older refresh's evidence: it
+    ///   keeps its own grace period even when the cached refresh already
+    ///   expired or its window already rolled over. An older refresh that
+    ///   reports a full window EXTENDS the bound to that window's relief; an
+    ///   older refresh naming no full window SHORTENS the bound to its 5-hour
+    ///   window end (the limit cannot outlive the window it landed in).
+    ///
+    /// A null-reset limit therefore always EXPIRES; it is never a permanent
+    /// "exhausted" verdict.
     pub fn is_exhausted_at(&self, now: DateTime<Utc>) -> bool {
         if let Some(limit) = &self.limit {
             if let Some(reset) = limit.resets_at {
+                // An explicit reset is a machine-observed window boundary:
+                // authoritative until it elapses.
                 return now < reset;
             }
         }
-        // If we have a live refresh, it is authoritative only when it postdates
-        // any null-reset limit. A usable refresh clears a stale limit; an
-        // exhausted refresh anchors the relief to the window the API reported.
-        if let (Some(remains), Some(refreshed_at)) = (&self.last_remains, self.refreshed_at) {
-            let limit_obs = self.limit.as_ref().map(|l| l.observed_at);
-            let refresh_newer = limit_obs.is_none_or(|obs| refreshed_at > obs);
-            if refresh_newer {
-                if !remains.is_exhausted() {
-                    return false;
-                }
-                if let Some(relief) = remains.exhausted_until_from(refreshed_at) {
-                    return now < relief;
-                }
+        let refresh_newer = match (&self.last_remains, self.refreshed_at, &self.limit) {
+            (Some(_), Some(at), Some(limit)) => at > limit.observed_at,
+            (Some(_), Some(_), None) => true,
+            _ => false,
+        };
+        if refresh_newer {
+            let remains = self.last_remains.as_ref().expect("guarded above");
+            let refreshed_at = self.refreshed_at.expect("guarded above");
+            if !remains.is_exhausted() {
+                // The newest evidence shows headroom: any older limit is
+                // stale and the provider is routable.
+                return false;
             }
+            // The newest evidence reports a full window: hold the provider
+            // until the LATEST reset of the windows that are full (the 5-hour
+            // reset, the weekly reset, or the later of the two). A null-reset
+            // limit must not release the provider at the 5-hour boundary
+            // while the weekly window is still full.
+            if let Some(relief) = remains
+                .exhausted_until_from_base(refreshed_at)
+                .or_else(|| remains.exhausted_until())
+                .or_else(|| remains.interval_window_end())
+            {
+                return now < relief;
+            }
+            return false;
         }
-        // A null-reset limit is bounded by the plan window it landed in: when
-        // the last live refresh named a window end, the limit cannot hold the
-        // provider past that end. Use the latest reset of the windows the
-        // refresh actually reports full, not just the 5-hour window.
-        if let Some(limit) = &self.limit {
-            if limit.resets_at.is_none() {
+        match &self.limit {
+            // The limit is the newest evidence (or there is no refresh at
+            // all): it keeps its own bounded grace. An OLDER refresh that
+            // reports a full window EXTENDS the bound to that window's
+            // relief (the API's own verdict outranks the grace fallback); an
+            // older refresh naming no full window SHORTENS the bound to its
+            // 5-hour window end, so a limit cannot outlive the window it
+            // landed in. A refresh whose relief already elapsed extends
+            // nothing: the newer 429 keeps its own grace.
+            Some(limit) if limit.resets_at.is_none() => {
+                let mut bound = limit.observed_at
+                    + chrono::TimeDelta::seconds(DEFAULT_EXHAUSTED_GRACE_SECS as i64);
                 if let (Some(remains), Some(refreshed_at)) = (&self.last_remains, self.refreshed_at)
                 {
+                    // A refresh that strictly PREDATES the limit, or is
+                    // contemporaneous with it (the live fault shape: the
+                    // refresh froze at the same instant the limit was
+                    // observed), still names the window the observation
+                    // landed in: its verdict bounds the limit. Only a NEWER
+                    // refresh decides above, never here.
                     if refreshed_at <= limit.observed_at {
-                        // Refresh is older than the limit, so the limit is newer.
-                        // Bound the limit by the window end(s) the refresh named.
-                        if let Some(reset) = remains.exhausted_until() {
-                            if reset > limit.observed_at {
-                                return now < reset;
+                        if remains.is_exhausted() {
+                            // The refresh's own verdict: a full window holds
+                            // the provider until the relief the API names —
+                            // authoritative even past the grace bound, while
+                            // that relief is still ahead of the observation.
+                            if let Some(relief) = remains
+                                .exhausted_until_from_base(refreshed_at)
+                                .or_else(|| remains.exhausted_until())
+                            {
+                                if relief > limit.observed_at {
+                                    bound = bound.max(relief);
+                                }
                             }
-                        } else if let Some(end) = remains.interval_window_end() {
-                            if end > limit.observed_at {
-                                return now < end;
+                        }
+                        // The 5-hour window the observation landed in ends
+                        // here. When the refresh names NO full window beyond
+                        // the 5-hour one, a null-reset limit cannot outlive
+                        // it (the window-end anchor); a full weekly window
+                        // keeps its own later relief above.
+                        if !remains.weekly_exhausted() {
+                            if let Some(end) = remains.interval_window_end() {
+                                if end > limit.observed_at {
+                                    bound = bound.min(end);
+                                }
                             }
                         }
                     }
                 }
-            }
-        }
-        // Anchor the relief to the time the window was LAST SEEN full
-        // (the refresh time) plus the window's remaining time: the
-        // honest answer to "how long is the wall up" is "until that
-        // window rolls over from when we last saw it full". Without a
-        // refresh time there is no anchor, and the limit/grace logic
-        // below decides.
-        if let (Some(remains), Some(base)) = (&self.last_remains, self.refreshed_at) {
-            if let Some(relief) = remains.exhausted_until_from(base) {
-                if now < relief {
-                    return true;
-                }
-                // The anchored window rolled over: the evidence that held
-                // this provider is spent. A null-reset limit must not
-                // resurrect past it (the fault shape: a limit older than the
-                // window it landed in, re-read as exhausted hours later).
-                // Only suppress the limit if the refresh postdates it.
-                if let Some(limit) = &self.limit {
-                    if limit.resets_at.is_none() && base > limit.observed_at {
-                        return false;
-                    }
-                }
-            }
-        }
-        match &self.limit {
-            // A null-reset limit expires at its bounded horizon: the fixed
-            // grace period after the observation (the window-end anchor above
-            // already decided when the last refresh named one).
-            Some(limit) if limit.resets_at.is_none() => {
-                now < limit.observed_at
-                    + chrono::TimeDelta::seconds(DEFAULT_EXHAUSTED_GRACE_SECS as i64)
+                now < bound
             }
             _ => false,
         }
@@ -467,9 +504,10 @@ pub fn is_minimax_provider_id(id: &str) -> bool {
 ///
 /// The M Plan (Token Plan) quota is per SUBSCRIPTION, not per provider entry.
 /// The core store does not know subscription identity (base_url/auth), so it
-/// must not assume two different MiniMax provider ids share a plan. Propagation
-/// across providers is handled by the CLI layer where config is available.
-/// Therefore, the core only considers a provider to share a plan with itself.
+/// must not assume two different MiniMax provider ids share a plan: only the
+/// queried provider itself shares its plan with itself. Propagation across
+/// providers is handled by the CLI layer (where the configured identity is
+/// known) by applying the refresh to each shared-identity provider id.
 pub fn shares_plan_with(id: &str, refreshed: &str) -> bool {
     id == refreshed && is_minimax_provider_id(id)
 }
@@ -500,52 +538,32 @@ impl QuotaState {
         state.last_remains = Some(remains);
         state.refreshed_at = Some(now);
         // A usable refresh is the provider's own evidence that the plan has
-        // headroom: drop stale limit events for EVERY MiniMax provider on the
-        // same plan, not only the one that was refreshed. Without this, a
-        // sibling whose own refresh stalled (the 2026-12-07 fault:
-        // `minimax-flash`'s `refreshed_at` froze at 04:06Z while
-        // `minimax-m3` kept refreshing) keeps a limit that no live evidence
-        // supports.
+        // headroom: drop stale null-reset limit events it postdates. Without
+        // this, a stale limit keeps reading "exhausted" although the live API
+        // reports headroom. Propagation across providers is deliberately NOT
+        // done here: the core store does not know subscription identity, so a
+        // caller that knows which providers share a plan (the CLI, from the
+        // configured base_url/credential) applies the refresh to those ids
+        // explicitly; this method only ever touches the queried provider.
         if usable {
-            self.clear_stale_limits_for_plan(id);
+            self.clear_postdated_null_reset_limits(id, now);
         }
     }
 
-    /// Drop limit events that no live evidence supports for every MiniMax
-    /// provider sharing `refreshed`'s plan.
+    /// Drop the null-reset limit events on `id` that `refreshed_at` postdates.
     ///
     /// Only `resets_at: None` limits are dropped: an explicit reset is a
     /// machine-observed window boundary and stays authoritative (it expires
-    /// on its own). A usable refresh cannot lift a provider whose window the
-    /// API itself reports full, so exhausted refreshes never clear anything.
-    fn clear_stale_limits_for_plan(&mut self, refreshed: &str) {
-        // Snapshot the ids first: `providers` is borrowed immutably to pick
-        // the candidates and mutably to clear them, and a mid-loop insert
-        // must not change the set being cleared.
-        let ids = provider_ids(self);
-        // Only clear limits that predate the refresh evidence.
-        let refreshed_at = self.providers.get(refreshed).and_then(|s| s.refreshed_at);
-        for id in ids {
-            if !shares_plan_with(&id, refreshed) {
-                continue;
-            }
-            let state = match self.providers.get(&id) {
-                Some(s) => s,
-                None => continue,
-            };
-            let limit = match state.limit.as_ref() {
-                Some(l) => l,
-                None => continue,
-            };
-            if limit.resets_at.is_some() {
-                continue;
-            }
-            if let Some(refreshed_at) = refreshed_at {
-                if refreshed_at > limit.observed_at {
-                    if let Some(state_mut) = self.providers.get_mut(&id) {
-                        state_mut.limit = None;
-                    }
-                }
+    /// on its own). A limit OBSERVED AFTER the refresh is newer evidence and
+    /// is never cleared by an older refresh.
+    fn clear_postdated_null_reset_limits(&mut self, id: &str, refreshed_at: DateTime<Utc>) {
+        if let Some(state) = self.providers.get_mut(id) {
+            let postdates = state
+                .limit
+                .as_ref()
+                .is_some_and(|l| l.resets_at.is_none() && refreshed_at > l.observed_at);
+            if postdates {
+                state.limit = None;
             }
         }
     }
@@ -685,24 +703,26 @@ pub async fn observe_token_plan_limit(
     // a blocking thread.
     let refreshed = fetch_remains(base_url, auth).await;
 
-    let mut state = load_state(&path);
-    if let Some((remains, at)) = &refreshed {
-        state.record_remains(provider_id, remains.clone(), *at);
-        // The wall just fired, so at least one window is full; when the
-        // endpoint's counters agree, anchor the limit to the machine-observed
-        // reset instead of the grace period.
-        if let Some(reset) = remains.exhausted_until() {
-            let mut limit = TokenPlanLimit::new(provider_id, now);
-            limit.resets_at = Some(reset);
-            state.record_limit(provider_id, limit);
-            let _ = save_state(&path, &state);
-            return state.provider(provider_id).and_then(|p| p.limit.clone());
+    let limit = mutate_state_locked(&path, |state| {
+        if let Some((remains, at)) = &refreshed {
+            state.record_remains(provider_id, remains.clone(), *at);
+            // The wall just fired, so at least one window is full; when the
+            // endpoint's counters agree, anchor the limit to the
+            // machine-observed reset instead of the grace period.
+            if let Some(reset) = remains.exhausted_until() {
+                let mut limit = TokenPlanLimit::new(provider_id, now);
+                limit.resets_at = Some(reset);
+                state.record_limit(provider_id, limit);
+                return state.provider(provider_id).and_then(|p| p.limit.clone());
+            }
         }
-    }
-    let limit = TokenPlanLimit::new(provider_id, now);
-    state.record_limit(provider_id, limit.clone());
-    let _ = save_state(&path, &state);
-    Some(limit)
+        let limit = TokenPlanLimit::new(provider_id, now);
+        state.record_limit(provider_id, limit.clone());
+        Some(limit)
+    })
+    .ok()
+    .flatten();
+    limit
 }
 
 /// Atomically persist the state.
@@ -718,6 +738,55 @@ pub fn save_state(path: &Path, state: &QuotaState) -> anyhow::Result<()> {
     ));
     std::fs::write(&tmp, data).and_then(|_| std::fs::rename(&tmp, path))?;
     Ok(())
+}
+
+/// The advisory lock file guarding the quota store's read-modify-write:
+/// `<state file>.lock` (e.g. `minimax-quota.lock`). Every writer of the
+/// quota state must hold this lock across the whole reload-merge-save, so a
+/// process that fetched a stale snapshot can never overwrite a newer
+/// observation another process recorded in the meantime.
+pub fn state_lock_path(state_path: &Path) -> std::path::PathBuf {
+    state_path.with_extension("lock")
+}
+
+/// Exclusive advisory lock on the quota store's lock file. Returned guard
+/// must be kept alive for the whole read-modify-write critical section (the
+/// lock is released when the file is closed/dropped).
+pub fn lock_state_exclusive(state_path: &Path) -> std::io::Result<std::fs::File> {
+    if let Some(parent) = state_path.parent() {
+        std::fs::create_dir_all(parent).ok();
+    }
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .read(true)
+        .write(true)
+        .open(state_lock_path(state_path))?;
+    fs2::FileExt::lock_exclusive(&file)?;
+    Ok(file)
+}
+
+/// The cross-process read-modify-write transaction for the quota store:
+/// take the advisory lock, RELOAD the freshest on-disk state under it, apply
+/// `f`, and persist before releasing. The fetch/parse of any live evidence
+/// must happen OUTSIDE this closure (network latency must not hold the
+/// lock); the closure only merges observations already in hand onto the
+/// reloaded state. Every quota writer (the 429 observer, the `quota`
+/// refresh) goes through this, so concurrent writers serialize and each one
+/// merges onto whatever the previous holder wrote — a delayed response can
+/// never overwrite a newer 429 or refresh recorded while it was in flight.
+///
+/// Returns the closure's value, or the I/O error. `f`'s mutations are
+/// persisted even when the closure returns `None`.
+pub fn mutate_state_locked<T>(
+    path: &Path,
+    f: impl FnOnce(&mut QuotaState) -> T,
+) -> anyhow::Result<T> {
+    let _guard = lock_state_exclusive(path)?;
+    let mut state = load_state(path);
+    let out = f(&mut state);
+    save_state(path, &state)?;
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -1197,7 +1266,7 @@ mod tests {
         remains.end_time = end;
         remains.remains_time = 10 * 60 * 1000;
         remains.weekly_end_time = end + 86_400_000;
-        remains.weekly_remains_time = 86_400_000;
+        remains.weekly_remains_time = 10 * 60 * 1000 + 86_400_000;
         remains.current_interval_remaining_percent = 0;
         let window_end = remains.interval_window_end().expect("a positive end_time");
         assert!(remains.interval_exhausted() && !remains.weekly_exhausted());
@@ -1363,5 +1432,271 @@ mod tests {
         let s = serde_json::to_string(&state).unwrap();
         let back: QuotaState = serde_json::from_str(&s).unwrap();
         assert_eq!(state, back);
+    }
+
+    /// Finding 1 (weekly-only): when the refresh reports ONLY the weekly
+    /// window full, the provider must stay exhausted until the WEEKLY reset —
+    /// the 5-hour boundary must not release it.
+    #[test]
+    fn weekly_only_full_holds_a_null_reset_limit_past_the_interval_end() {
+        let observed = Utc.with_ymd_and_hms(2026, 12, 7, 4, 6, 19).unwrap();
+        let mut remains = parse_token_plan_remains(RECORDS_REMAINS_BODY)
+            .expect("recorded body parses")
+            .model_remains
+            .pop()
+            .unwrap();
+        // A window containing the observation; the 5h window ends soon, the
+        // weekly window ends a day later. The remaining-time fields mirror
+        // the absolute window ends measured from the refresh instant.
+        let start = observed.timestamp_millis() - 60_000;
+        let end = observed.timestamp_millis() + 10 * 60 * 1000;
+        remains.start_time = start;
+        remains.end_time = end;
+        remains.remains_time = 10 * 60 * 1000;
+        remains.weekly_end_time = end + 86_400_000;
+        remains.weekly_remains_time = 10 * 60 * 1000 + 86_400_000;
+        // Only the weekly window is full.
+        remains.current_interval_remaining_percent = 70;
+        remains.current_weekly_remaining_percent = 0;
+        assert!(!remains.interval_exhausted() && remains.weekly_exhausted());
+
+        let mut state = QuotaState::default();
+        state.record_remains("minimax-flash", remains, observed);
+        state.record_limit(
+            "minimax-flash",
+            TokenPlanLimit::new("minimax-flash", observed),
+        );
+
+        let interval_end = end_utc(end);
+        let weekly_reset = end_utc(end + 86_400_000);
+        let s = state.provider("minimax-flash").unwrap();
+        assert!(
+            s.is_exhausted_at(interval_end),
+            "weekly-only full: the 5-hour boundary must NOT release the provider"
+        );
+        assert!(
+            s.is_exhausted_at(weekly_reset - chrono::Duration::seconds(1)),
+            "weekly-only full: held until the weekly reset"
+        );
+        assert!(
+            !s.is_exhausted_at(weekly_reset),
+            "the weekly reset lifts the provider"
+        );
+    }
+
+    /// Finding 1 (both windows full): the relief is the LATER of the two
+    /// resets — the 5-hour boundary alone must not release the provider.
+    #[test]
+    fn both_windows_full_holds_until_the_later_reset() {
+        let observed = Utc.with_ymd_and_hms(2026, 12, 7, 4, 6, 19).unwrap();
+        let mut remains = parse_token_plan_remains(RECORDS_REMAINS_BODY)
+            .expect("recorded body parses")
+            .model_remains
+            .pop()
+            .unwrap();
+        let start = observed.timestamp_millis() - 60_000;
+        let end = observed.timestamp_millis() + 10 * 60 * 1000;
+        remains.start_time = start;
+        remains.end_time = end;
+        remains.remains_time = 10 * 60 * 1000;
+        remains.weekly_end_time = end + 86_400_000;
+        remains.weekly_remains_time = 10 * 60 * 1000 + 86_400_000;
+        remains.current_interval_remaining_percent = 0;
+        remains.current_weekly_remaining_percent = 0;
+        assert!(remains.interval_exhausted() && remains.weekly_exhausted());
+
+        let mut state = QuotaState::default();
+        state.record_remains("minimax-flash", remains, observed);
+        state.record_limit(
+            "minimax-flash",
+            TokenPlanLimit::new("minimax-flash", observed),
+        );
+
+        let interval_end = end_utc(end);
+        let weekly_reset = end_utc(end + 86_400_000);
+        let s = state.provider("minimax-flash").unwrap();
+        assert!(
+            s.is_exhausted_at(interval_end),
+            "both full: the 5-hour boundary must NOT release the provider"
+        );
+        assert!(
+            !s.is_exhausted_at(weekly_reset),
+            "both full: the later (weekly) reset releases the provider"
+        );
+    }
+
+    /// Finding 2 (order A): a null-reset 429 recorded AFTER an older usable
+    /// refresh is the newest evidence — it keeps its own grace period and is
+    /// not ignored by the stale usable refresh.
+    #[test]
+    fn a_newer_429_after_expired_evidence_keeps_its_own_grace() {
+        let refreshed = Utc.with_ymd_and_hms(2026, 12, 7, 4, 0, 0).unwrap();
+        let observed = refreshed + chrono::Duration::hours(1);
+        let mut state = QuotaState::default();
+        // A usable refresh first ...
+        let remains = parse_token_plan_remains(RECORDS_REMAINS_BODY)
+            .expect("recorded body parses")
+            .model_remains
+            .pop()
+            .unwrap();
+        state.record_remains("minimax-flash", remains, refreshed);
+        assert!(
+            !state
+                .provider("minimax-flash")
+                .unwrap()
+                .is_exhausted_at(refreshed),
+            "usable refresh: routable"
+        );
+        // ... then a 429 lands an hour later.
+        state.record_limit(
+            "minimax-flash",
+            TokenPlanLimit::new("minimax-flash", observed),
+        );
+        let s = state.provider("minimax-flash").unwrap();
+        assert!(
+            s.is_exhausted_at(observed),
+            "a newer 429 must not be ignored by the older usable refresh"
+        );
+        assert!(
+            s.is_exhausted_at(
+                observed + chrono::Duration::seconds(DEFAULT_EXHAUSTED_GRACE_SECS as i64 - 1)
+            ),
+            "the newer 429 keeps its grace period"
+        );
+        assert!(
+            !s.is_exhausted_at(
+                observed + chrono::Duration::seconds(DEFAULT_EXHAUSTED_GRACE_SECS as i64)
+            ),
+            "and expires at the grace bound"
+        );
+    }
+
+    /// Finding 2 (order B): an older null-reset 429 does not outlive a newer
+    /// usable refresh — the refresh clears it.
+    #[test]
+    fn a_older_429_is_cleared_by_a_newer_usable_refresh() {
+        let observed = Utc.with_ymd_and_hms(2026, 12, 7, 4, 6, 19).unwrap();
+        let refreshed = observed + chrono::Duration::hours(2);
+        let mut state = QuotaState::default();
+        state.record_limit(
+            "minimax-flash",
+            TokenPlanLimit::new("minimax-flash", observed),
+        );
+        assert!(state
+            .provider("minimax-flash")
+            .unwrap()
+            .is_exhausted_at(observed));
+        let remains = parse_token_plan_remains(RECORDS_REMAINS_BODY)
+            .expect("recorded body parses")
+            .model_remains
+            .pop()
+            .unwrap();
+        state.record_remains("minimax-flash", remains, refreshed);
+        assert!(
+            state.provider("minimax-flash").unwrap().limit.is_none(),
+            "a newer usable refresh clears the older null-reset limit"
+        );
+        assert!(
+            !state
+                .provider("minimax-flash")
+                .unwrap()
+                .is_exhausted_at(refreshed),
+            "the provider is routable again"
+        );
+    }
+
+    /// Finding 2 (rollover): a 429 recorded AFTER a prior full window's
+    /// relief has already elapsed is not suppressed by that window — it
+    /// keeps its own grace.
+    #[test]
+    fn a_429_after_a_prior_full_window_rollover_is_not_suppressed() {
+        let observed = Utc.with_ymd_and_hms(2026, 12, 7, 4, 6, 19).unwrap();
+        let mut remains = parse_token_plan_remains(RECORDS_REMAINS_BODY)
+            .expect("recorded body parses")
+            .model_remains
+            .pop()
+            .unwrap();
+        // The prior window: ends 10 minutes after the refresh, full.
+        let start = observed.timestamp_millis() - 60_000;
+        let end = observed.timestamp_millis() + 10 * 60 * 1000;
+        remains.start_time = start;
+        remains.end_time = end;
+        remains.remains_time = 10 * 60 * 1000;
+        remains.weekly_end_time = end + 86_400_000;
+        remains.weekly_remains_time = 10 * 60 * 1000 + 86_400_000;
+        remains.current_interval_remaining_percent = 0;
+        remains.current_weekly_remaining_percent = 70;
+        let mut state = QuotaState::default();
+        state.record_remains("minimax-flash", remains, observed);
+        // The prior full window rolls over and relieves.
+        let rolled = end_utc(end) + chrono::Duration::seconds(1);
+        assert!(
+            !state
+                .provider("minimax-flash")
+                .unwrap()
+                .is_exhausted_at(rolled),
+            "the prior window's rollover relieves the provider"
+        );
+        // A NEW 429 lands after the rollover: it must keep its own grace.
+        let later = rolled + chrono::Duration::minutes(5);
+        state.record_limit("minimax-flash", TokenPlanLimit::new("minimax-flash", later));
+        assert!(
+            state
+                .provider("minimax-flash")
+                .unwrap()
+                .is_exhausted_at(later),
+            "a 429 after a prior window rollover is not suppressed"
+        );
+        assert!(
+            !state.provider("minimax-flash").unwrap().is_exhausted_at(
+                later + chrono::Duration::seconds(DEFAULT_EXHAUSTED_GRACE_SECS as i64)
+            ),
+            "the newer 429 expires at its own grace bound"
+        );
+    }
+
+    /// Finding 4: the locked read-modify-write transaction merges a refresh
+    /// and a 429 write in observation-time order, so neither overwrites the
+    /// other's evidence.
+    #[test]
+    fn interleaved_refresh_and_429_writes_keep_the_newer_evidence() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("minimax-quota.json");
+        let observed = Utc.with_ymd_and_hms(2026, 12, 7, 4, 6, 19).unwrap();
+
+        // Writer A holds a usable refresh fetched at `observed`.
+        let remains = parse_token_plan_remains(RECORDS_REMAINS_BODY)
+            .expect("recorded body parses")
+            .model_remains
+            .pop()
+            .unwrap();
+        // Writer B records a 429 observed LATER, through the same locked
+        // transaction (as `observe_token_plan_limit` does).
+        let later = observed + chrono::Duration::minutes(30);
+        mutate_state_locked(&path, |state| {
+            state.record_limit("minimax-flash", TokenPlanLimit::new("minimax-flash", later));
+        })
+        .unwrap();
+
+        // Writer A's delayed refresh lands under the lock; its snapshot is
+        // older than B's 429, so the merge must keep the 429 as the newest
+        // evidence (the refresh is recorded, but the limit survives).
+        mutate_state_locked(&path, |state| {
+            state.record_remains("minimax-flash", remains, observed);
+        })
+        .unwrap();
+
+        let state = load_state(&path);
+        let s = state.provider("minimax-flash").unwrap();
+        assert_eq!(s.refreshed_at, Some(observed), "the refresh is recorded");
+        assert_eq!(
+            s.limit.as_ref().map(|l| l.observed_at),
+            Some(later),
+            "the newer 429 must survive the delayed older refresh"
+        );
+        assert!(
+            s.is_exhausted_at(later),
+            "routing still skips the provider for the newer 429"
+        );
     }
 }
