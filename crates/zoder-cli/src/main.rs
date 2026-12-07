@@ -19784,19 +19784,20 @@ async fn cmd_quota(provider: &str, local: bool, json: bool) -> anyhow::Result<()
                 );
             }
         };
-        if let Ok(file) = std::fs::OpenOptions::new().create(true).read(true).write(true).open(&lock_path) {
+        let lock_acquired = if let Ok(file) = std::fs::OpenOptions::new().create(true).read(true).write(true).open(&lock_path) {
             match fs2::FileExt::lock_exclusive(&file) {
                 Ok(_lock) => {
                     // Load state strictly after acquiring the lock to avoid stale snapshots.
                     let mut state = zoder_core::minimax::load_state(&path);
                     apply_update(&mut state);
+                    true
                 }
                 Err(e) => {
                     crate::oplog!(
                         "zoder",
                         "zoder: warning: could not acquire quota lock: {e}"
                     );
-                    // Do not proceed without the lock to avoid lost updates.
+                    false
                 }
             }
         } else {
@@ -19804,7 +19805,12 @@ async fn cmd_quota(provider: &str, local: bool, json: bool) -> anyhow::Result<()
                 "zoder",
                 "zoder: warning: could not open quota lock file"
             );
-            // Do not proceed without a lock to avoid lost updates.
+            false
+        };
+        if !lock_acquired {
+            // Fallback to best-effort unprotected update to avoid discarding the API refresh.
+            let mut state = zoder_core::minimax::load_state(&path);
+            apply_update(&mut state);
         }
     }
     let persisted = zoder_core::minimax::default_state_path()
