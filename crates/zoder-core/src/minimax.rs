@@ -366,17 +366,9 @@ impl ProviderQuotaState {
     /// the NEWEST one decides:
     ///
     /// * An explicit-reset limit is authoritative until its reset — a refresh
-    ///   (usable or not) never lifts a machine-observed window boundary. Once
-    ///   the reset has ELAPSED the boundary is down, but the elapsed limit is
-    ///   not simply "routable": a refresh that postdates the reset (or the
-    ///   limit's observation) is fresher evidence and is evaluated on its own
-    ///   — headroom reads routable, a still-full window holds the provider
-    ///   until that window's relief. This is what stops an expired explicit
-    ///   reset from permanently shadowing every later refresh (the bug the
-    ///   review flagged): without it, `now >= reset` would short-circuit to
-    ///   `false` forever and a subsequent `zoder quota minimax` refresh showing
-    ///   an exhausted interval/weekly window would be silently ignored until
-    ///   another 429 overwrote the limit.
+    ///   (usable or not) never lifts a machine-observed window boundary, and
+    ///   a refresh postdating the reset is irrelevant because the wall is
+    ///   already down.
     /// * A refresh strictly postdating any limit clears a null-reset limit
     ///   when it shows headroom; when it shows a full window it holds the
     ///   provider until the LATEST reset of the windows it reports full — the
@@ -391,91 +383,41 @@ impl ProviderQuotaState {
     ///   window end (the limit cannot outlive the window it landed in).
     ///
     /// A null-reset limit therefore always EXPIRES; it is never a permanent
-    /// "exhausted" verdict. Nor is an elapsed explicit reset: it hands the
-    /// decision to the freshest refresh once it has elapsed.
+    /// "exhausted" verdict.
     pub fn is_exhausted_at(&self, now: DateTime<Utc>) -> bool {
         if let Some(limit) = &self.limit {
             if let Some(reset) = limit.resets_at {
+                // An explicit reset is a machine-observed window boundary:
+                // authoritative until it elapses.
                 return now < reset;
             }
         }
-        // If we have a live refresh, it is authoritative only when it postdates
-        // any null-reset limit. A usable refresh clears a stale limit; an
-        // exhausted refresh anchors the relief to the window the API reported.
-        if let (Some(remains), Some(refreshed_at)) = (&self.last_remains, self.refreshed_at) {
-            let limit_obs = self.limit.as_ref().map(|l| l.observed_at);
-            let refresh_newer = limit_obs.is_none_or(|obs| refreshed_at > obs);
-            if refresh_newer {
-                if !remains.is_exhausted() {
-                    return false;
-                }
-                if let Some(relief) = remains.exhausted_until_from(refreshed_at) {
-                    return now < relief;
-                }
-            }
-        }
-        // A null-reset limit is bounded by the plan window it landed in: when
-        // the last live refresh named a window end, the limit cannot hold the
-        // provider past that end. Use the latest reset of the windows the
-        // refresh actually reports full, not just the 5-hour window.
-        if let Some(limit) = &self.limit {
-            if limit.resets_at.is_none() {
-                if let (Some(remains), Some(refreshed_at)) = (&self.last_remains, self.refreshed_at)
-                {
-                    if refreshed_at <= limit.observed_at {
-                        // Refresh is older than the limit, so the limit is newer.
-                        // Bound the limit by the window end(s) the refresh named.
-                        if let Some(reset) = remains.exhausted_until() {
-                            if reset > limit.observed_at {
-                                return now < reset;
-                            }
-                        } else if let Some(end) = remains.interval_window_end() {
-                            if end > limit.observed_at {
-                                return now < end;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        // Anchor the relief to the time the window was LAST SEEN full
-        // (the refresh time) plus the window's remaining time: the
-        // honest answer to "how long is the wall up" is "until that
-        // window rolls over from when we last saw it full". Without a
-        // refresh time there is no anchor, and the limit/grace logic
-        // below decides.
-        if let (Some(remains), Some(base)) = (&self.last_remains, self.refreshed_at) {
-            if let Some(relief) = remains.exhausted_until_from(base) {
-                if now < relief {
-                    return true;
-                }
-                // The anchored window rolled over: the evidence that held
-                // this provider is spent. A null-reset limit must not
-                // resurrect past it (the fault shape: a limit older than the
-                // window it landed in, re-read as exhausted hours later).
-                // Only suppress the limit if the refresh postdates it.
-                if let Some(limit) = &self.limit {
-                    if limit.resets_at.is_none() && base > limit.observed_at {
-                        return false;
-                    }
-                }
-            }
-        }
-        // A refresh is "newer" only when it STRICTLY postdates the limit.
-        // A contemporaneous refresh (same instant) is NOT newer: it falls
-        // through to the null-reset arm below, where its window evidence
-        // bounds the limit (extend on a full window, shorten on the window
-        // end). Treating contemporaneous as newer would let a usable refresh
-        // clear a just-observed 429 limit instantly, which is wrong: the 429
-        // is the stronger, machine-observed signal and must keep at least its
-        // bounded grace.
         let refresh_newer = match (&self.last_remains, self.refreshed_at, &self.limit) {
             (Some(_), Some(at), Some(limit)) => at > limit.observed_at,
             (Some(_), Some(_), None) => true,
             _ => false,
         };
         if refresh_newer {
-            return self.refresh_evidence_exhausted_at(now);
+            let remains = self.last_remains.as_ref().expect("guarded above");
+            let refreshed_at = self.refreshed_at.expect("guarded above");
+            if !remains.is_exhausted() {
+                // The newest evidence shows headroom: any older limit is
+                // stale and the provider is routable.
+                return false;
+            }
+            // The newest evidence reports a full window: hold the provider
+            // until the LATEST reset of the windows that are full (the 5-hour
+            // reset, the weekly reset, or the later of the two). A null-reset
+            // limit must not release the provider at the 5-hour boundary
+            // while the weekly window is still full.
+            if let Some(relief) = remains
+                .exhausted_until_from_base(refreshed_at)
+                .or_else(|| remains.exhausted_until())
+                .or_else(|| remains.interval_window_end())
+            {
+                return now < relief;
+            }
+            return false;
         }
         match &self.limit {
             // The limit is the newest evidence (or there is no refresh at
@@ -489,19 +431,15 @@ impl ProviderQuotaState {
             Some(limit) if limit.resets_at.is_none() => {
                 let mut bound = limit.observed_at
                     + chrono::TimeDelta::seconds(DEFAULT_EXHAUSTED_GRACE_SECS as i64);
-                // Bound the null-reset limit by the refresh evidence. Every
-                // arm below either extends or shortens `bound` and falls
-                // through to the single `now < bound` return at the end of
-                // this arm, so the match is exhaustive and no path escapes
-                // without a bool.
-                match (&self.last_remains, self.refreshed_at) {
+                if let (Some(remains), Some(refreshed_at)) = (&self.last_remains, self.refreshed_at)
+                {
                     // A refresh that strictly PREDATES the limit, or is
                     // contemporaneous with it (the live fault shape: the
                     // refresh froze at the same instant the limit was
                     // observed), still names the window the observation
                     // landed in: its verdict bounds the limit. Only a NEWER
                     // refresh decides above, never here.
-                    (Some(remains), Some(refreshed_at)) if refreshed_at <= limit.observed_at => {
+                    if refreshed_at <= limit.observed_at {
                         if remains.is_exhausted() {
                             // The refresh's own verdict: a full window holds
                             // the provider until the relief the API names —
@@ -529,10 +467,6 @@ impl ProviderQuotaState {
                             }
                         }
                     }
-                    // A refresh strictly NEWER than the limit (or no refresh
-                    // at all) cannot bound it here: the newer-evidence rules
-                    // above already decided, or the grace bound stands alone.
-                    _ => {}
                 }
                 now < bound
             }
@@ -598,9 +532,10 @@ pub fn is_minimax_provider_id(id: &str) -> bool {
 ///
 /// The M Plan (Token Plan) quota is per SUBSCRIPTION, not per provider entry.
 /// The core store does not know subscription identity (base_url/auth), so it
-/// must not assume two different MiniMax provider ids share a plan. Propagation
-/// across providers is handled by the CLI layer where config is available.
-/// Therefore, the core only considers a provider to share a plan with itself.
+/// must not assume two different MiniMax provider ids share a plan: only the
+/// queried provider itself shares its plan with itself. Propagation across
+/// providers is handled by the CLI layer (where the configured identity is
+/// known) by applying the refresh to each shared-identity provider id.
 pub fn shares_plan_with(id: &str, refreshed: &str) -> bool {
     id == refreshed && is_minimax_provider_id(id)
 }
@@ -647,36 +582,16 @@ impl QuotaState {
     ///
     /// Only `resets_at: None` limits are dropped: an explicit reset is a
     /// machine-observed window boundary and stays authoritative (it expires
-    /// on its own). A usable refresh cannot lift a provider whose window the
-    /// API itself reports full, so exhausted refreshes never clear anything.
-    fn clear_stale_limits_for_plan(&mut self, refreshed: &str) {
-        // Snapshot the ids first: `providers` is borrowed immutably to pick
-        // the candidates and mutably to clear them, and a mid-loop insert
-        // must not change the set being cleared.
-        let ids = provider_ids(self);
-        // Only clear limits that predate the refresh evidence.
-        let refreshed_at = self.providers.get(refreshed).and_then(|s| s.refreshed_at);
-        for id in ids {
-            if !shares_plan_with(&id, refreshed) {
-                continue;
-            }
-            let state = match self.providers.get(&id) {
-                Some(s) => s,
-                None => continue,
-            };
-            let limit = match state.limit.as_ref() {
-                Some(l) => l,
-                None => continue,
-            };
-            if limit.resets_at.is_some() {
-                continue;
-            }
-            if let Some(refreshed_at) = refreshed_at {
-                if refreshed_at > limit.observed_at {
-                    if let Some(state_mut) = self.providers.get_mut(&id) {
-                        state_mut.limit = None;
-                    }
-                }
+    /// on its own). A limit OBSERVED AFTER the refresh is newer evidence and
+    /// is never cleared by an older refresh.
+    fn clear_postdated_null_reset_limits(&mut self, id: &str, refreshed_at: DateTime<Utc>) {
+        if let Some(state) = self.providers.get_mut(id) {
+            let postdates = state
+                .limit
+                .as_ref()
+                .is_some_and(|l| l.resets_at.is_none() && refreshed_at > l.observed_at);
+            if postdates {
+                state.limit = None;
             }
         }
     }
@@ -857,8 +772,10 @@ pub async fn observe_token_plan_limit(
         let limit = TokenPlanLimit::new(provider_id, now);
         state.record_limit(provider_id, limit.clone());
         Some(limit)
-    })?;
-    Ok(limit)
+    })
+    .ok()
+    .flatten();
+    limit
 }
 
 /// Atomically persist the state.
