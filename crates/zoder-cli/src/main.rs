@@ -19800,9 +19800,11 @@ async fn cmd_quota(provider: &str, local: bool, json: bool) -> anyhow::Result<()
                 }
             }
         } else {
-            // Fallback without lock if we cannot open lock file
-            let mut state = zoder_core::minimax::load_state(&path);
-            apply_update(&mut state);
+            crate::oplog!(
+                "zoder",
+                "zoder: warning: could not open quota lock file"
+            );
+            // Do not proceed without a lock to avoid lost updates.
         }
     }
     let persisted = zoder_core::minimax::default_state_path()
