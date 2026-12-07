@@ -26624,10 +26624,10 @@ uri = "{uri}/m3/v1"
         // backing check fail.
         let routing = crate::RoutingContext::load(&eng.cfg).unwrap();
         let routed = routing.real_provider_for_model(&eng.cfg, "minimax-flash/reviewer");
-        assert_ne!(
+        assert_eq!(
             routed.map(|p| p.id.as_str()),
-            Some("minimax-flash"),
-            "the quota-exhausted pool member must not be the routed provider"
+            Some("minimax-m3"),
+            "the quota-aware router must fall through to the sibling provider"
         );
 
         // The allowlist filter before the pool block legitimately uses the

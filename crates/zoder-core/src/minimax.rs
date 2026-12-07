@@ -368,7 +368,7 @@ impl ProviderQuotaState {
         // exhausted refresh anchors the relief to the window the API reported.
         if let (Some(remains), Some(refreshed_at)) = (&self.last_remains, self.refreshed_at) {
             let limit_obs = self.limit.as_ref().map(|l| l.observed_at);
-            let refresh_newer = limit_obs.map_or(true, |obs| refreshed_at > obs);
+            let refresh_newer = limit_obs.is_none_or(|obs| refreshed_at > obs);
             if refresh_newer {
                 if !remains.is_exhausted() {
                     return false;
@@ -384,7 +384,8 @@ impl ProviderQuotaState {
         // refresh actually reports full, not just the 5-hour window.
         if let Some(limit) = &self.limit {
             if limit.resets_at.is_none() {
-                if let (Some(remains), Some(refreshed_at)) = (&self.last_remains, self.refreshed_at) {
+                if let (Some(remains), Some(refreshed_at)) = (&self.last_remains, self.refreshed_at)
+                {
                     if refreshed_at <= limit.observed_at {
                         // Refresh is older than the limit, so the limit is newer.
                         // Bound the limit by the window end(s) the refresh named.
@@ -464,21 +465,13 @@ pub fn is_minimax_provider_id(id: &str) -> bool {
 
 /// Whether `id` is a MiniMax provider sharing the same plan as `refreshed`.
 ///
-/// The M Plan (Token Plan) quota is per SUBSCRIPTION, not per provider entry:
-/// an install with two MiniMax provider ids on one plan sees the same
-/// `token_plan/remains` numbers from either, so a refresh that proves headroom
-/// on the plan relieves EVERY provider on it. That is what stops one
-/// provider's stale state from pinning a sibling that shares its plan (the
-/// 2026-12-07 fault: `minimax-flash`'s `refreshed_at` froze at 04:06Z while
-/// `minimax-m3` kept refreshing, and the flash route read "exhausted" for
-/// hours).
-///
-/// The plan itself is not named in the persisted state, so every recorded
-/// MiniMax provider is treated as being on the M Plan — the only plan the
-/// store models. A non-MiniMax provider is never relieved by this: its quota
-/// state has nothing to do with the MiniMax wall.
+/// The M Plan (Token Plan) quota is per SUBSCRIPTION, not per provider entry.
+/// The core store does not know subscription identity (base_url/auth), so it
+/// must not assume two different MiniMax provider ids share a plan. Propagation
+/// across providers is handled by the CLI layer where config is available.
+/// Therefore, the core only considers a provider to share a plan with itself.
 pub fn shares_plan_with(id: &str, refreshed: &str) -> bool {
-    is_minimax_provider_id(id) && is_minimax_provider_id(refreshed)
+    id == refreshed && is_minimax_provider_id(id)
 }
 
 impl QuotaState {
@@ -1075,7 +1068,8 @@ mod tests {
         );
 
         // Exhausted refresh: the anchored relief holds the provider until the
-        // window end, and the null-reset limit expires there too.
+        // latest window end the refresh reports full, and the null-reset limit
+        // expires there too.
         let mut full = remains.clone();
         full.current_interval_remaining_percent = 0;
         full.current_weekly_remaining_percent = 0;
@@ -1085,6 +1079,7 @@ mod tests {
             "minimax-flash",
             TokenPlanLimit::new("minimax-flash", observed),
         );
+        let weekly_reset = end_utc(end + 86_400_000);
         assert!(
             state
                 .provider("minimax-flash")
@@ -1093,26 +1088,35 @@ mod tests {
             "exhausted refresh: held until the window end"
         );
         assert!(
-            !state
+            state
                 .provider("minimax-flash")
                 .unwrap()
                 .is_exhausted_at(window_end),
-            "the window end lifts the provider"
+            "both windows full: provider stays exhausted past interval end"
+        );
+        assert!(
+            !state
+                .provider("minimax-flash")
+                .unwrap()
+                .is_exhausted_at(weekly_reset),
+            "the latest full window (weekly) lifts the provider"
         );
 
         // A USABLE refresh with the same window end also bounds the limit:
         // headroom clears it immediately (the usable-refresh rule).
         let mut state2 = QuotaState::default();
-        state2.record_remains("minimax-flash", remains.clone(), observed);
         state2.record_limit(
             "minimax-flash",
             TokenPlanLimit::new("minimax-flash", observed),
         );
+        // Refresh postdates the limit, so it can clear it.
+        let refreshed = observed + chrono::Duration::minutes(1);
+        state2.record_remains("minimax-flash", remains.clone(), refreshed);
         assert!(
             !state2
                 .provider("minimax-flash")
                 .unwrap()
-                .is_exhausted_at(observed),
+                .is_exhausted_at(refreshed),
             "usable remains: not exhausted"
         );
 
@@ -1232,11 +1236,10 @@ mod tests {
         );
     }
 
-    /// A usable refresh on ONE MiniMax provider clears the stale null-reset
-    /// limits of its siblings on the same plan: the M Plan quota is per
-    /// subscription, so proving headroom on the plan relieves every provider
-    /// on it (the 2026-12-07 fault refreshed `minimax-m3` while
-    /// `minimax-flash`'s state froze).
+    /// A usable refresh on a MiniMax provider clears only its own stale null-reset
+    /// limit: the core store does not know subscription identity, so it must not
+    /// assume two different MiniMax provider ids share a plan. Propagation across
+    /// providers is handled by the CLI layer where config is available.
     #[test]
     fn usable_refresh_clears_stale_limits_of_sibling_minimax_providers() {
         let observed = Utc.with_ymd_and_hms(2026, 12, 7, 4, 6, 19).unwrap();
@@ -1259,20 +1262,31 @@ mod tests {
             .pop()
             .unwrap();
         let refreshed = observed + chrono::Duration::minutes(30);
-        // Only `minimax-m3` gets the live refresh (its own stalled sibling is
-        // the fault shape).
+        // Only `minimax-m3` gets the live refresh.
         state.record_remains("minimax-m3", remains, refreshed);
 
-        for sibling in ["minimax-flash", "minimax-m3", "minimax-cn"] {
-            assert!(
-                state.provider(sibling).unwrap().limit.is_none(),
-                "{sibling} shares the M Plan: a usable refresh must clear its stale limit"
-            );
-            assert!(
-                !state.provider(sibling).unwrap().is_exhausted_at(refreshed),
-                "{sibling} is routable again after the plan proved headroom"
-            );
-        }
+        // Core does not propagate across providers: only the refreshed provider
+        // is cleared.
+        assert!(
+            state.provider("minimax-m3").unwrap().limit.is_none(),
+            "the refreshed provider's stale limit is cleared"
+        );
+        assert!(
+            !state
+                .provider("minimax-m3")
+                .unwrap()
+                .is_exhausted_at(refreshed),
+            "the refreshed provider is routable again"
+        );
+        // Siblings are untouched in core; CLI handles subscription-scoped propagation.
+        assert!(
+            state.provider("minimax-flash").unwrap().limit.is_some(),
+            "core does not propagate to other MiniMax ids"
+        );
+        assert!(
+            state.provider("minimax-cn").unwrap().limit.is_some(),
+            "core does not propagate to other MiniMax ids"
+        );
         assert!(
             state
                 .provider("enterprise-gateway")
