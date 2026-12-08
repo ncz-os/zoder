@@ -672,7 +672,17 @@ impl HealthStore {
     /// a stale half-written temp that a later reader could pick up.
     fn write_atomic(path: &Path, store: &HealthStore) -> anyhow::Result<()> {
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).ok();
+            if !parent.as_os_str().is_empty() {
+                // A missing parent dir is created here; a mkdir failure is
+                // reported with the directory named (never swallowed into a
+                // bare ENOENT from the temp write below).
+                std::fs::create_dir_all(parent).map_err(|e| {
+                    anyhow::anyhow!(
+                        "failed to create health store parent dir {}: {e}",
+                        parent.display()
+                    )
+                })?;
+            }
         }
         let data = serde_json::to_string_pretty(store)?;
         let nonce = SAVE_NONCE.fetch_add(1, Ordering::Relaxed);
@@ -714,7 +724,17 @@ impl HealthStore {
     /// used, mirroring `load`); lock-acquire and save failures propagate.
     pub fn mutate_locked(path: &Path, f: impl FnOnce(&mut HealthStore)) -> std::io::Result<()> {
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).ok();
+            if !parent.as_os_str().is_empty() {
+                // A missing parent dir is created here; a mkdir failure is
+                // reported with the directory named so a caller never sees a
+                // bare ENOENT from the lockfile create below.
+                std::fs::create_dir_all(parent).map_err(|e| {
+                    std::io::Error::other(format!(
+                        "failed to create health store parent dir {}: {e}",
+                        parent.display()
+                    ))
+                })?;
+            }
         }
         let lock_path = path.with_extension("lock");
         // Acquire the lockfile (RAII: released on Drop, incl. panic / early
@@ -1735,6 +1755,85 @@ mod tests {
         .unwrap();
         let reloaded = HealthStore::load(&path);
         assert_eq!(reloaded.models.get("fresh").map(|h| h.calls), Some(1));
+    }
+
+    /// A store whose parent directory does not exist yet must be created by
+    /// the persistence layer, not fail with a bare ENOENT. This is the
+    /// missing-health-dir leg of the reviewer fix: a fresh `ZODER_HOME`
+    /// (or any health path under a not-yet-created dir) must persist the
+    /// first routing-health write instead of reporting "No such file or
+    /// directory (os error 2)". Both the locked (`mutate_locked`) and the
+    /// plain (`save`) write paths create the parent.
+    #[test]
+    fn persistence_creates_a_missing_parent_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("not-yet-here").join("health.json");
+        assert!(!path.parent().unwrap().exists());
+
+        HealthStore::mutate_locked(&path, |h| {
+            h.record_failure("m1", "boom");
+        })
+        .expect("mutate_locked must create the missing parent dir");
+        let reloaded = HealthStore::load(&path);
+        assert_eq!(
+            reloaded.models.get("m1").map(|h| h.failures),
+            Some(1),
+            "the locked write must round-trip through the created dir"
+        );
+
+        // The plain save path (used for policy-violation reconciliation)
+        // creates the parent too.
+        let other = dir.path().join("also-missing").join("health.json");
+        let mut store = HealthStore::load(&other);
+        store.record_failure("m2", "boom");
+        store
+            .save()
+            .expect("save must create the missing parent dir");
+        assert_eq!(
+            HealthStore::load(&other)
+                .models
+                .get("m2")
+                .map(|h| h.failures),
+            Some(1),
+            "the plain save must round-trip through the created dir"
+        );
+    }
+
+    /// A mkdir failure must surface WITH the directory named, never as a
+    /// bare "No such file or directory (os error 2)". A file where the
+    /// parent dir should be makes `create_dir_all` fail deterministically,
+    /// even for a privileged test runner.
+    #[test]
+    fn persistence_mkdir_failure_names_the_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let blocker = dir.path().join("blocker");
+        std::fs::write(&blocker, b"a file, not a dir").unwrap();
+        let path = blocker.join("health.json");
+
+        let err = HealthStore::mutate_locked(&path, |h| {
+            h.record_failure("m1", "boom");
+        })
+        .expect_err("a file blocking the parent dir must fail");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("failed to create health store parent dir"),
+            "the error must name the cause, not bare ENOENT: {msg}"
+        );
+        assert!(
+            msg.contains(&blocker.display().to_string()),
+            "the error must name the directory: {msg}"
+        );
+
+        let mut store = HealthStore::load(&path);
+        store.record_failure("m2", "boom");
+        let save_err = store
+            .save()
+            .expect_err("a file blocking the parent dir must fail");
+        let save_msg = save_err.to_string();
+        assert!(
+            save_msg.contains("failed to create health store parent dir"),
+            "the save error must name the cause, not bare ENOENT: {save_msg}"
+        );
     }
 
     // ---- C7-M1: forward-compat, no whole-store wipe on unknown token ----

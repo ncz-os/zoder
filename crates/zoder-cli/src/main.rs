@@ -13675,6 +13675,54 @@ mod ledger_integrity_tests {
         assert_eq!(model_health.calls, 1);
     }
 
+    /// Policy reconciliation must persist routing health even when the
+    /// health path's parent directory does not exist yet (a fresh
+    /// `ZODER_HOME`): the store creates it instead of failing the turn
+    /// with "No such file or directory (os error 2)".
+    #[test]
+    fn reconcile_creates_a_missing_health_parent_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger_path = dir.path().join("ledger.jsonl");
+        let health_path = dir.path().join("not-yet-here").join("health.json");
+        assert!(!health_path.parent().unwrap().exists());
+        let mut entry = test_entry();
+        let failure = paid_without_opt_in(
+            false,
+            false,
+            "agentic turn",
+            &entry.model,
+            true,
+            Some(entry.cost_usd),
+        )
+        .expect("known paid outcome without --allow-paid must be rejected");
+        entry.violation = Some(failure.clone());
+
+        let reservation = Ledger::new(&ledger_path).reserve_billable().unwrap();
+        let mut health = HealthStore::load(&health_path);
+        let result = reconcile_policy_checked_turn(
+            reservation,
+            &entry,
+            "agentic turn",
+            &mut health,
+            &entry.model,
+            Some(&failure),
+        );
+
+        assert!(
+            result.is_err(),
+            "the policy violation itself must still be returned as Err"
+        );
+        assert!(
+            !result
+                .unwrap_err()
+                .to_string()
+                .contains("failed to persist routing health"),
+            "a missing health parent dir must be created, not reported as a persist failure"
+        );
+        let persisted = HealthStore::load(&health_path);
+        assert_eq!(persisted.models.get(&entry.model).unwrap().failures, 1);
+    }
+
     #[test]
     fn free_provider_positive_reported_cost_is_not_a_paid_violation() {
         assert_eq!(
