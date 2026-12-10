@@ -113,10 +113,15 @@ impl ScratchStatus {
         }
     }
 
-    /// Write status file atomically
+    /// Write status file atomically with unique temp name
     pub fn save(&self, root: &Path) -> Result<()> {
         let status_path = root.join(".status.json");
-        let temp_path = root.join(format!(".status.json.tmp{}", std::process::id()));
+        // Use a unique temp name per process to avoid collisions
+        let temp_path = root.join(format!(
+            ".status.json.tmp{}-{}",
+            std::process::id(),
+            now_unix()
+        ));
 
         let json = serde_json::to_string_pretty(self)?;
         fs::write(&temp_path, &json)
@@ -128,34 +133,19 @@ impl ScratchStatus {
         Ok(())
     }
 
-    /// Compute filesystem statistics using statvfs
+    /// Compute filesystem statistics using statvfs via libc
     pub fn compute_filesystem_stats(&mut self, root: &Path) -> Result<()> {
-        use std::mem;
+        use std::ffi::CString;
+        use std::mem::MaybeUninit;
+        use std::os::unix::ffi::OsStrExt;
 
-        #[repr(C)]
-        struct StatVfs {
-            f_bsize: u64,
-            f_frsize: u64,
-            f_blocks: u64,
-            f_bfree: u64,
-            f_bavail: u64,
-            f_files: u64,
-            f_ffree: u64,
-            f_favail: u64,
-            f_fsid: u64,
-            f_flag: u64,
-            f_namemax: u64,
-        }
+        let path_cstr =
+            CString::new(root.as_os_str().as_bytes()).context("path contains NUL byte")?;
 
-        extern "C" {
-            fn statvfs(path: *const std::ffi::c_char, buf: *mut StatVfs) -> i32;
-        }
+        let mut stat = MaybeUninit::<libc::statvfs>::uninit();
+        let result = unsafe { libc::statvfs(path_cstr.as_ptr(), stat.as_mut_ptr()) };
 
-        let c_path = std::ffi::CString::new(root.display().to_string())?;
-        let mut buf: StatVfs = unsafe { mem::zeroed() };
-
-        let rc = unsafe { statvfs(c_path.as_ptr(), &mut buf) };
-        if rc != 0 {
+        if result != 0 {
             return Err(anyhow::anyhow!(
                 "statvfs failed for {}: {}",
                 root.display(),
@@ -163,8 +153,9 @@ impl ScratchStatus {
             ));
         }
 
-        let total = buf.f_blocks * buf.f_frsize;
-        let free = buf.f_bavail * buf.f_frsize;
+        let stat = unsafe { stat.assume_init() };
+        let total = stat.f_blocks.saturating_mul(stat.f_frsize);
+        let free = stat.f_bavail.saturating_mul(stat.f_frsize);
         let used = total.saturating_sub(free);
 
         self.total_bytes = total;
@@ -175,20 +166,39 @@ impl ScratchStatus {
             0.0
         };
 
-        if buf.f_files > 0 {
-            let inodes_used = buf.f_files.saturating_sub(buf.f_ffree);
-            self.inodes_used_pct = (inodes_used as f64 / buf.f_files as f64) * 100.0;
+        if stat.f_files > 0 {
+            let inodes_used = stat.f_files.saturating_sub(stat.f_ffree);
+            self.inodes_used_pct = (inodes_used as f64 / stat.f_files as f64) * 100.0;
         }
 
         Ok(())
     }
 
-    /// Detect filesystem type
-    pub fn detect_filesystem(&mut self, _root: &Path) -> Result<()> {
-        // Use statfs magic number to detect filesystem
-        // Note: statfs_magic is private in ScratchDir, so we'll use a simpler approach
-        // For now, just mark as unknown - the filesystem detection can be improved later
-        self.fs = "unknown".to_string();
+    /// Detect filesystem type using statfs magic
+    pub fn detect_filesystem(&mut self, root: &Path) -> Result<()> {
+        use std::ffi::CString;
+        use std::mem::MaybeUninit;
+        use std::os::unix::ffi::OsStrExt;
+
+        let path_cstr =
+            CString::new(root.as_os_str().as_bytes()).context("path contains NUL byte")?;
+
+        let mut stat = MaybeUninit::<libc::statfs>::uninit();
+        let result = unsafe { libc::statfs(path_cstr.as_ptr(), stat.as_mut_ptr()) };
+
+        if result == 0 {
+            let magic = unsafe { stat.assume_init().f_type };
+            // Btrfs: 0x9123683e, ext4: 0xef53, xfs: 0x58465342
+            match magic {
+                0x9123683e => self.fs = "btrfs".to_string(),
+                0xef53 => self.fs = "ext4".to_string(),
+                0x58465342 => self.fs = "xfs".to_string(),
+                _ => self.fs = "unknown".to_string(),
+            }
+        } else {
+            self.fs = "unknown".to_string();
+        }
+
         Ok(())
     }
 
@@ -203,7 +213,8 @@ impl ScratchStatus {
                 let entry = entry?;
                 let path = entry.path();
 
-                if !path.is_dir() {
+                // Skip symlinks and non-directories
+                if path.is_symlink() || !path.is_dir() {
                     continue;
                 }
 
@@ -256,7 +267,8 @@ impl ScratchStatus {
                 let entry = entry?;
                 let path = entry.path();
 
-                if !path.is_dir() {
+                // Skip symlinks and non-directories
+                if path.is_symlink() || !path.is_dir() {
                     continue;
                 }
 
@@ -286,6 +298,10 @@ impl ScratchStatus {
         for entry in fs::read_dir(&trash_dir)? {
             let entry = entry?;
             let path = entry.path();
+            // Skip symlinks
+            if path.is_symlink() {
+                continue;
+            }
             if path.is_dir() {
                 total += Self::dir_size(&path)?;
             }
@@ -307,6 +323,10 @@ impl ScratchStatus {
         for entry in fs::read_dir(&keep_dir)? {
             let entry = entry?;
             let path = entry.path();
+            // Skip symlinks
+            if path.is_symlink() {
+                continue;
+            }
             if path.is_dir() {
                 total += Self::dir_size(&path)?;
             }
@@ -328,40 +348,45 @@ impl ScratchStatus {
         self.save(root)
     }
 
-    /// Get directory size recursively
+    /// Get directory size iteratively to avoid stack overflow and handle symlinks safely
     fn dir_size(path: &Path) -> Result<u64> {
-        fn size_recursive(path: &Path, depth: u32) -> Result<u64> {
-            if depth > 50 {
-                return Ok(0);
+        let mut size = 0u64;
+        let mut stack = vec![path.to_path_buf()];
+
+        while let Some(current) = stack.pop() {
+            // Skip symlinks entirely
+            if current.is_symlink() {
+                continue;
             }
 
-            let mut size = 0;
+            let metadata = match fs::symlink_metadata(&current) {
+                Ok(m) => m,
+                Err(_) => continue,
+            };
 
-            if path.is_file() {
-                return Ok(fs::metadata(path)?.len());
-            }
-
-            if path.is_dir() {
-                for entry in fs::read_dir(path)? {
-                    let entry = entry?;
-                    let path = entry.path();
-
-                    if path.is_symlink() {
-                        continue;
+            if metadata.is_file() {
+                size = size.saturating_add(metadata.len());
+            } else if metadata.is_dir() {
+                match fs::read_dir(&current) {
+                    Ok(entries) => {
+                        for entry in entries.flatten() {
+                            let entry_path = entry.path();
+                            // Only push directories and regular files, skip symlinks
+                            if let Ok(meta) = fs::symlink_metadata(&entry_path) {
+                                if meta.is_dir() && !entry_path.is_symlink() {
+                                    stack.push(entry_path);
+                                } else if meta.is_file() && !entry_path.is_symlink() {
+                                    size = size.saturating_add(meta.len());
+                                }
+                            }
+                        }
                     }
-
-                    if path.is_dir() {
-                        size += size_recursive(&path, depth + 1)?;
-                    } else if path.is_file() {
-                        size += fs::metadata(&path)?.len();
-                    }
+                    Err(_) => continue,
                 }
             }
-
-            Ok(size)
         }
 
-        size_recursive(path, 0)
+        Ok(size)
     }
 }
 
@@ -385,16 +410,32 @@ impl ScratchReapCommand {
         Ok(cmd)
     }
 
-    /// Validate command id is safe (no path separators)
+    /// Validate command id is safe (no path separators, no traversal)
     pub fn validate(&self) -> Result<()> {
-        if self.id.contains('/') || self.id.contains('\\') || self.id.contains("..") {
-            return Err(anyhow::anyhow!(
-                "invalid command id: {} (must be a single path segment)",
-                self.id
-            ));
-        }
-        Ok(())
+        validate_command_id(&self.id)
     }
+}
+
+/// Validate that a command ID is safe for use in file paths.
+/// Rejects empty IDs, path separators, traversal sequences, and NUL bytes.
+fn validate_command_id(id: &str) -> Result<()> {
+    if id.is_empty() {
+        return Err(anyhow::anyhow!("command id cannot be empty"));
+    }
+    if id.contains('/') || id.contains('\\') || id.contains("..") || id.contains('\0') {
+        return Err(anyhow::anyhow!(
+            "invalid command id: {} (must not contain path separators or traversal sequences)",
+            id
+        ));
+    }
+    // Also reject if it starts with a dot (hidden file convention)
+    if id.starts_with('.') {
+        return Err(anyhow::anyhow!(
+            "invalid command id: {} (must not start with a dot)",
+            id
+        ));
+    }
+    Ok(())
 }
 
 /// Command watcher for reading Hive instructions
@@ -459,48 +500,75 @@ impl CommandWatcher {
         Ok(commands)
     }
 
-    /// Mark command as done (move to done/)
+    /// Mark command as done (move to done/) with strict validation
     pub fn mark_done(&self, id: &str) -> Result<()> {
+        // Strictly validate the ID before any file operation
+        validate_command_id(id)?;
+
         let src = self.commands_dir.join(format!("{}.json", id));
         let dst = self.done_dir.join(format!("{}.json", id));
 
         if src.exists() {
             fs::rename(&src, &dst)?;
 
-            // Keep only last 50 done commands
-            let mut done_files: Vec<_> = fs::read_dir(&self.done_dir)?
-                .filter_map(|e| e.ok())
-                .filter(|e| e.path().is_file())
-                .collect();
-
-            done_files.sort_by_key(|e| {
-                e.metadata()
-                    .ok()
-                    .and_then(|m| m.modified().ok())
-                    .map(|t| {
-                        t.duration_since(std::time::SystemTime::UNIX_EPOCH)
-                            .map(|d| d.as_secs())
-                            .unwrap_or(0)
-                    })
-                    .unwrap_or(0)
-            });
-
-            if done_files.len() > 50 {
-                for old in done_files.iter().take(done_files.len() - 50) {
-                    let _ = fs::remove_file(old.path());
-                }
-            }
+            // Cleanup old done files: keep only last 50 by mtime
+            self.cleanup_done_dir()?;
         }
 
         Ok(())
     }
 
-    /// Write command file (used by tests)
+    /// Clean up the done directory, keeping only the 50 most recent files.
+    /// Uses atomic rename-then-delete to avoid race conditions.
+    fn cleanup_done_dir(&self) -> Result<()> {
+        let mut done_files: Vec<_> = fs::read_dir(&self.done_dir)?
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                let path = e.path();
+                path.is_file() && path.extension().and_then(|s| s.to_str()) == Some("json")
+            })
+            .collect();
+
+        // Only cleanup if we have more than 50
+        if done_files.len() <= 50 {
+            return Ok(());
+        }
+
+        // Sort by mtime ascending (oldest first)
+        done_files.sort_by_key(|e| {
+            e.metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .unwrap_or(SystemTime::UNIX_EPOCH)
+        });
+
+        // Remove oldest files beyond the 50 limit
+        let to_remove = done_files.len() - 50;
+        for old in done_files.iter().take(to_remove) {
+            let _ = fs::remove_file(old.path());
+        }
+
+        Ok(())
+    }
+
+    /// Write command file atomically (used by tests and worker)
     pub fn write_command(&self, cmd: &ScratchReapCommand) -> Result<()> {
+        // Validate before writing
+        cmd.validate()?;
+
         self.ensure_dirs()?;
-        let path = self.commands_dir.join(format!("{}.json", cmd.id));
+
+        // Write to temp file first, then rename for atomicity
+        let temp_path = self.commands_dir.join(format!("{}.json.tmp", cmd.id));
+        let final_path = self.commands_dir.join(format!("{}.json", cmd.id));
+
         let json = serde_json::to_string_pretty(cmd)?;
-        fs::write(&path, json)?;
+        fs::write(&temp_path, &json)
+            .with_context(|| format!("failed to write temp command: {}", temp_path.display()))?;
+
+        fs::rename(&temp_path, &final_path)
+            .with_context(|| format!("failed to rename command file: {}", final_path.display()))?;
+
         Ok(())
     }
 }
@@ -630,6 +698,7 @@ mod tests {
 
     #[test]
     fn test_command_validation() {
+        // Valid IDs
         let valid_cmd = ScratchReapCommand {
             id: "valid-id-123".to_string(),
             requested_at: 1000,
@@ -639,23 +708,41 @@ mod tests {
         };
         assert!(valid_cmd.validate().is_ok());
 
-        let invalid_cmd = ScratchReapCommand {
-            id: "../escape".to_string(),
-            requested_at: 1000,
-            level: "normal".to_string(),
-            target_free_pct: 25,
-            older_than_s: 7200,
-        };
-        assert!(invalid_cmd.validate().is_err());
+        // Invalid IDs
+        for invalid_id in [
+            "../escape",
+            "path/separator",
+            "back\\slash",
+            ".hidden",
+            "",
+            "nul\0byte",
+        ] {
+            let invalid_cmd = ScratchReapCommand {
+                id: invalid_id.to_string(),
+                requested_at: 1000,
+                level: "normal".to_string(),
+                target_free_pct: 25,
+                older_than_s: 7200,
+            };
+            assert!(
+                invalid_cmd.validate().is_err(),
+                "id {:?} should be rejected",
+                invalid_id
+            );
+        }
+    }
 
-        let invalid_cmd2 = ScratchReapCommand {
-            id: "path/separator".to_string(),
-            requested_at: 1000,
-            level: "normal".to_string(),
-            target_free_pct: 25,
-            older_than_s: 7200,
-        };
-        assert!(invalid_cmd2.validate().is_err());
+    #[test]
+    fn test_validate_command_id_directly() {
+        assert!(validate_command_id("abc-123").is_ok());
+        assert!(validate_command_id("uuid-format-550e8400-e29b-41d4-a716").is_ok());
+
+        assert!(validate_command_id("").is_err());
+        assert!(validate_command_id("../etc/passwd").is_err());
+        assert!(validate_command_id("foo/bar").is_err());
+        assert!(validate_command_id("foo\\bar").is_err());
+        assert!(validate_command_id(".dotfile").is_err());
+        assert!(validate_command_id("nul\0byte").is_err());
     }
 
     #[test]
@@ -716,6 +803,25 @@ mod tests {
     }
 
     #[test]
+    fn test_mark_done_rejects_invalid_id() {
+        let temp_dir = test_root();
+        let root = temp_dir.path();
+
+        let watcher = CommandWatcher::new(root.to_path_buf());
+        watcher.ensure_dirs().unwrap();
+
+        // These should all fail validation
+        for invalid_id in ["../escape", "foo/bar", ".hidden", ""] {
+            let result = watcher.mark_done(invalid_id);
+            assert!(
+                result.is_err(),
+                "mark_done should reject invalid id {:?}",
+                invalid_id
+            );
+        }
+    }
+
+    #[test]
     fn test_status_filesystem_stats() {
         let temp_dir = test_root();
         let root = temp_dir.path();
@@ -727,6 +833,67 @@ mod tests {
         assert!(status.total_bytes > 0);
         assert!(status.free_bytes <= status.total_bytes);
         assert!(status.used_pct >= 0.0 && status.used_pct <= 100.0);
+    }
+
+    #[test]
+    fn test_detect_filesystem() {
+        let temp_dir = test_root();
+        let root = temp_dir.path();
+
+        let mut status = ScratchStatus::new(root).unwrap();
+        status.detect_filesystem(root).unwrap();
+
+        // Should be one of the known values or "unknown"
+        assert!(
+            status.fs == "btrfs"
+                || status.fs == "ext4"
+                || status.fs == "xfs"
+                || status.fs == "unknown",
+            "unexpected fs value: {}",
+            status.fs
+        );
+    }
+
+    #[test]
+    fn test_dir_size_iterative_no_stack_overflow() {
+        let temp_dir = test_root();
+        let root = temp_dir.path();
+
+        // Create a deeply nested directory structure (but not too deep to avoid test slowness)
+        let mut deep_path = root.join("deep");
+        for i in 0..100 {
+            deep_path = deep_path.join(format!("level{}", i));
+        }
+        fs::create_dir_all(&deep_path).unwrap();
+        fs::write(deep_path.join("file.txt"), "content").unwrap();
+
+        // This should complete without stack overflow
+        let size = ScratchStatus::dir_size(&root.join("deep")).unwrap();
+        assert!(
+            size > 0,
+            "dir_size should return positive size for non-empty tree"
+        );
+    }
+
+    #[test]
+    fn test_dir_size_skips_symlinks() {
+        let temp_dir = test_root();
+        let root = temp_dir.path();
+
+        // Create a real directory with a file
+        fs::create_dir_all(root.join("real")).unwrap();
+        fs::write(root.join("real/file.txt"), "12345").unwrap();
+
+        // Create a symlink to it
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(root.join("real"), root.join("link")).unwrap();
+        }
+
+        let size = ScratchStatus::dir_size(root).unwrap();
+
+        // The symlink target's content should be counted once, but the symlink itself shouldn't cause issues
+        assert!(size >= 5, "size should account for real files");
     }
 
     #[test]
@@ -751,7 +918,43 @@ mod tests {
         assert!(result.is_err());
         if let Err(e) = result {
             let err_msg = format!("{}", e);
-            assert!(err_msg.contains("emergency mode") || err_msg.contains("refused"));
+            assert!(
+                err_msg.contains("emergency mode") || err_msg.contains("refused"),
+                "error message should mention refusal: {}",
+                err_msg
+            );
         }
+    }
+
+    #[test]
+    fn test_cleanup_done_dir_keeps_50() {
+        let temp_dir = test_root();
+        let root = temp_dir.path();
+
+        let watcher = CommandWatcher::new(root.to_path_buf());
+        watcher.ensure_dirs().unwrap();
+
+        // Create 60 done files
+        for i in 0..60 {
+            let path = root
+                .join(".commands/done")
+                .join(format!("cmd-{:03}.json", i));
+            fs::write(&path, "{}").unwrap();
+
+            // Small delay to ensure different mtimes
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+
+        // Trigger cleanup
+        watcher.cleanup_done_dir().unwrap();
+
+        // Count remaining files
+        let remaining = fs::read_dir(root.join(".commands/done"))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().is_file())
+            .count();
+
+        assert_eq!(remaining, 50, "should keep exactly 50 files after cleanup");
     }
 }

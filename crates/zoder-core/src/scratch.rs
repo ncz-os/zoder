@@ -2026,6 +2026,11 @@ impl ScratchManager {
     fn dir_size(path: &Path) -> Result<u64> {
         dir_size_impl(path)
     }
+
+    /// Public wrapper for directory size calculation (used by CLI and tests)
+    pub fn dir_size_public(path: &Path) -> Result<u64> {
+        dir_size_impl(path)
+    }
 }
 
 /// Get directory size recursively with depth limit. Module-level so both

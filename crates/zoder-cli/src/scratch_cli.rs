@@ -455,11 +455,32 @@ fn execute_reap_command(
         ScratchStatus::new(root)?
     };
 
-    // Check refuse-new for emergency mode
+    // Refresh filesystem stats BEFORE making decisions about refuse-new
+    status.compute_filesystem_stats(root)?;
+    status.detect_filesystem(root)?;
+
     let refuse_new_path = root.join(".refuse-new");
-    if level == "emergency" && refuse_new_path.exists() {
-        eprintln!("Emergency mode: refusing new scratch directories until free space recovers");
-        return Ok(4);
+    let target_pct = target_free_pct.unwrap_or(25);
+
+    // For emergency mode: check if we should refuse based on CURRENT free space
+    if level == "emergency" {
+        let current_free_pct = if status.total_bytes > 0 {
+            ((status.free_bytes as f64 / status.total_bytes as f64) * 100.0) as u32
+        } else {
+            0
+        };
+
+        // If already below target, create refuse-new and exit with code 4
+        if current_free_pct < target_pct {
+            if !refuse_new_path.exists() {
+                fs::write(&refuse_new_path, format!("Created at {}\n", now))?;
+            }
+            eprintln!(
+                "Emergency mode: free space {:.1}% below target {}%, refusing new scratch dirs",
+                current_free_pct as f64, target_pct
+            );
+            return Ok(4);
+        }
     }
 
     // Execute sweep based on level
@@ -471,57 +492,129 @@ fn execute_reap_command(
     let manager = ScratchManager::from_scratch_config_with_root(&scratch_cfg, root.clone())?;
     let report = manager.sweep(false, older_than_secs)?;
 
-    // For preemptive and emergency, also dispose finished runs older than older_than
-    let mut extra_freed = 0;
+    // For preemptive and emergency: dispose finished (done/failed) runs older than older_than_s
+    let mut extra_freed = 0u64;
+    let mut finished_runs_disposed = 0u64;
+
     if (level == "preemptive" || level == "emergency") && older_than_secs.is_some() {
-        // This would need additional logic to dispose done/failed runs
-        // For now, just report the sweep result
+        let min_age = older_than_secs.unwrap();
+        let now_ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+
+        // Scan root for done/failed run directories
+        if root.exists() {
+            for entry in fs::read_dir(root)? {
+                let entry = entry?;
+                let path = entry.path();
+
+                // Skip symlinks, dot dirs, and non-directories
+                if path.is_symlink() || !path.is_dir() {
+                    continue;
+                }
+
+                if let Some(file_name) = path.file_name() {
+                    if file_name.to_string_lossy().starts_with('.') {
+                        continue;
+                    }
+                }
+
+                let lease_path = path.join(".zoder-scratch.json");
+                if !lease_path.exists() {
+                    continue;
+                }
+
+                // Read lease to check state and age
+                if let Ok(content) = fs::read_to_string(&lease_path) {
+                    if let Ok(lease) = serde_json::from_str::<serde_json::Value>(&content) {
+                        let state = lease.get("state").and_then(|v| v.as_str()).unwrap_or("");
+                        let start_unix = lease
+                            .get("start_unix")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(0);
+                        let age = now_ts.saturating_sub(start_unix);
+
+                        // Only dispose done/failed runs older than min_age
+                        if (state == "done" || state == "failed") && age >= min_age {
+                            // Measure size BEFORE deletion
+                            let size = zoder_core::scratch::ScratchDir::dir_size_public(&path)
+                                .unwrap_or(0);
+
+                            // Delete the directory
+                            if fs::remove_dir_all(&path).is_ok() {
+                                extra_freed = extra_freed.saturating_add(size);
+                                finished_runs_disposed += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
-    // For emergency, create refuse-new if needed
-    if level == "emergency" {
-        // Check if we need to create refuse-new
-        let current_free_pct = if status.total_bytes > 0 {
-            ((status.free_bytes as f64 / status.total_bytes as f64) * 100.0) as u32
-        } else {
-            0
-        };
-
-        if current_free_pct < target_free_pct.unwrap_or(25) {
-            std::fs::write(&refuse_new_path, format!("Created at {}\n", now))?;
-        } else if refuse_new_path.exists() {
-            std::fs::remove_file(&refuse_new_path)?;
-        }
-    } else if refuse_new_path.exists() {
-        // Non-emergency levels should remove refuse-new if it exists and space is OK
-        let current_free_pct = if status.total_bytes > 0 {
-            ((status.free_bytes as f64 / status.total_bytes as f64) * 100.0) as u32
-        } else {
-            0
-        };
-
-        if current_free_pct >= target_free_pct.unwrap_or(25) {
-            std::fs::remove_file(&refuse_new_path)?;
-        }
-    }
-
-    // Update status
+    // After sweep, refresh stats and manage refuse-new lifecycle
     status.update(root)?;
+
+    let total_freed = report.bytes_freed.saturating_add(extra_freed);
+    let current_free_pct = if status.total_bytes > 0 {
+        ((status.free_bytes as f64 / status.total_bytes as f64) * 100.0) as u32
+    } else {
+        0
+    };
+
+    // Manage refuse-new based on emergency state and current free space
+    if level == "emergency" {
+        if current_free_pct < target_pct {
+            if !refuse_new_path.exists() {
+                fs::write(&refuse_new_path, format!("Created at {}\n", now))?;
+            }
+        } else if refuse_new_path.exists() {
+            fs::remove_file(&refuse_new_path)?;
+        }
+    } else {
+        // Non-emergency: remove refuse-new if space has recovered
+        if refuse_new_path.exists() && current_free_pct >= target_pct {
+            fs::remove_file(&refuse_new_path)?;
+        }
+    }
+
+    // Determine command status based on whether goals were met
+    let cmd_status = if total_freed > 0 && current_free_pct >= target_pct {
+        "done"
+    } else if total_freed > 0 {
+        // Freed some space but didn't reach target
+        "partial"
+    } else {
+        // Nothing freed - could be done (nothing to do) or failed
+        // Check if there was anything to reap
+        if report.trash_completed == 0
+            && report.dead_leases_disposed == 0
+            && report.keeps_expired == 0
+            && finished_runs_disposed == 0
+        {
+            "done" // Nothing to reap, so we're done
+        } else {
+            "partial" // Something was reaped but target not met
+        }
+    };
 
     // Record last command if command_id provided
     if let Some(cmd_id) = command_id {
-        let freed_bytes = report.bytes_freed + extra_freed;
-        let cmd_status = if freed_bytes > 0 { "done" } else { "partial" };
-
         status.last_command = Some(LastCommand {
             id: cmd_id.to_string(),
             at: now,
             level: level.to_string(),
-            freed_bytes,
+            freed_bytes: total_freed,
             status: cmd_status.to_string(),
             detail: format!(
-                "Sweep completed: {} trash, {} dead leases, {} keeps expired",
-                report.trash_completed, report.dead_leases_disposed, report.keeps_expired
+                "Sweep: {} trash, {} dead leases, {} keeps expired, {} finished runs disposed. Free: {:.1}% (target {}%)",
+                report.trash_completed,
+                report.dead_leases_disposed,
+                report.keeps_expired,
+                finished_runs_disposed,
+                current_free_pct as f64,
+                target_pct
             ),
         });
 
@@ -532,16 +625,24 @@ fn execute_reap_command(
     let result = serde_json::json!({
         "command_id": command_id,
         "level": level,
-        "freed_bytes": report.bytes_freed + extra_freed,
-        "status": if report.bytes_freed > 0 { "done" } else { "partial" },
+        "freed_bytes": total_freed,
+        "status": cmd_status,
         "trash_completed": report.trash_completed,
         "dead_leases_disposed": report.dead_leases_disposed,
         "keeps_expired": report.keeps_expired,
+        "finished_runs_disposed": finished_runs_disposed,
+        "current_free_pct": current_free_pct,
+        "target_free_pct": target_pct,
     });
     println!("{}", serde_json::to_string(&result)?);
 
-    // Determine exit code
-    let exit_code = if report.bytes_freed > 0 { 0 } else { 3 };
+    // Determine exit code: 0=done, 3=partial (target not reached), 4=refused
+    let exit_code = match cmd_status {
+        "done" => 0,
+        "partial" => 3,
+        _ => 4,
+    };
+
     Ok(exit_code)
 }
 
