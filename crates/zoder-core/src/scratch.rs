@@ -3079,6 +3079,40 @@ mod tests {
     }
 
     #[test]
+    fn test_keep_retries_after_a_failed_attempt() {
+        // The claim a failed keep made is rolled back, so once the blocker
+        // is gone a later keep really moves the directory instead of
+        // returning a bare Ok.
+        let mut env = EnvGuard::new();
+        let Some(temp_dir) = test_root(&mut env) else {
+            eprintln!("scratch test skipped: no non-tmpfs temp root available");
+            return;
+        };
+        let root = temp_dir.path().to_path_buf();
+
+        let mut scratch = ScratchDir::with_heartbeat(
+            root.clone(),
+            "keepretry".to_string(),
+            0,
+            Duration::from_millis(50),
+        )
+        .unwrap();
+        let path = scratch.path().to_path_buf();
+
+        fs::write(root.join(".keep"), b"not a directory").unwrap();
+        assert!(
+            scratch.keep("dirty").is_err(),
+            "keep must report the failure"
+        );
+        assert!(path.exists(), "a failed keep leaves the directory in place");
+
+        fs::remove_file(root.join(".keep")).unwrap();
+        scratch.keep("dirty").expect("the retry must succeed");
+        assert!(!path.exists(), "the retry must have moved the directory");
+        assert_eq!(fs::read_dir(root.join(".keep")).unwrap().count(), 1);
+    }
+
+    #[test]
     fn test_failed_dispose_retries_and_never_reports_false_success() {
         // Finding: a failed transition claimed `settled` and a later call
         // returned `Ok(())` without repeating the rename, leaving a live
