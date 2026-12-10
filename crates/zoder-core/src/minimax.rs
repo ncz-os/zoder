@@ -392,6 +392,14 @@ impl ProviderQuotaState {
                 return now < reset;
             }
         }
+        // A refresh is "newer" only when it STRICTLY postdates the limit.
+        // A contemporaneous refresh (same instant) is NOT newer: it falls
+        // through to the null-reset arm below, where its window evidence
+        // bounds the limit (extend on a full window, shorten on the window
+        // end). Treating contemporaneous as newer would let a usable refresh
+        // clear a just-observed 429 limit instantly, which is wrong: the 429
+        // is the stronger, machine-observed signal and must keep at least its
+        // bounded grace.
         let refresh_newer = match (&self.last_remains, self.refreshed_at, &self.limit) {
             (Some(_), Some(at), Some(limit)) => at > limit.observed_at,
             (Some(_), Some(_), None) => true,
@@ -1069,6 +1077,36 @@ mod tests {
         assert!(
             !limit.is_exhausted_at(observed + chrono::Duration::hours(1)),
             "an hour-old null-reset limit is stale, not exhausted"
+        );
+    }
+
+    /// The grace bound is exact to sub-second precision: `DateTime<Utc>`
+    /// carries nanoseconds, so the transition at `observed + grace` must be
+    /// pinned at millisecond resolution, not just integer seconds. A limit
+    /// is exhausted strictly BEFORE the bound and relieved at or after it.
+    #[test]
+    fn null_reset_grace_bound_is_exact_at_sub_second_precision() {
+        // A non-round observation instant so the bound lands mid-second.
+        let observed = Utc.with_ymd_and_hms(2026, 12, 7, 4, 6, 19).unwrap()
+            + chrono::Duration::milliseconds(375);
+        let bound = observed + chrono::Duration::seconds(DEFAULT_EXHAUSTED_GRACE_SECS as i64);
+
+        // Just inside the bound (one millisecond before): still exhausted.
+        assert!(
+            TokenPlanLimit::new("minimax", observed)
+                .is_exhausted_at(bound - chrono::Duration::milliseconds(1)),
+            "one millisecond before the bound the provider is still exhausted"
+        );
+        // Exactly at the bound: relieved (`now < bound` is false).
+        assert!(
+            !TokenPlanLimit::new("minimax", observed).is_exhausted_at(bound),
+            "exactly at the bound the provider is relieved"
+        );
+        // One millisecond past the bound: relieved.
+        assert!(
+            !TokenPlanLimit::new("minimax", observed)
+                .is_exhausted_at(bound + chrono::Duration::milliseconds(1)),
+            "one millisecond past the bound the provider is relieved"
         );
     }
 
