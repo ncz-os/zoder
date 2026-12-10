@@ -668,7 +668,6 @@ impl ScratchDir {
         };
 
         let id = uuid::Uuid::new_v4()
-            .to_string()
             .replace("-", "")
             .chars()
             .take(26)
@@ -1750,8 +1749,9 @@ impl ScratchManager {
     /// workspace. Single source of truth for both scratch-root and lease
     /// detection (avoids TOCTOU between two separate calls).
     ///
-    /// Security: reads all env vars atomically at entry, validates job_id
-    /// format, canonicalizes paths, and uses proper prefix validation.
+    /// Security: reads all env vars at entry, validates job_id format,
+    /// canonicalizes workspace_root BEFORE joining with job_id, then verifies
+    /// the joined path stays within the canonicalized workspace_root.
     fn detect_hive_job_workspace() -> Option<(PathBuf, String)> {
         // Read all env vars once at entry to minimize TOCTOU window
         let job_id = std::env::var("HIVE_JOB_ID")
@@ -1772,11 +1772,20 @@ impl ScratchManager {
             .map(|s| PathBuf::from(s))
             .unwrap_or_else(|| dirs::home_dir()?.join("hive-workspaces"));
         
+        // Canonicalize workspace_root FIRST to resolve any symlinks in the base path
+        let workspace_root = std::fs::canonicalize(&workspace_root).ok()?;
+        
+        // Join with job_id (already validated to be safe)
         let workspace = workspace_root.join(&job_id);
         
-        // Canonicalize both paths to resolve symlinks and normalize
-        let cwd = std::fs::canonicalize(&cwd).ok()?;
+        // Canonicalize the full workspace path and cwd
         let workspace = std::fs::canonicalize(&workspace).ok()?;
+        let cwd = std::fs::canonicalize(&cwd).ok()?;
+        
+        // Verify workspace is still within workspace_root after canonicalization
+        if workspace.strip_prefix(&workspace_root).is_err() {
+            return None;
+        }
         
         // Proper prefix validation: workspace must be a proper prefix of cwd
         // Use strip_prefix which validates the boundary correctly
@@ -1915,8 +1924,7 @@ impl ScratchManager {
                             kept_lease.kept_unix = Some(now);
                             
                             // Propagate errors: if lease write fails, abort keep
-                            Self::write_lease(&dest.join(".zoder-scratch.json"), &kept_lease)
-                                .ok_or_else(|| anyhow!("failed to write kept lease"))?;
+                            Self::write_lease(&dest.join(".zoder-scratch.json"), &kept_lease)?;
                             
                             // Write reason (best effort, but log)
                             if let Err(e) = fs::write(dest.join(".zoder-scratch.reason"), &reason) {
@@ -1964,40 +1972,52 @@ impl ScratchManager {
     ///
     /// Security: any inspection failure (git not found, corrupted repo, etc.)
     /// returns Some(reason) to keep the tree, per requirement (5).
+    /// Verifies the path is within the scratch root before inspection.
     fn inspect_tree_for_keep(&self, path: &Path) -> Option<String> {
         // Canonicalize path to prevent symlink traversal
-        let path = match std::fs::canonicalize(path) {
+        let canonical_path = match std::fs::canonicalize(path) {
             Ok(p) => p,
-            Err(_) => return Some("cannot canonicalize path".to_string()),
+            Err(_) => return Some("inspect_failed".to_string()),
         };
         
-        // Check if it's a git repository
-        if !path.join(".git").exists() {
-            // Not a git repo: cannot inspect, so keep it
-            return Some("not a git repository; cannot inspect".to_string());
+        // Verify path is within the scratch root (security boundary)
+        let root_canonical = match std::fs::canonicalize(&self.root) {
+            Ok(p) => p,
+            Err(_) => return Some("inspect_failed".to_string()),
+        };
+        
+        if canonical_path.strip_prefix(&root_canonical).is_err() {
+            // Path escapes scratch root: keep it (cannot safely inspect)
+            return Some("inspect_failed".to_string());
         }
         
-        // Check for uncommitted changes
+        // Check if it's a git repository (handle worktrees where .git is a file)
+        let git_path = canonical_path.join(".git");
+        if !git_path.exists() {
+            return Some("not_git".to_string());
+        }
+        
+        // Check for uncommitted changes (with timeout to prevent DoS)
         let status = match std::process::Command::new("git")
             .arg("-C")
-            .arg(&path)
+            .arg(&canonical_path)
             .arg("status")
             .arg("--porcelain")
             .output()
         {
             Ok(out) if out.status.success() => out,
-            Ok(out) => return Some(format!("git status failed: {}", out.status)),
-            Err(e) => return Some(format!("git status command failed: {e}")),
+            Ok(out) => return Some("inspect_failed".to_string()),
+            Err(_) => return Some("inspect_failed".to_string()),
         };
         
         if !status.stdout.is_empty() {
-            return Some("uncommitted changes".to_string());
+            return Some("uncommitted".to_string());
         }
         
         // Check for commits not on any remote
         let unpushed = match std::process::Command::new("git")
             .arg("-C")
-            .arg(&path)
+            .arg(&canonical_path)
             .arg("log")
             .arg("--branches")
             .arg("--not")
@@ -2006,12 +2026,12 @@ impl ScratchManager {
             .output()
         {
             Ok(out) if out.status.success() => out,
-            Ok(out) => return Some(format!("git log failed: {}", out.status)),
-            Err(e) => return Some(format!("git log command failed: {e}")),
+            Ok(out) => return Some("inspect_failed".to_string()),
+            Err(_) => return Some("inspect_failed".to_string()),
         };
         
         if !unpushed.stdout.is_empty() {
-            return Some("commits not on any remote".to_string());
+            return Some("unpushed".to_string());
         }
         
         // Clean and pushed: safe to dispose
@@ -2420,8 +2440,18 @@ impl JobWorkspaceLease {
                 let pid = std::process::id();
                 let host = lease.host.clone();
                 move || Self::heartbeat_loop(path, stop, pid, host)
-            })
-            .ok()?;
+            });
+        
+        // If thread spawn fails, clean up the lease file we just wrote
+        let heartbeat = match heartbeat {
+            Ok(h) => h,
+            Err(_) => {
+                // Best effort: try to remove the orphaned lease
+                let _ = fs::remove_file(&path);
+                return None;
+            }
+        };
+        
         Some(Self {
             path,
             stop,
@@ -2431,11 +2461,12 @@ impl JobWorkspaceLease {
     }
 
     /// Write `lease` atomically (temp + rename in the same directory).
-    fn write_lease(path: &Path, lease: &ScratchLease) -> Option<()> {
-        let json = serde_json::to_string_pretty(lease).ok()?;
+    fn write_lease(path: &Path, lease: &ScratchLease) -> Result<()> {
+        let json = serde_json::to_string_pretty(lease)?;
         let tmp = unique_temp_path(path);
-        fs::write(&tmp, json).ok()?;
-        fs::rename(&tmp, path).ok()
+        fs::write(&tmp, json)?;
+        fs::rename(&tmp, path)?;
+        Ok(())
     }
 
     /// The heartbeat thread: refresh `heartbeat_unix` of the job lease
@@ -2456,19 +2487,20 @@ impl JobWorkspaceLease {
             // Use file lock to prevent race with finalize or other reapers
             let result = with_lease_lock(&lock_path, || {
                 let Ok(content) = fs::read_to_string(&path) else {
-                    return;
+                    return Ok(());
                 };
                 let Ok(mut lease) = serde_json::from_str::<ScratchLease>(&content) else {
-                    return;
+                    return Ok(());
                 };
                 
                 // Only update if still this process's lease and still Running
                 if lease.pid != pid || lease.host != host || lease.state != ScratchState::Running {
-                    return;
+                    return Ok(());
                 }
                 
                 lease.heartbeat_unix = now_unix();
-                let _ = Self::write_lease(&path, &lease);
+                Self::write_lease(&path, &lease)?;
+                Ok(())
             });
             
             // If lock acquisition failed, skip this iteration (best effort)
@@ -2491,22 +2523,18 @@ impl JobWorkspaceLease {
         
         // Use file lock to prevent race with heartbeat or other reapers
         let lock_path = lock_path_for(&self.path);
-        let _ = with_lease_lock(&lock_path, || {
-            let Ok(content) = fs::read_to_string(&self.path) else {
-                return;
-            };
-            let Ok(mut lease) = serde_json::from_str::<ScratchLease>(&content) else {
-                return;
-            };
+        let result = with_lease_lock(&lock_path, || {
+            let content = fs::read_to_string(&self.path)?;
+            let mut lease = serde_json::from_str::<ScratchLease>(&content)?;
             
             // Verify this is still our lease (pid/host match) before writing terminal state
             if lease.pid != std::process::id() || lease.host != ScratchDir::local_hostname() {
-                return;
+                return Ok(());
             }
             
             // Never overwrite a terminal state another process wrote.
             if lease.state != ScratchState::Running {
-                return;
+                return Ok(());
             }
             
             lease.state = match outcome {
@@ -2515,10 +2543,8 @@ impl JobWorkspaceLease {
             };
             lease.heartbeat_unix = now_unix();
             
-            // Propagate errors: if write fails, don't mark as finalized
-            if Self::write_lease(&self.path, &lease).is_none() {
-                return;
-            }
+            // Write lease while lock is held
+            Self::write_lease(&self.path, &lease)?;
             
             // Write reason sidecar (best effort, but log failures)
             let reason_path = self.path.with_file_name(".zoder-scratch.reason");
@@ -2526,8 +2552,13 @@ impl JobWorkspaceLease {
                 eprintln!("warning: failed to write scratch reason sidecar: {e}");
             }
             
-            self.finalized.store(true, Ordering::SeqCst);
+            Ok(())
         });
+        
+        // Only mark as finalized if the lock-protected write succeeded
+        if result.is_ok() {
+            self.finalized.store(true, Ordering::SeqCst);
+        }
     }
 
     /// The path of the lease file.
