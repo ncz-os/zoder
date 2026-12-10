@@ -148,6 +148,11 @@ pub fn classify_hanzo_completion(status: u16, body: &str, content: &str) -> Hanz
 /// `served_model_claimed` (the `x-hanzo-served` header and the body `model`)
 /// and `provider_identity_verified: false`. Hanzo's header and body only
 /// echo the requested id, so the claim is never a verification.
+///
+/// Test-only on this branch: the production ledger row records the claim
+/// from the provider telemetry (see `dispatch_reviewer_for_model`), which
+/// carries the same served-model information without the response headers.
+#[cfg(test)]
 pub fn record_served_model_claim(
     entry: &mut zoder_core::ledger::Entry,
     headers: &reqwest::header::HeaderMap,
