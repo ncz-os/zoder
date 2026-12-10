@@ -1232,9 +1232,17 @@ impl ScratchDir {
             Ok(())
         });
 
-        // Write reason file
+        // Write the reason file. Best effort: the directory is already in
+        // `.keep`, so a failure here must not be reported as a failed keep
+        // (a retry would try to move a path that no longer exists). The
+        // disposition and the lease keep the reason.
         let reason_path = keep_path.join(".reason");
-        fs::write(&reason_path, reason)?;
+        if let Err(e) = fs::write(&reason_path, reason) {
+            eprintln!(
+                "Warning: failed to write keep reason {:?}: {}",
+                reason_path, e
+            );
+        }
 
         Ok(())
     }
@@ -3040,6 +3048,10 @@ mod tests {
         .unwrap();
         let path = scratch.path().to_path_buf();
         let dir_name = path.file_name().unwrap().to_string_lossy().to_string();
+
+        // Keep the settled `.trash` entry: without this the background
+        // remover can delete it before the assertion below looks for it.
+        scratch.cancel_trash_removal();
 
         // Force the FIRST transition to fail: remove the source directory so
         // the rename into `.trash` fails.
