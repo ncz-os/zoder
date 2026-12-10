@@ -664,6 +664,15 @@ impl ScratchDir {
         let dir_name = format!("{}-{}", id, purpose);
         let path = root.join(&dir_name);
 
+        // Check for refuse-new file (emergency mode)
+        let refuse_new_path = root.join(".refuse-new");
+        if refuse_new_path.exists() {
+            return Err(anyhow!(
+                "scratch creation refused: emergency mode (.refuse-new exists), \
+                 free space must recover before new directories can be created"
+            ));
+        }
+
         // Validate the root BEFORE any side effect. A root on tmpfs/ramfs or
         // inside a git work tree is refused without leaving a directory
         // behind on the host. When the root does not exist yet (the normal
@@ -2015,6 +2024,11 @@ impl ScratchManager {
 
     /// Get directory size recursively with depth limit
     fn dir_size(path: &Path) -> Result<u64> {
+        dir_size_impl(path)
+    }
+
+    /// Public wrapper for directory size calculation (used by CLI and tests)
+    pub fn dir_size_public(path: &Path) -> Result<u64> {
         dir_size_impl(path)
     }
 }

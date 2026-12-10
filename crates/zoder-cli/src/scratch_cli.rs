@@ -2,7 +2,8 @@
 
 use anyhow::{Context, Result};
 use clap::Subcommand;
-use std::path::PathBuf;
+use std::fs;
+use std::path::{Path, PathBuf};
 use zoder_core::scratch::ScratchManager;
 
 #[derive(Subcommand, Clone)]
@@ -27,18 +28,46 @@ pub enum ScratchCommand {
         #[arg(long)]
         root: Option<PathBuf>,
     },
+    /// Show scratch status (volume tracking, runs, last operations)
+    Status {
+        /// Output as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Reap scratch space at a given intensity level (Hive protocol v1)
+    ReapCommand {
+        /// Intensity level: normal, preemptive, or emergency
+        #[arg(long)]
+        level: String,
+        /// Target free space percentage
+        #[arg(long)]
+        target_free_pct: Option<u32>,
+        /// Only reap directories older than duration
+        #[arg(long)]
+        older_than: Option<String>,
+        /// Command ID for tracking (used by command watcher)
+        #[arg(long)]
+        command_id: Option<String>,
+    },
 }
 
-/// Execute a scratch CLI command
-pub async fn run_scratch_command(command: ScratchCommand) -> Result<()> {
-    match command {
+/// Execute a scratch CLI command.
+///
+/// Returns the process exit code the caller should use: 0 for the ordinary
+/// commands, and for `reap-command` the code the reap resolved to (0 done,
+/// 3 partial, 4 refused). The caller performs the actual process exit so this
+/// function never terminates the process from inside an async call stack.
+pub async fn run_scratch_command(command: ScratchCommand) -> Result<i32> {
+    let exit_code = match command {
         ScratchCommand::Ls { json } => {
             let root = get_scratch_root()?;
             list_scratch_dirs(&root, json)?;
+            0
         }
         ScratchCommand::Usage => {
             let root = get_scratch_root()?;
             show_usage(&root)?;
+            0
         }
         ScratchCommand::Reap {
             dry_run,
@@ -72,10 +101,36 @@ pub async fn run_scratch_command(command: ScratchCommand) -> Result<()> {
             println!("  Dead leases disposed: {}", report.dead_leases_disposed);
             println!("  Keeps expired: {}", report.keeps_expired);
             println!("  Bytes freed: {}", report.bytes_freed);
+            0
         }
-    }
+        ScratchCommand::Status { json } => {
+            let root = get_scratch_root()?;
+            show_status(&root, json)?;
+            0
+        }
+        ScratchCommand::ReapCommand {
+            level,
+            target_free_pct,
+            older_than,
+            command_id,
+        } => {
+            let root = get_scratch_root()?;
+            let older_than_secs = match older_than {
+                Some(ref dur_str) => Some(parse_duration(dur_str)?),
+                None => None,
+            };
 
-    Ok(())
+            execute_reap_command(
+                &root,
+                &level,
+                target_free_pct,
+                older_than_secs,
+                command_id.as_deref(),
+            )?
+        }
+    };
+
+    Ok(exit_code)
 }
 
 /// Get the scratch root directory
@@ -314,6 +369,438 @@ fn show_usage(root: &PathBuf) -> Result<()> {
     Ok(())
 }
 
+/// Show scratch status (prints [`render_status`]).
+fn show_status(root: &Path, json: bool) -> Result<()> {
+    let mut out = String::new();
+    render_status(root, json, &mut out)?;
+    print!("{out}");
+    Ok(())
+}
+
+/// Render the `status` report into `out` (no printing), so the command and
+/// its tests share one formatter.
+fn render_status(root: &Path, json: bool, out: &mut String) -> Result<()> {
+    use zoder_core::scratch_status::ScratchStatus;
+
+    // Recompute live statistics from disk instead of returning a possibly
+    // stale `.status.json`. The previously recorded `last_command` is
+    // carried over so the reported last operation is not lost. A refresh
+    // failure falls back to whatever was on disk rather than erroring the
+    // read-only status command.
+    //
+    // The refreshed file is written only while no reap command holds the
+    // root lock: a command records its id in the same file, and a status
+    // read that loaded the file before the command finished and saved it
+    // after would erase that id (a retry would then sweep again). While a
+    // command runs the status is still computed and reported, just not
+    // persisted.
+    let reap_lock = zoder_core::scratch_status::try_lock_reap_command(root)?;
+    let mut status = if root.join(".status.json").exists() {
+        ScratchStatus::load(root)?
+    } else {
+        ScratchStatus::new(root)?
+    };
+    let refreshed = if reap_lock.is_some() {
+        status.update(root)
+    } else {
+        status.refresh(root)
+    };
+    if let Err(e) = refreshed {
+        eprintln!("warning: failed to refresh scratch status: {}", e);
+    }
+    drop(reap_lock);
+
+    if json {
+        out.push_str(&serde_json::to_string_pretty(&status)?);
+        out.push('\n');
+    } else {
+        out.push_str(&format!("Scratch status at {}\n", root.display()));
+        out.push_str(&format!("  Updated: {}\n", status.updated_at));
+        out.push_str(&format!("  Filesystem: {}\n", status.fs));
+        out.push_str(&format!("  Backend: {}\n", status.backend));
+        out.push_str(&format!("  Total: {} bytes\n", status.total_bytes));
+        out.push_str(&format!("  Free: {} bytes\n", status.free_bytes));
+        out.push_str(&format!("  Used: {:.1}%\n", status.used_pct));
+        out.push_str(&format!("  Inodes used: {:.1}%\n", status.inodes_used_pct));
+        out.push_str(&format!("\nRuns ({}):\n", status.runs.len()));
+        for run in &status.runs {
+            out.push_str(&format!(
+                "  {} - {} ({} bytes, {})\n",
+                run.job_id.as_deref().unwrap_or("unknown"),
+                run.purpose,
+                run.bytes,
+                run.state
+            ));
+        }
+        out.push_str("\nStorage breakdown:\n");
+        out.push_str(&format!("  Run bytes: {}\n", status.run_bytes));
+        out.push_str(&format!("  Trash bytes: {}\n", status.trash_bytes));
+        out.push_str(&format!("  Keep bytes: {}\n", status.keep_bytes));
+
+        if let Some(ref cmd) = status.last_command {
+            out.push_str("\nLast command:\n");
+            out.push_str(&format!("  ID: {}\n", cmd.id));
+            out.push_str(&format!("  Level: {}\n", cmd.level));
+            out.push_str(&format!("  Status: {}\n", cmd.status));
+            out.push_str(&format!("  Freed: {} bytes\n", cmd.freed_bytes));
+            out.push_str(&format!("  Detail: {}\n", cmd.detail));
+        }
+    }
+
+    Ok(())
+}
+
+/// Execute a reap command at the specified level. Returns exit code (0=done, 3=partial, 4=refused).
+fn execute_reap_command(
+    root: &Path,
+    level: &str,
+    target_free_pct: Option<u32>,
+    older_than_secs: Option<u64>,
+    command_id: Option<&str>,
+) -> Result<i32> {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    use zoder_core::scratch_status::{LastCommand, ScratchStatus};
+
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+
+    // A bad level or id is a usage error (the command never ran), reported as
+    // an error rather than as the protocol's "refused" outcome (exit 4).
+    if level != "normal" && level != "preemptive" && level != "emergency" {
+        anyhow::bail!(
+            "invalid level: {} (expected normal, preemptive, or emergency)",
+            level
+        );
+    }
+    if let Some(cmd_id) = command_id {
+        zoder_core::scratch_status::validate_command_id(cmd_id)?;
+    }
+
+    // One reap command per root at a time: the honored-id check, the sweep
+    // and the recording of the id are one unit, so a retry racing the
+    // original waits here and then replays the recorded result instead of
+    // sweeping a second time or overwriting the first result.
+    let _reap_lock = zoder_core::scratch_status::lock_reap_command(root)?;
+
+    // Load or create status
+    let mut status = if root.join(".status.json").exists() {
+        ScratchStatus::load(root)?
+    } else {
+        ScratchStatus::new(root)?
+    };
+
+    // Check for command idempotence: if command_id was already honored, do
+    // not sweep again. Still refresh the filesystem statistics and persist
+    // them so the reported free space is truthful and `.status.json` is not
+    // left stale (a retry must not look completely full), and map the stored
+    // status through the same done/partial/other exit codes as a fresh run so
+    // a retried partial command keeps exit 3.
+    if let Some(cmd_id) = command_id {
+        if let Some(last_cmd) = status.last_command.clone() {
+            if last_cmd.id == cmd_id {
+                eprintln!("Command {} already honored, skipping", cmd_id);
+
+                // Refresh and persist live stats, keeping the recorded
+                // `last_command`. If the refresh fails (e.g. a transient
+                // statvfs error) fall back to the stored values rather than
+                // reporting 0% free, which would read as "completely full".
+                let stats_ok = status.update(root).is_ok();
+                if !stats_ok && status.total_bytes == 0 {
+                    // No usable stored totals either: say unknown, not full.
+                    eprintln!(
+                        "warning: could not refresh scratch free-space stats for command {}",
+                        cmd_id
+                    );
+                }
+                // Unknown totals report null, never 0 (which reads as full).
+                let current_free_pct: Option<u32> = if status.total_bytes > 0 {
+                    Some(((status.free_bytes as f64 / status.total_bytes as f64) * 100.0) as u32)
+                } else {
+                    None
+                };
+                let target_pct = target_free_pct.unwrap_or(25);
+
+                println!(
+                    "{}",
+                    serde_json::to_string(&serde_json::json!({
+                        "command_id": cmd_id,
+                        "level": last_cmd.level,
+                        "freed_bytes": last_cmd.freed_bytes,
+                        "status": last_cmd.status,
+                        "already_honored": true,
+                        "current_free_pct": current_free_pct,
+                        "target_free_pct": target_pct,
+                    }))?
+                );
+
+                return Ok(exit_code_for_status(&last_cmd.status));
+            }
+        }
+    }
+
+    // Refresh filesystem stats BEFORE making decisions about refuse-new
+    status.compute_filesystem_stats(root)?;
+    status.detect_filesystem(root)?;
+
+    let refuse_new_path = root.join(".refuse-new");
+    let target_pct = target_free_pct.unwrap_or(25);
+
+    // Execute sweep based on level (always sweep, even in emergency mode)
+    let scratch_cfg = match zoder_core::config::Config::load_unvalidated() {
+        Ok(cfg) => cfg.scratch,
+        Err(_) => zoder_core::config::ScratchConfig::default(),
+    };
+
+    let manager = ScratchManager::from_scratch_config_with_root(&scratch_cfg, root.to_path_buf())?;
+    let report = manager.sweep(false, older_than_secs)?;
+
+    // For preemptive and emergency, run one extra pass over `.trash` to
+    // finish disposed runs at once. Finished runs are NOT live directories:
+    // `ScratchDir::do_dispose` writes the `done`/`failed` terminal state only
+    // AFTER renaming the directory into `.trash`, and the sweep above already
+    // finishes `.trash`. This pass therefore only disposes an aged `.trash`
+    // entry that the sweep's own `older_than` filter held back; it never
+    // touches a live directory and never ages from a missing `start_unix`
+    // (age comes from the terminal `heartbeat_unix`, the moment the run
+    // finished; an entry without a trustworthy timestamp is left alone).
+    let mut extra_freed = 0u64;
+    let mut finished_runs_disposed = 0u64;
+
+    if level == "preemptive" || level == "emergency" {
+        // Use the provided older_than_secs, or default to 2 hours (7200 seconds)
+        let min_age = older_than_secs.unwrap_or(7200);
+        let now_ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+
+        let trash_dir = root.join(".trash");
+        // Tolerate a read_dir failure on the whole directory (the sweep
+        // already finished trash) rather than aborting the command, and skip
+        // any single unreadable entry.
+        let trash_entries = if trash_dir.is_dir() {
+            match fs::read_dir(&trash_dir) {
+                Ok(entries) => Some(entries),
+                Err(e) => {
+                    eprintln!("warning: could not read {}: {}", trash_dir.display(), e);
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        if let Some(entries) = trash_entries {
+            // `flatten` skips an entry the read failed on.
+            for entry in entries.flatten() {
+                let path = entry.path();
+
+                // Skip symlinks and non-directories
+                if path.is_symlink() || !path.is_dir() {
+                    continue;
+                }
+
+                let lease_path = path.join(".zoder-scratch.json");
+                if !lease_path.exists() {
+                    continue;
+                }
+
+                let Ok(content) = fs::read_to_string(&lease_path) else {
+                    continue;
+                };
+                let Ok(lease) = serde_json::from_str::<serde_json::Value>(&content) else {
+                    continue;
+                };
+
+                let state = lease.get("state").and_then(|v| v.as_str()).unwrap_or("");
+
+                // Age from the terminal time (heartbeat_unix is refreshed to
+                // the moment of disposal). A missing timestamp means the age
+                // is unknown, so leave the entry for a later sweep rather
+                // than treating it as ancient.
+                let terminal_unix = lease.get("heartbeat_unix").and_then(|v| v.as_u64());
+                let age = match terminal_unix {
+                    Some(ts) => now_ts.saturating_sub(ts),
+                    None => continue,
+                };
+
+                // Only dispose done/failed runs older than min_age
+                if (state == "done" || state == "failed") && age >= min_age {
+                    // Measure size BEFORE deletion
+                    let size = ScratchManager::dir_size_public(&path).unwrap_or(0);
+
+                    // Delete the directory
+                    match fs::remove_dir_all(&path) {
+                        Ok(()) => {
+                            extra_freed = extra_freed.saturating_add(size);
+                            finished_runs_disposed += 1;
+                        }
+                        Err(e) => eprintln!("warning: could not remove {}: {}", path.display(), e),
+                    }
+                }
+            }
+        }
+    }
+
+    // After sweep, refresh stats. A refresh failure (e.g. a transient
+    // statvfs error) must NOT abort the command before it records
+    // `last_command`: doing so would leave a retry with no honored id and
+    // make it sweep again. Warn and keep whatever stats we already have.
+    //
+    // The free-space numbers drive the `.refuse-new` decision, so when the
+    // full refresh fails (an unreadable run entry, say) re-read the
+    // filesystem figures alone; if even that fails the post-sweep free space
+    // is unknown and `.refuse-new` is left as it is.
+    let mut stats_fresh = true;
+    if let Err(e) = status.update(root) {
+        eprintln!(
+            "warning: failed to refresh scratch status after sweep: {}",
+            e
+        );
+        stats_fresh = status.compute_filesystem_stats(root).is_ok();
+    }
+
+    let total_freed = report.bytes_freed.saturating_add(extra_freed);
+    let current_free_pct = if status.total_bytes > 0 {
+        ((status.free_bytes as f64 / status.total_bytes as f64) * 100.0) as u32
+    } else {
+        0
+    };
+    let free_pct_known = (stats_fresh && status.total_bytes > 0).then_some(current_free_pct);
+
+    // Manage refuse-new based on emergency state and current free space
+    // Emergency mode: create refuse-new if below target, remove if recovered
+    // Non-emergency: remove refuse-new if it exists and space has recovered
+    match refuse_new_action(level, free_pct_known, target_pct, refuse_new_path.exists()) {
+        RefuseNew::Create => fs::write(&refuse_new_path, format!("Created at {}\n", now))?,
+        RefuseNew::Remove => fs::remove_file(&refuse_new_path)?,
+        RefuseNew::Keep => {}
+    }
+
+    // Determine command status based on whether goals were met (unknown free
+    // space cannot meet a target)
+    let target_met = free_pct_known.is_some_and(|pct| pct >= target_pct);
+    let cmd_status = if total_freed > 0 && target_met {
+        "done"
+    } else if total_freed > 0 {
+        // Freed some space but didn't reach target
+        "partial"
+    } else {
+        // Nothing freed - could be done (nothing to do) or failed
+        // Check if there was anything to reap
+        if report.trash_completed == 0
+            && report.dead_leases_disposed == 0
+            && report.keeps_expired == 0
+            && finished_runs_disposed == 0
+        {
+            "done" // Nothing to reap, so we're done
+        } else {
+            "partial" // Something was reaped but target not met
+        }
+    };
+
+    // Record last command if command_id provided
+    if let Some(cmd_id) = command_id {
+        status.last_command = Some(LastCommand {
+            id: cmd_id.to_string(),
+            at: now,
+            level: level.to_string(),
+            freed_bytes: total_freed,
+            status: cmd_status.to_string(),
+            detail: format!(
+                "Sweep: {} trash, {} dead leases, {} keeps expired, {} finished runs disposed. Free: {} (target {}%)",
+                report.trash_completed,
+                report.dead_leases_disposed,
+                report.keeps_expired,
+                finished_runs_disposed,
+                free_pct_label(free_pct_known),
+                target_pct
+            ),
+        });
+    }
+
+    // Persist the post-sweep stats whether or not an id was given, so
+    // `.status.json` is not left stale after a manual reap.
+    status.save(root)?;
+
+    // Print JSON line with result
+    let result = serde_json::json!({
+        "command_id": command_id,
+        "level": level,
+        "freed_bytes": total_freed,
+        "status": cmd_status,
+        "trash_completed": report.trash_completed,
+        "dead_leases_disposed": report.dead_leases_disposed,
+        "keeps_expired": report.keeps_expired,
+        "finished_runs_disposed": finished_runs_disposed,
+        "current_free_pct": free_pct_known,
+        "target_free_pct": target_pct,
+    });
+    println!("{}", serde_json::to_string(&result)?);
+
+    // Determine exit code: 0=done, 3=partial (budget or target not reached), 4=refused
+    //
+    // Per protocol:
+    // - 0 (done): command completed and met target_free_pct, or had nothing to do
+    // - 3 (partial): command ran but freed bytes yet target_free_pct not reached
+    // - 4 (refused): invalid level, or the command was rejected before execution
+    //
+    // Emergency mode does NOT change the exit code semantics: if the sweep ran
+    // but failed to reach target, that is "partial" (3), not "refused" (4).
+    // The .refuse-new file (created above) gates NEW scratch dir creation
+    // separately; the exit code reflects command execution outcome.
+    let exit_code = exit_code_for_status(cmd_status);
+
+    Ok(exit_code)
+}
+
+/// Render a free-space percentage for the recorded detail line; unknown
+/// space reads "unknown", never 0% (which reads as a full disk).
+fn free_pct_label(free_pct: Option<u32>) -> String {
+    free_pct.map_or_else(|| "unknown".to_string(), |pct| format!("{pct}%"))
+}
+
+/// What a reap command does to the `.refuse-new` marker.
+#[derive(Debug, PartialEq, Eq)]
+enum RefuseNew {
+    Create,
+    Remove,
+    Keep,
+}
+
+/// Decide the `.refuse-new` action. Emergency mode creates the marker below
+/// the target and removes it once space has recovered; other levels only
+/// remove it on recovery. Unknown free space (`None`) changes nothing: a
+/// failed stats read must neither block scratch creation nor lift a block.
+fn refuse_new_action(
+    level: &str,
+    free_pct: Option<u32>,
+    target_pct: u32,
+    exists: bool,
+) -> RefuseNew {
+    let Some(pct) = free_pct else {
+        return RefuseNew::Keep;
+    };
+    match (level == "emergency", pct < target_pct, exists) {
+        (true, true, false) => RefuseNew::Create,
+        (true, false, true) => RefuseNew::Remove,
+        (false, false, true) => RefuseNew::Remove,
+        _ => RefuseNew::Keep,
+    }
+}
+
+/// Map a stored command status (done/partial/other) to its process exit
+/// code. Shared by the fresh-run path and the already-honored replay so a
+/// retry reports the same outcome the first run did.
+fn exit_code_for_status(status: &str) -> i32 {
+    match status {
+        "done" => 0,
+        "partial" => 3,
+        _ => 4,
+    }
+}
+
 /// Calculate directory size recursively with depth limit
 fn calculate_dir_size(path: &PathBuf) -> Result<u64> {
     fn size_recursive(path: &PathBuf, depth: u32) -> Result<u64> {
@@ -448,5 +935,401 @@ mod tests {
             out.contains("Kept: 2"),
             "the Kept counter must count .keep entries: {out:?}"
         );
+    }
+
+    /// Write a `.trash` entry (a disposed run) with a terminal lease whose
+    /// `heartbeat_unix` is `terminal_ts`. Pass `None` to omit the field.
+    fn write_trash_entry(root: &Path, name: &str, state: &str, terminal_ts: Option<u64>) {
+        let dir = root.join(".trash").join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("payload.bin"), vec![0u8; 4096]).unwrap();
+        let mut lease = serde_json::json!({
+            "version": 1,
+            "pid": 1234,
+            "host": "test-host",
+            "start_unix": 1,
+            "purpose": "build",
+            "state": state,
+        });
+        if let Some(ts) = terminal_ts {
+            lease["heartbeat_unix"] = serde_json::json!(ts);
+        }
+        std::fs::write(
+            dir.join(".zoder-scratch.json"),
+            serde_json::to_string(&lease).unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn already_honored_retry_preserves_status_and_does_not_sweep() {
+        use zoder_core::scratch_status::{LastCommand, ScratchStatus};
+
+        let guard = temp_root();
+        let root = guard.path().to_path_buf();
+
+        // A real dead-lease candidate the sweep WOULD remove if it ran.
+        write_lease(&root.join("stale-run"), "build", 999_999, "running");
+
+        // Seed the status file with a partial command already honored.
+        let mut status = ScratchStatus::new(&root).unwrap();
+        status.last_command = Some(LastCommand {
+            id: "cmd-partial".to_string(),
+            at: 1000,
+            level: "normal".to_string(),
+            freed_bytes: 123,
+            status: "partial".to_string(),
+            detail: "seeded".to_string(),
+        });
+        status.save(&root).unwrap();
+
+        let dir_still_there = root.join("stale-run").exists();
+
+        let exit =
+            execute_reap_command(&root, "normal", Some(25), Some(0), Some("cmd-partial")).unwrap();
+
+        // The retry keeps the original `partial` outcome (exit 3), not success.
+        assert_eq!(exit, 3, "a retried partial command must exit 3");
+
+        // No second sweep: the dead-lease candidate is still on disk.
+        assert_eq!(
+            root.join("stale-run").exists(),
+            dir_still_there,
+            "an already-honored retry must not sweep the filesystem"
+        );
+
+        // The recorded command survives verbatim, but the retry still
+        // refreshes the on-disk status so `.status.json` is not left frozen.
+        let reloaded = ScratchStatus::load(&root).unwrap();
+        let last = reloaded.last_command.clone().unwrap();
+        assert_eq!(last.id, "cmd-partial");
+        assert_eq!(last.status, "partial");
+        assert!(
+            reloaded.updated_at >= status.updated_at,
+            "a retry must refresh the persisted updated_at timestamp"
+        );
+        assert!(
+            reloaded.total_bytes > 0 && reloaded.free_bytes > 0,
+            "the retry must persist live free-space stats, not the seeded zeros"
+        );
+    }
+
+    #[test]
+    fn a_reap_command_waits_while_another_holds_the_root_lock() {
+        use zoder_core::scratch_status::{lock_reap_command, ScratchStatus};
+
+        let guard = temp_root();
+        let root = guard.path().to_path_buf();
+        let held = lock_reap_command(&root).unwrap();
+
+        let thread_root = root.clone();
+        let handle = std::thread::spawn(move || {
+            execute_reap_command(&thread_root, "normal", Some(0), None, Some("cmd-locked"))
+        });
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        assert!(
+            !handle.is_finished(),
+            "the command must wait for the lock, not run beside its holder"
+        );
+        assert!(
+            ScratchStatus::load(&root).unwrap().last_command.is_none(),
+            "nothing is recorded while the lock is held elsewhere"
+        );
+
+        drop(held);
+        let exit = handle.join().unwrap().unwrap();
+        assert_eq!(exit, 0);
+        let last = ScratchStatus::load(&root).unwrap().last_command.unwrap();
+        assert_eq!(last.id, "cmd-locked");
+    }
+
+    #[test]
+    fn concurrent_commands_with_one_id_record_one_result_and_a_readable_status() {
+        use zoder_core::scratch_status::ScratchStatus;
+
+        let guard = temp_root();
+        let root = guard.path().to_path_buf();
+        // A foreign-host lease whose heartbeat is stale far beyond the window:
+        // the sweep reaps it, so exactly one run has real work to record.
+        let stale = root.join("stale-run");
+        std::fs::create_dir_all(&stale).unwrap();
+        let long_ago = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            - 10_000_000;
+        let lease = serde_json::json!({
+            "version": 1,
+            "pid": 0,
+            "host": "test-host",
+            "start_unix": long_ago,
+            "heartbeat_unix": long_ago,
+            "purpose": "build",
+            "state": "running",
+            "cap_bytes": 0,
+        });
+        std::fs::write(
+            stale.join(".zoder-scratch.json"),
+            serde_json::to_string(&lease).unwrap(),
+        )
+        .unwrap();
+
+        let handles: Vec<_> = (0..6)
+            .map(|_| {
+                let r = root.clone();
+                std::thread::spawn(move || {
+                    execute_reap_command(&r, "normal", Some(0), None, Some("cmd-race"))
+                })
+            })
+            .collect();
+        let exits: Vec<i32> = handles
+            .into_iter()
+            .map(|h| h.join().unwrap().unwrap())
+            .collect();
+        assert!(
+            exits.iter().all(|e| *e == exits[0]),
+            "every caller reports the one recorded outcome: {exits:?}"
+        );
+
+        let status = ScratchStatus::load(&root).expect("status stays parseable after the race");
+        let last = status.last_command.unwrap();
+        assert_eq!(last.id, "cmd-race");
+        assert!(
+            last.detail.contains("1 dead leases"),
+            "the recorded result is the run that swept, not a later no-op: {}",
+            last.detail
+        );
+    }
+
+    #[test]
+    fn a_bad_level_or_command_id_is_an_error_not_a_refusal() {
+        let guard = temp_root();
+        let root = guard.path().to_path_buf();
+
+        let level = execute_reap_command(&root, "bogus", Some(25), None, Some("cmd-ok"));
+        assert!(level.is_err(), "an invalid level is a usage error");
+
+        for bad in ["", "../escape", "a/b", ".hidden"] {
+            let res = execute_reap_command(&root, "normal", Some(25), None, Some(bad));
+            assert!(res.is_err(), "command id {bad:?} must be rejected");
+        }
+        assert!(
+            !root.join(".status.json").exists(),
+            "a rejected command writes nothing"
+        );
+    }
+
+    #[test]
+    fn a_manual_reap_without_an_id_still_persists_fresh_stats() {
+        use zoder_core::scratch_status::ScratchStatus;
+
+        let guard = temp_root();
+        let root = guard.path().to_path_buf();
+        let exit = execute_reap_command(&root, "normal", Some(0), None, None).unwrap();
+        assert_eq!(exit, 0);
+        let status = ScratchStatus::load(&root).unwrap();
+        assert!(status.last_command.is_none());
+        assert!(
+            status.total_bytes > 0,
+            "stats are persisted even with no command id"
+        );
+    }
+
+    #[test]
+    fn status_while_a_reap_command_runs_reports_but_never_rewrites_the_file() {
+        use zoder_core::scratch_status::{lock_reap_command, LastCommand, ScratchStatus};
+
+        let guard = temp_root();
+        let root = guard.path().to_path_buf();
+        let mut status = ScratchStatus::new(&root).unwrap();
+        status.last_command = Some(LastCommand {
+            id: "cmd-recorded".to_string(),
+            at: 1000,
+            level: "emergency".to_string(),
+            freed_bytes: 7,
+            status: "done".to_string(),
+            detail: "seeded".to_string(),
+        });
+        status.save(&root).unwrap();
+        let before = std::fs::read_to_string(root.join(".status.json")).unwrap();
+
+        let held = lock_reap_command(&root).unwrap();
+        let mut out = String::new();
+        render_status(&root, true, &mut out).unwrap();
+        assert!(
+            out.contains("cmd-recorded"),
+            "the report still shows the last command"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join(".status.json")).unwrap(),
+            before,
+            "a status read must not rewrite the file while a command holds the lock"
+        );
+
+        drop(held);
+        let mut out = String::new();
+        render_status(&root, true, &mut out).unwrap();
+        let reloaded = ScratchStatus::load(&root).unwrap();
+        assert_eq!(reloaded.last_command.unwrap().id, "cmd-recorded");
+        assert!(
+            reloaded.total_bytes > 0,
+            "with no command running the refreshed stats are persisted"
+        );
+    }
+
+    #[test]
+    fn a_replay_reports_the_original_level() {
+        use zoder_core::scratch_status::{LastCommand, ScratchStatus};
+
+        let guard = temp_root();
+        let root = guard.path().to_path_buf();
+        let mut status = ScratchStatus::new(&root).unwrap();
+        status.last_command = Some(LastCommand {
+            id: "cmd-lvl".to_string(),
+            at: 1000,
+            level: "emergency".to_string(),
+            freed_bytes: 0,
+            status: "done".to_string(),
+            detail: "seeded".to_string(),
+        });
+        status.save(&root).unwrap();
+        let exit = execute_reap_command(&root, "normal", Some(25), None, Some("cmd-lvl")).unwrap();
+        assert_eq!(exit, 0);
+        assert!(
+            !root.join(".refuse-new").exists(),
+            "a replay never re-runs the refuse-new lifecycle"
+        );
+    }
+
+    #[test]
+    fn unknown_free_space_is_labelled_unknown_not_zero() {
+        assert_eq!(free_pct_label(None), "unknown");
+        assert_eq!(free_pct_label(Some(0)), "0%");
+        assert_eq!(free_pct_label(Some(37)), "37%");
+    }
+
+    #[test]
+    fn refuse_new_follows_the_level_and_ignores_unknown_free_space() {
+        use RefuseNew::{Create, Keep, Remove};
+        // emergency: below target creates, recovered removes
+        assert_eq!(refuse_new_action("emergency", Some(10), 25, false), Create);
+        assert_eq!(refuse_new_action("emergency", Some(10), 25, true), Keep);
+        assert_eq!(refuse_new_action("emergency", Some(40), 25, true), Remove);
+        assert_eq!(refuse_new_action("emergency", Some(40), 25, false), Keep);
+        // other levels never create, remove on recovery only
+        assert_eq!(refuse_new_action("normal", Some(10), 25, false), Keep);
+        assert_eq!(refuse_new_action("normal", Some(10), 25, true), Keep);
+        assert_eq!(refuse_new_action("preemptive", Some(40), 25, true), Remove);
+        // unknown free space changes nothing at any level
+        for level in ["normal", "preemptive", "emergency"] {
+            for exists in [false, true] {
+                assert_eq!(refuse_new_action(level, None, 25, exists), Keep);
+            }
+        }
+    }
+
+    #[test]
+    fn already_honored_done_retry_exits_zero() {
+        use zoder_core::scratch_status::{LastCommand, ScratchStatus};
+
+        let guard = temp_root();
+        let root = guard.path().to_path_buf();
+        let mut status = ScratchStatus::new(&root).unwrap();
+        status.last_command = Some(LastCommand {
+            id: "cmd-done".to_string(),
+            at: 1000,
+            level: "normal".to_string(),
+            freed_bytes: 0,
+            status: "done".to_string(),
+            detail: "seeded".to_string(),
+        });
+        status.save(&root).unwrap();
+
+        let exit = execute_reap_command(&root, "normal", Some(25), None, Some("cmd-done")).unwrap();
+        assert_eq!(exit, 0, "a retried done command must exit 0");
+    }
+
+    #[test]
+    fn preemptive_disposes_aged_terminal_trash_but_not_live_or_untimed() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let guard = temp_root();
+        let root = guard.path().to_path_buf();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let two_hours = 7200;
+        let old_ts = now - (two_hours + 600);
+
+        // A live non-dot dir whose loose lease claims `done`: must be left
+        // untouched (finished runs never live as live directories).
+        write_lease(&root.join("live-done"), "build", 1, "done");
+
+        // Aged terminal entries in `.trash` with a real timestamp: disposed.
+        write_trash_entry(&root, "old-done", "done", Some(old_ts));
+        write_trash_entry(&root, "old-failed", "failed", Some(old_ts));
+
+        // Missing timestamp: age unknown, never disposed.
+        write_trash_entry(&root, "no-ts", "done", None);
+
+        // Fresh terminal entry: younger than the threshold, kept.
+        write_trash_entry(&root, "fresh-done", "done", Some(now));
+
+        let _ = execute_reap_command(&root, "preemptive", Some(25), Some(two_hours), None).unwrap();
+
+        assert!(
+            !root.join(".trash/old-done").exists(),
+            "aged done trash entry must be disposed"
+        );
+        assert!(
+            !root.join(".trash/old-failed").exists(),
+            "aged failed trash entry must be disposed"
+        );
+        assert!(
+            root.join(".trash/no-ts").exists(),
+            "an entry without a timestamp must not be treated as epoch"
+        );
+        assert!(
+            root.join(".trash/fresh-done").exists(),
+            "a fresh trash entry must be kept"
+        );
+        assert!(
+            root.join("live-done").exists(),
+            "a live directory must never be disposed by the extra pass"
+        );
+    }
+
+    #[test]
+    fn sweep_records_last_command_despite_unreadable_sibling_lease() {
+        use zoder_core::scratch_status::ScratchStatus;
+
+        let guard = temp_root();
+        let root = guard.path().to_path_buf();
+
+        // A sibling live dir with a corrupt lease: collect_runs must skip it
+        // instead of failing the whole status update.
+        let bad = root.join("bad-sibling");
+        std::fs::create_dir_all(&bad).unwrap();
+        std::fs::write(bad.join(".zoder-scratch.json"), "{ not json").unwrap();
+
+        let exit =
+            execute_reap_command(&root, "normal", Some(0), None, Some("cmd-corrupt")).unwrap();
+        // Nothing to reap and free >= 0%: done.
+        assert_eq!(exit, 0);
+
+        // The command was recorded even though the sibling lease is broken,
+        // so a retry is recognized as already honored.
+        let reloaded = ScratchStatus::load(&root).unwrap();
+        let last = reloaded.last_command.expect("last_command must be saved");
+        assert_eq!(last.id, "cmd-corrupt");
+    }
+
+    #[test]
+    fn exit_code_for_status_maps_all_statuses() {
+        assert_eq!(exit_code_for_status("done"), 0);
+        assert_eq!(exit_code_for_status("partial"), 3);
+        assert_eq!(exit_code_for_status("refused"), 4);
+        assert_eq!(exit_code_for_status("anything-else"), 4);
     }
 }

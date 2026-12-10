@@ -3266,7 +3266,19 @@ async fn dispatch_command(cli: &Cli) -> anyhow::Result<()> {
             json,
         }) => cmd_finops(sub, since.as_deref(), until.as_deref(), *window_days, *json).await,
         Some(Cmd::Providers) => cmd_providers(cli.json),
-        Some(Cmd::Scratch { cmd }) => crate::scratch_cli::run_scratch_command(cmd.clone()).await,
+        Some(Cmd::Scratch { cmd }) => {
+            // The scratch command channel reports its outcome as an exit
+            // code (0 done, 3 partial, 4 refused). The async command handler
+            // returns that code instead of terminating the process itself;
+            // the terminal `telemetry::exit` lives here, next to the other
+            // commands that end the process (see `cmd_gate`, `cmd_finops`),
+            // so the async runtime is not torn down from inside a handler.
+            let code = crate::scratch_cli::run_scratch_command(cmd.clone()).await?;
+            if code != 0 {
+                telemetry::exit(code);
+            }
+            Ok(())
+        }
         Some(Cmd::Config { validate }) => cmd_config(*validate),
         Some(Cmd::Init { profile, force }) => cmd_init(*profile, *force),
         Some(Cmd::Refresh { force }) => cmd_refresh(cli, *force).await,
