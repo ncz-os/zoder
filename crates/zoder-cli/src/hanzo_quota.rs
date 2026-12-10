@@ -707,8 +707,11 @@ mod tests {
         // the outer guard or forever).
         let permit_wait = Duration::from_millis(200);
         let _held = zoder_core::hanzo::acquire_call_slot().await;
+        // The client timeout is far larger than the permit wait on purpose: the
+        // permit timeout must be the limiting factor, so a slow request cannot
+        // fail with a client timeout and mask the permit behaviour under test.
         let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(2))
+            .timeout(Duration::from_secs(10))
             .build()
             .unwrap();
         let started = Instant::now();

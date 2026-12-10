@@ -947,7 +947,12 @@ pub(crate) const WATCHDOG_TEARDOWN_BUDGET: Duration = Duration::from_secs(3);
 /// reap what they left behind, close the sessions; the same order, the same
 /// plan, a bounded wait.
 pub(crate) async fn watchdog_teardown(plan: Option<ReapPlan>, socket: &Path, budget: Duration) {
-    cancel_recorded_sessions(socket, cancel_budget_for(deployment_for_reap())).await;
+    // The deployment profile is read from config files. Load it off the async
+    // worker so a blocking read cannot stall the executor on the exit path.
+    let cancel_budget = tokio::task::spawn_blocking(|| cancel_budget_for(deployment_for_reap()))
+        .await
+        .unwrap_or_else(|_| cancel_budget_for(zoder_core::config::DeploymentMode::default()));
+    cancel_recorded_sessions(socket, cancel_budget).await;
     if let Some(plan) = plan {
         let socket = socket.to_path_buf();
         // Reaping scans /proc and signals with blocking syscalls; run it off
