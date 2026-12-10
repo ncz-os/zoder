@@ -207,3 +207,59 @@ fn finops_tags_new_fields_are_invisible_when_unset_and_round_trip_when_set() {
     assert_eq!(back.served_model_claimed.as_deref(), Some("zen-coder"));
     assert_eq!(back.provider_identity_verified, Some(false));
 }
+
+#[tokio::test]
+async fn an_intermittent_401_from_hanzo_is_retryable_and_not_a_spent_allowance() {
+    let home = IsolatedHome::new();
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(401).set_body_string("{\"code\":\"unauthorized\"}"))
+        .mount(&server)
+        .await;
+    let p = OpenAiProvider::new(&cfg("hanzo", &format!("{}/v1", server.uri()))).unwrap();
+    let err = p.stream_chat(&req(), None).await.unwrap_err();
+    assert_eq!(err.status, Some(401));
+    assert!(
+        err.retryable(),
+        "Hanzo 401 is transient and must be retried"
+    );
+    let state_path = default_state_path().expect("home is set");
+    assert!(state_path.starts_with(home.home()));
+    assert!(
+        !load_state(&state_path).is_exhausted_at(Utc::now() + ChronoDuration::seconds(1)),
+        "a 401 must never be treated as a spent allowance"
+    );
+}
+
+#[tokio::test]
+async fn a_401_from_another_provider_stays_a_permanent_caller_error() {
+    let _home = IsolatedHome::new();
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(401).set_body_string("{}"))
+        .mount(&server)
+        .await;
+    let p = OpenAiProvider::new(&cfg("plain", &format!("{}/v1", server.uri()))).unwrap();
+    let err = p.stream_chat(&req(), None).await.unwrap_err();
+    assert_eq!(err.status, Some(401));
+    assert!(!err.retryable());
+}
+
+#[tokio::test]
+async fn a_hanzo_400_stays_a_permanent_caller_error() {
+    let _home = IsolatedHome::new();
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(400).set_body_string("{\"msg\":\"model not available\"}"),
+        )
+        .mount(&server)
+        .await;
+    let p = OpenAiProvider::new(&cfg("hanzo", &format!("{}/v1", server.uri()))).unwrap();
+    let err = p.stream_chat(&req(), None).await.unwrap_err();
+    assert_eq!(err.status, Some(400));
+    assert!(!err.retryable());
+}
