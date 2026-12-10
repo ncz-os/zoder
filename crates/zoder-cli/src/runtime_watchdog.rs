@@ -186,26 +186,43 @@ pub type ExitAction = Box<dyn Fn(i32) + Send + Sync>;
 /// [`std::process::exit`] with the decided code.
 ///
 /// The thread that runs this is a plain OS thread (see
-/// [`RuntimeWatchdog::spawn_timer`]), so a small current-thread Tokio runtime is
-/// built here for the async teardown. That runtime owns no command work: the
-/// command task lives on the main runtime and is abandoned when the process
-/// exits.
+/// [`RuntimeWatchdog::spawn_timer`]), so the bound is a plain thread deadline,
+/// not an async timeout: the WHOLE teardown runs on its own thread with its own
+/// current-thread runtime and the caller waits on a channel for
+/// [`crate::reaper::watchdog_teardown_deadline`]. A hung config filesystem
+/// inside the teardown (a stuck `Config::load`) therefore cannot keep the
+/// watchdog from reaching `process::exit`: the deadline fires and the process
+/// exits with the decided code, logging the cut-off.
 pub fn process_exit_action(reap_plan: Option<ReapPlan>) -> ExitAction {
     Box::new(move |code| {
-        if let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-        {
-            runtime.block_on(async {
-                crate::reaper::watchdog_teardown(
-                    reap_plan.clone(),
-                    &crate::engine_socket_path(),
-                    WATCHDOG_TEARDOWN_BUDGET,
-                )
-                .await;
-            });
-        }
-        std::process::exit(code);
+        let exit = move |cut_off: bool| {
+            if cut_off {
+                // Same JSON-mode split as `oplog!`, but written straight to
+                // stderr: this can run on the timer thread after a hung
+                // teardown, where a lazily installed tracing subscriber would
+                // print nothing and the cut-off would go unrecorded.
+                let deadline_ms = crate::reaper::watchdog_teardown_deadline().as_millis();
+                match crate::telemetry::format() {
+                    crate::telemetry::LogFormat::Human => eprintln!(
+                        "[zoder] watchdog teardown did not finish within {deadline_ms} ms; \
+                         exiting anyway"
+                    ),
+                    crate::telemetry::LogFormat::Json => eprintln!(
+                        r#"{{"level":"info","component":"zoder","message":"watchdog teardown did not finish within {deadline_ms} ms; exiting anyway"}}"#
+                    ),
+                }
+            }
+            std::process::exit(code);
+        };
+        let plan = reap_plan.clone();
+        let socket = crate::engine_socket_path();
+        let finished = crate::reaper::run_teardown_bounded(
+            crate::reaper::watchdog_teardown_deadline(),
+            async move {
+                crate::reaper::watchdog_teardown(plan, &socket, WATCHDOG_TEARDOWN_BUDGET).await;
+            },
+        );
+        exit(!finished);
     })
 }
 
@@ -835,6 +852,10 @@ where
     // run spawned, then `process::exit` with the claimed code. The teardown runs
     // on the timer thread, so it fires even while the command blocks its thread.
     watchdog.set_exit_action(process_exit_action(watchdog.reap_plan()));
+    // Mark the SIGTERM dump owed now, at install, so the reaper's own signal
+    // handler waits (bounded) for it even when it reaches its gate before this
+    // watchdog's signal task has run.
+    crate::reaper::note_watchdog_installed();
     let previous = replace_current(Arc::clone(&watchdog));
     install_signal_handlers();
     let result = watchdog.run(future).await;
@@ -885,6 +906,9 @@ async fn finish_ok_path<T>(
         std::process::exit(code);
     }
     restore_current(previous);
+    // The command finished normally, so no diagnostic is owed any more: a
+    // SIGTERM that lands after this must not wait for a dump that never comes.
+    crate::reaper::clear_watchdog_dump_owed();
     value
 }
 
@@ -964,15 +988,23 @@ fn install_signal_handlers() {
 /// deterministic hand-off on the reaper's completion signal, not a fixed
 /// sleep: the bounded timeout only covers a reaper that never signals.
 async fn handle_sigterm(watchdog: &RuntimeWatchdog) {
-    // If a runtime/idle expiry already claimed the exit, it is tearing down and
-    // will exit itself; do not emit a second dump or a different code. It has
-    // already written its dump (the timer thread publishes dump-done before its
-    // exit action runs), so publish the same state here too: the reaper's
-    // SIGTERM handler must not wait the full hand-off timeout for a dump that is
-    // already on disk.
+    let code = handle_sigterm_bounded(watchdog, SIGNAL_HANDOFF_TIMEOUT).await;
+    std::process::exit(code);
+}
+
+/// The body of [`handle_sigterm`] with the hand-off wait as a parameter, so a
+/// test can drive it against a reaper that never signals without waiting the
+/// production timeout.
+async fn handle_sigterm_bounded(watchdog: &RuntimeWatchdog, handoff: Duration) -> i32 {
+    // If a runtime/idle expiry already claimed the exit, it owns the dump and
+    // the process exit. Stand down WITHOUT publishing dump-done: an expiry's
+    // dump is a stderr line first and then a bounded ledger append, and the
+    // reaper exits as soon as it sees the announcement, so publishing here
+    // could truncate that ledger line. The timer thread publishes dump-done
+    // itself once `try_expire` has finished; the reaper's own bound covers a
+    // timer that never does.
     if !watchdog.claim_exit(SIGTERM_EXIT_CODE) {
-        publish_stand_down_dump_done();
-        return;
+        return SIGTERM_EXIT_CODE;
     }
     // Mark the dump in flight BEFORE writing it, so the reaper's handler (which
     // may clean up and check the flag before this dump lands) knows to wait.
@@ -985,28 +1017,23 @@ async fn handle_sigterm(watchdog: &RuntimeWatchdog) {
     // for it to finish and exit. If no reaper handler is installed (reaping
     // disabled) the wait times out and we exit with the agreed code, so the
     // process never hangs and the code never diverges.
-    let reaper_exited = crate::reaper::wait_for_signal_teardown(SIGNAL_HANDOFF_TIMEOUT).await;
+    let reaper_exited = crate::reaper::wait_for_signal_teardown(handoff).await;
     if reaper_exited {
         // The reaper publishes its code and exits; mirror it on the paths where
         // it is still unwinding so a lost race cannot pick a different code.
-        let code = crate::reaper::signal_exit_code().unwrap_or(SIGTERM_EXIT_CODE);
-        std::process::exit(code);
+        return crate::reaper::signal_exit_code().unwrap_or(SIGTERM_EXIT_CODE);
     }
-    std::process::exit(SIGTERM_EXIT_CODE);
+    SIGTERM_EXIT_CODE
 }
 
-/// The SIGTERM handler's stand-down path: another path (a runtime/idle expiry)
-/// already claimed the exit and wrote its dump, so publish dump-done and let the
-/// waiting reaper proceed immediately instead of timing out (defect 4).
-fn publish_stand_down_dump_done() {
-    crate::reaper::notify_watchdog_dumped();
-}
-
-/// Test entry point for the stand-down path, so a reaper test can assert that
-/// the refusal-to-claim branch publishes dump-done.
+/// Test entry point: run the SIGTERM handler body with a short hand-off wait
+/// and return the code it would exit with, instead of exiting the test process.
 #[cfg(test)]
-pub(crate) fn publish_stand_down_dump_done_for_test() {
-    publish_stand_down_dump_done();
+pub(crate) async fn handle_sigterm_bounded_for_test(
+    watchdog: &RuntimeWatchdog,
+    handoff: Duration,
+) -> i32 {
+    handle_sigterm_bounded(watchdog, handoff).await
 }
 
 #[cfg(not(unix))]
