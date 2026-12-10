@@ -51,16 +51,23 @@ pub enum ScratchCommand {
     },
 }
 
-/// Execute a scratch CLI command
-pub async fn run_scratch_command(command: ScratchCommand) -> Result<()> {
-    match command {
+/// Execute a scratch CLI command.
+///
+/// Returns the process exit code the caller should use: 0 for the ordinary
+/// commands, and for `reap-command` the code the reap resolved to (0 done,
+/// 3 partial, 4 refused). The caller performs the actual process exit so this
+/// function never terminates the process from inside an async call stack.
+pub async fn run_scratch_command(command: ScratchCommand) -> Result<i32> {
+    let exit_code = match command {
         ScratchCommand::Ls { json } => {
             let root = get_scratch_root()?;
             list_scratch_dirs(&root, json)?;
+            0
         }
         ScratchCommand::Usage => {
             let root = get_scratch_root()?;
             show_usage(&root)?;
+            0
         }
         ScratchCommand::Reap {
             dry_run,
@@ -94,10 +101,12 @@ pub async fn run_scratch_command(command: ScratchCommand) -> Result<()> {
             println!("  Dead leases disposed: {}", report.dead_leases_disposed);
             println!("  Keeps expired: {}", report.keeps_expired);
             println!("  Bytes freed: {}", report.bytes_freed);
+            0
         }
         ScratchCommand::Status { json } => {
             let root = get_scratch_root()?;
             show_status(&root, json)?;
+            0
         }
         ScratchCommand::ReapCommand {
             level,
@@ -111,19 +120,17 @@ pub async fn run_scratch_command(command: ScratchCommand) -> Result<()> {
                 None => None,
             };
 
-            let exit_code = execute_reap_command(
+            execute_reap_command(
                 &root,
                 &level,
                 target_free_pct,
                 older_than_secs,
                 command_id.as_deref(),
-            )?;
-
-            std::process::exit(exit_code);
+            )?
         }
-    }
+    };
 
-    Ok(())
+    Ok(exit_code)
 }
 
 /// Get the scratch root directory
@@ -462,20 +469,32 @@ fn execute_reap_command(
     };
 
     // Check for command idempotence: if command_id was already honored, do
-    // not sweep again. Still refresh the filesystem stats so the reported
-    // free space is truthful (a retry must not look completely full), and
-    // map the stored status through the same done/partial/other exit codes
-    // as a fresh run so a retried partial command keeps exit 3.
+    // not sweep again. Still refresh the filesystem statistics and persist
+    // them so the reported free space is truthful and `.status.json` is not
+    // left stale (a retry must not look completely full), and map the stored
+    // status through the same done/partial/other exit codes as a fresh run so
+    // a retried partial command keeps exit 3.
     if let Some(cmd_id) = command_id {
         if let Some(last_cmd) = status.last_command.clone() {
             if last_cmd.id == cmd_id {
                 eprintln!("Command {} already honored, skipping", cmd_id);
 
-                let current_free_pct = match status.compute_filesystem_stats(root) {
-                    Ok(()) if status.total_bytes > 0 => {
-                        ((status.free_bytes as f64 / status.total_bytes as f64) * 100.0) as u32
-                    }
-                    _ => 0,
+                // Refresh and persist live stats, keeping the recorded
+                // `last_command`. If the refresh fails (e.g. a transient
+                // statvfs error) fall back to the stored values rather than
+                // reporting 0% free, which would read as "completely full".
+                let stats_ok = status.update(root).is_ok();
+                if !stats_ok && status.total_bytes == 0 {
+                    // No usable stored totals either: say unknown, not full.
+                    eprintln!(
+                        "warning: could not refresh scratch free-space stats for command {}",
+                        cmd_id
+                    );
+                }
+                let current_free_pct = if status.total_bytes > 0 {
+                    ((status.free_bytes as f64 / status.total_bytes as f64) * 100.0) as u32
+                } else {
+                    0
                 };
                 let target_pct = target_free_pct.unwrap_or(25);
 
@@ -534,9 +553,23 @@ fn execute_reap_command(
             .as_secs();
 
         let trash_dir = root.join(".trash");
-        if trash_dir.is_dir() {
-            for entry in fs::read_dir(&trash_dir)? {
-                let entry = entry?;
+        // Tolerate a read_dir failure on the whole directory (the sweep
+        // already finished trash) rather than aborting the command, and skip
+        // any single unreadable entry.
+        let trash_entries = if trash_dir.is_dir() {
+            match fs::read_dir(&trash_dir) {
+                Ok(entries) => Some(entries),
+                Err(e) => {
+                    eprintln!("warning: could not read {}: {}", trash_dir.display(), e);
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        if let Some(entries) = trash_entries {
+            // `flatten` skips an entry the read failed on.
+            for entry in entries.flatten() {
                 let path = entry.path();
 
                 // Skip symlinks and non-directories
@@ -574,9 +607,12 @@ fn execute_reap_command(
                     let size = ScratchManager::dir_size_public(&path).unwrap_or(0);
 
                     // Delete the directory
-                    if fs::remove_dir_all(&path).is_ok() {
-                        extra_freed = extra_freed.saturating_add(size);
-                        finished_runs_disposed += 1;
+                    match fs::remove_dir_all(&path) {
+                        Ok(()) => {
+                            extra_freed = extra_freed.saturating_add(size);
+                            finished_runs_disposed += 1;
+                        }
+                        Err(e) => eprintln!("warning: could not remove {}: {}", path.display(), e),
                     }
                 }
             }
@@ -885,7 +921,6 @@ mod tests {
         });
         status.save(&root).unwrap();
 
-        let free_before = std::fs::read_to_string(root.join(".status.json")).unwrap();
         let dir_still_there = root.join("stale-run").exists();
 
         let exit =
@@ -894,22 +929,27 @@ mod tests {
         // The retry keeps the original `partial` outcome (exit 3), not success.
         assert_eq!(exit, 3, "a retried partial command must exit 3");
 
-        // The stored status and last_command are unchanged (no second sweep).
-        let after = std::fs::read_to_string(root.join(".status.json")).unwrap();
-        assert_eq!(
-            after, free_before,
-            "an already-honored retry must not rewrite the stored status"
-        );
+        // No second sweep: the dead-lease candidate is still on disk.
         assert_eq!(
             root.join("stale-run").exists(),
             dir_still_there,
             "an already-honored retry must not sweep the filesystem"
         );
 
+        // The recorded command survives verbatim, but the retry still
+        // refreshes the on-disk status so `.status.json` is not left frozen.
         let reloaded = ScratchStatus::load(&root).unwrap();
-        let last = reloaded.last_command.unwrap();
+        let last = reloaded.last_command.clone().unwrap();
         assert_eq!(last.id, "cmd-partial");
         assert_eq!(last.status, "partial");
+        assert!(
+            reloaded.updated_at >= status.updated_at,
+            "a retry must refresh the persisted updated_at timestamp"
+        );
+        assert!(
+            reloaded.total_bytes > 0 && reloaded.free_bytes > 0,
+            "the retry must persist live free-space stats, not the seeded zeros"
+        );
     }
 
     #[test]
