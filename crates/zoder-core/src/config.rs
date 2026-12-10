@@ -3012,7 +3012,7 @@ impl ContextConfig {
 /// cap_bytes = 0               # max bytes per run (0 = unlimited)
 /// keep_failed_hours = 24      # keep failed runs this long
 /// stale_after_s = 600         # lease stale window
-/// backend = "plain"           # "plain" or "btrfs" (default: auto-detect)
+/// backend = "auto"            # auto | plain (dir) | btrfs (default: auto)
 /// sweep_budget_s = 30         # sweep time budget
 /// ```
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -3033,7 +3033,9 @@ pub struct ScratchConfig {
     /// Seconds before a lease is considered stale (default 600).
     #[serde(default = "default_scratch_stale_after_s")]
     pub stale_after_s: u64,
-    /// Backend override: `"plain"` or `"btrfs"`. Absent means auto-detect.
+    /// Backend override: `"auto"` (detect), `"plain"` (alias `"dir"`), or
+    /// `"btrfs"`. Absent means `"auto"`; honored by
+    /// [`crate::scratch::BackendPreference`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backend: Option<String>,
     /// Sweep time budget in seconds (default 30).
