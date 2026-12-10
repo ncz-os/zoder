@@ -28,6 +28,7 @@ mod review_context;
 mod review_diff;
 mod review_filter;
 mod reviewer_pool;
+mod scratch_cli;
 mod sop;
 mod telemetry;
 mod utilization;
