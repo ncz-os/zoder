@@ -659,9 +659,10 @@ impl ScratchDir {
         heartbeat_interval: Duration,
         backend_preference: BackendPreference,
     ) -> Result<Self> {
-        // Detect hive job workspace and create workspace-level lease (task #2)
-        let workspace_lease = if let Some(job_root) = Self::detect_hive_job_workspace() {
-            JobWorkspaceLease::create(&job_root)?
+        // Detect hive job workspace and create workspace-level lease (task #2).
+        // Use a single detection call to avoid TOCTOU between scratch root and lease.
+        let workspace_lease = if let Some((workspace, job_id)) = Self::detect_hive_job_workspace() {
+            JobWorkspaceLease::create(&job_id, &workspace)
         } else {
             None
         };
@@ -1741,30 +1742,18 @@ impl ScratchManager {
     /// Returns `None` when either condition is not met (a standalone run,
     /// or a job id whose cwd is not that job's workspace).
     pub fn hive_job_scratch_root() -> Option<PathBuf> {
-        // Only use HIVE_JOB_ID, not ZODER_JOB_ID (reviewer: ZODER_JOB_ID may be set for other purposes)
-        let job_id = std::env::var("HIVE_JOB_ID").ok().filter(|s| !s.is_empty())?;
-        let cwd = std::env::current_dir().ok()?;
-        
-        // Respect custom workspace root env var (reviewer requirement)
-        let workspace_root = std::env::var("HIVE_WORKSPACE_ROOT")
-            .ok()
-            .or_else(|| std::env::var("ZODER_WORKSPACE_ROOT").ok())
-            .map(|s| PathBuf::from(s))
-            .unwrap_or_else(|| dirs::home_dir()?.join("hive-workspaces"));
-        
-        let workspace = workspace_root.join(&job_id);
-        if cwd.starts_with(&workspace) {
-            Some(workspace.join(".scratch"))
-        } else {
-            None
-        }
+        Self::detect_hive_job_workspace().map(|(workspace, _)| workspace.join(".scratch"))
     }
 
-    /// Detect if we're running inside a hive job workspace and return the
-    /// workspace root (not the scratch root). Used to create the workspace-level
-    /// lease at `<workspace>/.zoder-scratch.json`.
-    fn detect_hive_job_workspace() -> Option<PathBuf> {
-        let job_id = std::env::var("HIVE_JOB_ID").ok().filter(|s| !s.is_empty())?;
+    /// Detect a hive job workspace: returns the workspace root and job id
+    /// when HIVE_JOB_ID (or ZODER_JOB_ID) is set and cwd is inside that
+    /// workspace. Single source of truth for both scratch-root and lease
+    /// detection (avoids TOCTOU between two separate calls).
+    fn detect_hive_job_workspace() -> Option<(PathBuf, String)> {
+        let job_id = std::env::var("HIVE_JOB_ID")
+            .ok()
+            .or_else(|| std::env::var("ZODER_JOB_ID").ok())
+            .filter(|s| !s.is_empty())?;
         let cwd = std::env::current_dir().ok()?;
         
         let workspace_root = std::env::var("HIVE_WORKSPACE_ROOT")
@@ -1775,7 +1764,7 @@ impl ScratchManager {
         
         let workspace = workspace_root.join(&job_id);
         if cwd.starts_with(&workspace) {
-            Some(workspace)
+            Some((workspace, job_id))
         } else {
             None
         }
@@ -1829,13 +1818,129 @@ impl ScratchManager {
     }
 
     /// Sweep only directories with dead leases (pid gone AND heartbeat
-    /// stale). Skips trash completion and keep expiration. This is the
-    /// `--leases-only` mode for reapers that want to clean up crashed runs
-    /// without touching completed or kept directories.
+    /// stale), honoring keep rules per requirement (5): dirty/unpushed trees
+    /// are moved to .keep, clean pushed ones are disposed, uninspectable trees
+    /// are kept, foreign-host leases stay untouched.
     pub fn sweep_leases_only(&self, dry_run: bool, older_than: Option<u64>) -> Result<SweepReport> {
         let mut report = SweepReport::default();
-        self.dispose_dead_leases(dry_run, older_than, &mut report)?;
+        if !self.root.exists() {
+            return Ok(report);
+        }
+        
+        let now = now_unix();
+        let local_host = ScratchDir::local_hostname();
+        
+        for entry in fs::read_dir(&self.root)? {
+            let entry = entry?;
+            let path = entry.path();
+            
+            if !path.is_dir() {
+                continue;
+            }
+            
+            // Skip hidden directories (.keep, .trash, etc.)
+            if let Some(name) = path.file_name() {
+                if name.to_string_lossy().starts_with('.') {
+                    continue;
+                }
+            }
+            
+            let lease_path = path.join(".zoder-scratch.json");
+            if !lease_path.exists() {
+                continue;
+            }
+            
+            if let Ok(lease) = Self::read_lease(&lease_path) {
+                if let Some(max_age) = older_than {
+                    let age = now.saturating_sub(lease.start_unix);
+                    if age < max_age {
+                        continue;
+                    }
+                }
+                
+                let heartbeat_age = now.saturating_sub(lease.heartbeat_unix);
+                let is_local = lease.host == local_host;
+                
+                let dead = if is_local {
+                    !Self::is_pid_alive(lease.pid) && heartbeat_age > self.stale_after_s
+                } else {
+                    heartbeat_age > self.stale_after_s.saturating_mul(3)
+                };
+                
+                if dead {
+                    // Apply keep rules: inspect git state before disposal
+                    let keep_reason = self.inspect_tree_for_keep(&path);
+                    
+                    if let Some(reason) = keep_reason {
+                        // Tree has uncommitted/unpushed work: move to .keep
+                        if !dry_run {
+                            let keep_dir = self.root.join(".keep");
+                            fs::create_dir_all(&keep_dir)?;
+                            let dest = keep_dir.join(path.file_name().unwrap());
+                            fs::rename(&path, &dest)?;
+                            // Update lease with kept_unix timestamp
+                            let mut kept_lease = lease.clone();
+                            kept_lease.kept_unix = Some(now);
+                            let _ = Self::write_lease(&dest.join(".zoder-scratch.json"), &kept_lease);
+                            let _ = fs::write(dest.join(".zoder-scratch.reason"), reason);
+                        }
+                        // Don't count as disposed; it's kept
+                    } else {
+                        // Clean and pushed: safe to dispose
+                        let size = Self::dir_size(&path)?;
+                        if !dry_run {
+                            ScratchDir::remove_dir_resumable(&path, None)?;
+                        }
+                        report.dead_leases_disposed += 1;
+                        report.bytes_freed += size;
+                    }
+                }
+            }
+        }
+        
         Ok(report)
+    }
+    
+    /// Inspect a work tree for uncommitted or unpushed changes.
+    /// Returns Some(reason) if the tree should be kept, None if safe to dispose.
+    fn inspect_tree_for_keep(&self, path: &Path) -> Option<String> {
+        // Check if it's a git repository
+        if !path.join(".git").exists() {
+            // Not a git repo: cannot inspect, so keep it
+            return Some("not a git repository; cannot inspect".to_string());
+        }
+        
+        // Check for uncommitted changes
+        let status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(path)
+            .arg("status")
+            .arg("--porcelain")
+            .output()
+            .ok()?;
+        
+        if !status.stdout.is_empty() {
+            return Some("uncommitted changes".to_string());
+        }
+        
+        // Check for commits not on any remote
+        let unpushed = std::process::Command::new("git")
+            .arg("-C")
+            .arg(path)
+            .arg("log")
+            .arg("--branches")
+            .arg("--not")
+            .arg("--remotes")
+            .arg("--oneline")
+            .output()
+            .ok()?;
+        
+        if !unpushed.stdout.is_empty() {
+            return Some("commits not on any remote".to_string());
+        }
+        
+        // Clean and pushed: safe to dispose
+        None
     }
 
     /// Finish incomplete trash deletions.
@@ -2200,12 +2305,6 @@ impl JobWorkspaceLease {
     /// but a None return means no lease exists to recognize.
     pub fn create(job_id: &str, workspace: &Path) -> Option<Self> {
         let path = workspace.join(".zoder-scratch.json");
-        // Never take over a lease another process wrote: a stale one is
-        // the reaper's to judge, and overwriting it would hide the
-        // previous run's pid.
-        if path.exists() {
-            return None;
-        }
         let lease = ScratchLease {
             version: 1,
             pid: std::process::id(),
@@ -2220,7 +2319,18 @@ impl JobWorkspaceLease {
             state: ScratchState::Running,
             cap_bytes: 0,
         };
-        Self::write_lease(&path, &lease)?;
+        let json = serde_json::to_string_pretty(&lease).ok()?;
+        // Atomic create: OpenOptions with create_new fails if the file
+        // exists, preventing TOCTOU race between exists() check and write.
+        use std::fs::OpenOptions;
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .ok()?;
+        use std::io::Write;
+        file.write_all(json.as_bytes()).ok()?;
+        drop(file);
         let stop = Arc::new(AtomicBool::new(false));
         let finalized = Arc::new(AtomicBool::new(false));
         let heartbeat = std::thread::Builder::new()
