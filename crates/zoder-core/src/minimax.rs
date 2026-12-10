@@ -373,10 +373,10 @@ impl ProviderQuotaState {
     ///   own — headroom reads routable, a still-full window holds the provider
     ///   until that window's relief. This is what stops an expired explicit
     ///   reset from permanently shadowing every later refresh: without it,
-    ///   `now < reset` short-circuits to `false` forever and a subsequent
-    ///   `zoder quota minimax` refresh showing an exhausted interval/weekly
-    ///   window would be silently ignored until another 429 overwrote the
-    ///   limit.
+    ///   `now >= reset` would short-circuit to `false` forever and a
+    ///   subsequent `zoder quota minimax` refresh showing an exhausted
+    ///   interval/weekly window would be silently ignored until another 429
+    ///   overwrote the limit.
     /// * A refresh strictly postdating any limit clears a null-reset limit
     ///   when it shows headroom; when it shows a full window it holds the
     ///   provider until the LATEST reset of the windows it reports full — the
@@ -432,26 +432,7 @@ impl ProviderQuotaState {
             _ => false,
         };
         if refresh_newer {
-            let remains = self.last_remains.as_ref().expect("guarded above");
-            let refreshed_at = self.refreshed_at.expect("guarded above");
-            if !remains.is_exhausted() {
-                // The newest evidence shows headroom: any older limit is
-                // stale and the provider is routable.
-                return false;
-            }
-            // The newest evidence reports a full window: hold the provider
-            // until the LATEST reset of the windows that are full (the 5-hour
-            // reset, the weekly reset, or the later of the two). A null-reset
-            // limit must not release the provider at the 5-hour boundary
-            // while the weekly window is still full.
-            if let Some(relief) = remains
-                .exhausted_until_from_base(refreshed_at)
-                .or_else(|| remains.exhausted_until())
-                .or_else(|| remains.interval_window_end())
-            {
-                return now < relief;
-            }
-            return false;
+            return self.refresh_evidence_exhausted_at(now);
         }
         match &self.limit {
             // The limit is the newest evidence (or there is no refresh at
@@ -465,15 +446,19 @@ impl ProviderQuotaState {
             Some(limit) if limit.resets_at.is_none() => {
                 let mut bound = limit.observed_at
                     + chrono::TimeDelta::seconds(DEFAULT_EXHAUSTED_GRACE_SECS as i64);
-                if let (Some(remains), Some(refreshed_at)) = (&self.last_remains, self.refreshed_at)
-                {
-                    // A refresh that strictly PREDATES the limit, or is
+                // Bound the null-reset limit by the refresh evidence. Every
+                // arm below either extends or shortens `bound` and falls
+                // through to the single `now < bound` return at the end of
+                // this arm, so the match is exhaustive and no path escapes
+                // without a bool.
+                match (&self.last_remains, self.refreshed_at) {
+                    // A refresh strictly PREDATES the limit, or is
                     // contemporaneous with it (the live fault shape: the
                     // refresh froze at the same instant the limit was
                     // observed), still names the window the observation
                     // landed in: its verdict bounds the limit. Only a NEWER
                     // refresh decides above, never here.
-                    if refreshed_at <= limit.observed_at {
+                    (Some(remains), Some(refreshed_at)) if refreshed_at <= limit.observed_at => {
                         if remains.is_exhausted() {
                             // The refresh's own verdict: a full window holds
                             // the provider until the relief the API names —
@@ -492,7 +477,12 @@ impl ProviderQuotaState {
                         // here. When the refresh names NO full window beyond
                         // the 5-hour one, a null-reset limit cannot outlive
                         // it (the window-end anchor); a full weekly window
-                        // keeps its own later relief above.
+                        // keeps its own later relief above. This anchor is
+                        // what relieves a pre-dating HEADROOM refresh: a
+                        // usable refresh with its window end still ahead of
+                        // the observation shortens the bound to that end
+                        // instead of holding the provider to the full grace
+                        // bound.
                         if !remains.weekly_exhausted() {
                             if let Some(end) = remains.interval_window_end() {
                                 if end > limit.observed_at {
@@ -501,6 +491,10 @@ impl ProviderQuotaState {
                             }
                         }
                     }
+                    // A refresh strictly NEWER than the limit (or no refresh
+                    // at all) cannot bound it here: the newer-evidence rules
+                    // above already decided, or the grace bound stands alone.
+                    _ => {}
                 }
                 now < bound
             }
@@ -1589,6 +1583,81 @@ mod tests {
                 .unwrap()
                 .is_exhausted_at(weekly_reset),
             "relieved once the full weekly window rolls over"
+        );
+    }
+
+    /// Review finding (high): a refresh that PREDATES a newer null-reset 429
+    /// and shows HEADROOM must relieve the provider well before the grace
+    /// bound — the pre-dating refresh is spent evidence (its window already
+    /// rolled over), so the bound is shortened to that window's end rather
+    /// than left at `observed_at + grace`. Without the relief the provider
+    /// stayed "exhausted" for the whole grace period after a refresh had
+    /// already shown headroom: the permanent-shadowing shape the surrounding
+    /// comment exists to prevent.
+    #[test]
+    fn predated_headroom_refresh_shortens_the_null_reset_bound() {
+        // The 429 lands first; the usable refresh is one minute OLDER and its
+        // 5-hour window ends 10 minutes after the refresh instant — INSIDE the
+        // 15-minute grace bound, and past the observation.
+        let observed = Utc.with_ymd_and_hms(2026, 12, 7, 4, 6, 19).unwrap();
+        let refreshed = observed - chrono::Duration::minutes(1);
+        let mut remains = parse_token_plan_remains(RECORDS_REMAINS_BODY)
+            .expect("recorded body parses")
+            .model_remains
+            .pop()
+            .unwrap();
+        let start = refreshed.timestamp_millis() - 60_000;
+        let interval_end_ms = refreshed.timestamp_millis() + 10 * 60 * 1000; // +10 min
+        remains.start_time = start;
+        remains.end_time = interval_end_ms;
+        remains.remains_time = 10 * 60 * 1000;
+        remains.weekly_end_time = interval_end_ms + 86_400_000;
+        remains.weekly_remains_time = 10 * 60 * 1000 + 86_400_000;
+        remains.current_interval_remaining_percent = 53; // headroom
+        remains.current_weekly_remaining_percent = 54; // headroom
+        assert!(
+            !remains.is_exhausted(),
+            "fixture: the pre-dating refresh shows headroom"
+        );
+        let window_end = remains.interval_window_end().expect("a positive end_time");
+        let grace_end = observed + chrono::Duration::seconds(DEFAULT_EXHAUSTED_GRACE_SECS as i64);
+        assert!(
+            window_end > observed,
+            "the fixture window end must be ahead of the observation"
+        );
+        assert!(
+            window_end < grace_end,
+            "the fixture window end must shorten the bound inside the grace period"
+        );
+
+        let mut state = QuotaState::default();
+        // Refresh FIRST (older), then the limit: the limit is the newer
+        // evidence, so refresh_newer is false and the limit arm decides.
+        state.record_remains("minimax-flash", remains, refreshed);
+        state.record_limit(
+            "minimax-flash",
+            TokenPlanLimit::new("minimax-flash", observed),
+        );
+        let s = state.provider("minimax-flash").unwrap();
+        assert!(
+            s.limit.is_some(),
+            "a pre-dating refresh does not clear the newer limit"
+        );
+        assert!(
+            s.is_exhausted_at(observed),
+            "the just-observed 429 is exhausted at its instant"
+        );
+        assert!(
+            s.is_exhausted_at(window_end - chrono::Duration::seconds(1)),
+            "held until the window end the pre-dating refresh names"
+        );
+        assert!(
+            !s.is_exhausted_at(window_end),
+            "the spent headroom refresh relieves the provider at the window end, not at the grace bound"
+        );
+        assert!(
+            !s.is_exhausted_at(grace_end),
+            "and never holds the provider to the full grace bound"
         );
     }
 
