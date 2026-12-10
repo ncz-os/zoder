@@ -647,11 +647,18 @@ fn execute_reap_command(
     // statvfs error) must NOT abort the command before it records
     // `last_command`: doing so would leave a retry with no honored id and
     // make it sweep again. Warn and keep whatever stats we already have.
+    //
+    // The free-space numbers drive the `.refuse-new` decision, so when the
+    // full refresh fails (an unreadable run entry, say) re-read the
+    // filesystem figures alone; if even that fails the post-sweep free space
+    // is unknown and `.refuse-new` is left as it is.
+    let mut stats_fresh = true;
     if let Err(e) = status.update(root) {
         eprintln!(
             "warning: failed to refresh scratch status after sweep: {}",
             e
         );
+        stats_fresh = status.compute_filesystem_stats(root).is_ok();
     }
 
     let total_freed = report.bytes_freed.saturating_add(extra_freed);
@@ -660,27 +667,21 @@ fn execute_reap_command(
     } else {
         0
     };
+    let free_pct_known = (stats_fresh && status.total_bytes > 0).then_some(current_free_pct);
 
     // Manage refuse-new based on emergency state and current free space
     // Emergency mode: create refuse-new if below target, remove if recovered
     // Non-emergency: remove refuse-new if it exists and space has recovered
-    if level == "emergency" {
-        if current_free_pct < target_pct {
-            if !refuse_new_path.exists() {
-                fs::write(&refuse_new_path, format!("Created at {}\n", now))?;
-            }
-        } else if refuse_new_path.exists() {
-            fs::remove_file(&refuse_new_path)?;
-        }
-    } else {
-        // Non-emergency: remove refuse-new if space has recovered
-        if refuse_new_path.exists() && current_free_pct >= target_pct {
-            fs::remove_file(&refuse_new_path)?;
-        }
+    match refuse_new_action(level, free_pct_known, target_pct, refuse_new_path.exists()) {
+        RefuseNew::Create => fs::write(&refuse_new_path, format!("Created at {}\n", now))?,
+        RefuseNew::Remove => fs::remove_file(&refuse_new_path)?,
+        RefuseNew::Keep => {}
     }
 
-    // Determine command status based on whether goals were met
-    let cmd_status = if total_freed > 0 && current_free_pct >= target_pct {
+    // Determine command status based on whether goals were met (unknown free
+    // space cannot meet a target)
+    let target_met = free_pct_known.is_some_and(|pct| pct >= target_pct);
+    let cmd_status = if total_freed > 0 && target_met {
         "done"
     } else if total_freed > 0 {
         // Freed some space but didn't reach target
@@ -752,6 +753,35 @@ fn execute_reap_command(
     let exit_code = exit_code_for_status(cmd_status);
 
     Ok(exit_code)
+}
+
+/// What a reap command does to the `.refuse-new` marker.
+#[derive(Debug, PartialEq, Eq)]
+enum RefuseNew {
+    Create,
+    Remove,
+    Keep,
+}
+
+/// Decide the `.refuse-new` action. Emergency mode creates the marker below
+/// the target and removes it once space has recovered; other levels only
+/// remove it on recovery. Unknown free space (`None`) changes nothing: a
+/// failed stats read must neither block scratch creation nor lift a block.
+fn refuse_new_action(
+    level: &str,
+    free_pct: Option<u32>,
+    target_pct: u32,
+    exists: bool,
+) -> RefuseNew {
+    let Some(pct) = free_pct else {
+        return RefuseNew::Keep;
+    };
+    match (level == "emergency", pct < target_pct, exists) {
+        (true, true, false) => RefuseNew::Create,
+        (true, false, true) => RefuseNew::Remove,
+        (false, false, true) => RefuseNew::Remove,
+        _ => RefuseNew::Keep,
+    }
 }
 
 /// Map a stored command status (done/partial/other) to its process exit
@@ -1163,6 +1193,26 @@ mod tests {
             !root.join(".refuse-new").exists(),
             "a replay never re-runs the refuse-new lifecycle"
         );
+    }
+
+    #[test]
+    fn refuse_new_follows_the_level_and_ignores_unknown_free_space() {
+        use RefuseNew::{Create, Keep, Remove};
+        // emergency: below target creates, recovered removes
+        assert_eq!(refuse_new_action("emergency", Some(10), 25, false), Create);
+        assert_eq!(refuse_new_action("emergency", Some(10), 25, true), Keep);
+        assert_eq!(refuse_new_action("emergency", Some(40), 25, true), Remove);
+        assert_eq!(refuse_new_action("emergency", Some(40), 25, false), Keep);
+        // other levels never create, remove on recovery only
+        assert_eq!(refuse_new_action("normal", Some(10), 25, false), Keep);
+        assert_eq!(refuse_new_action("normal", Some(10), 25, true), Keep);
+        assert_eq!(refuse_new_action("preemptive", Some(40), 25, true), Remove);
+        // unknown free space changes nothing at any level
+        for level in ["normal", "preemptive", "emergency"] {
+            for exists in [false, true] {
+                assert_eq!(refuse_new_action(level, None, 25, exists), Keep);
+            }
+        }
     }
 
     #[test]
