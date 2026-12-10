@@ -719,13 +719,16 @@ impl ScratchDir {
         //                    adopt into the in-memory copy
         //   Terminal(lease) — the lease is terminal on disk: adopt its
         //                    state, no write was performed
+        //   OwnershipLost(lease) — the on-disk lease belongs to another
+        //                    process (pid/host mismatch): adopt its state
+        //                    so the in-memory copy stops claiming ownership
         //   Failed{corrupt}— failure; `corrupt` distinguishes genuine
         //                    corruption (file gone/unparseable/write
-        //                    failed) from expected lifecycle events
-        //                    (ownership loss).
+        //                    failed) from other errors.
         enum Outcome {
             Adopted(ScratchLease),
             Terminal(ScratchLease),
+            OwnershipLost(ScratchLease),
             Failed { corrupt: bool },
         }
 
@@ -746,8 +749,10 @@ impl ScratchDir {
                 };
                 if lease.pid != pid || lease.host != host {
                     // Expected lifecycle event (another process settled or
-                    // replaced the lease), not corruption: no unknown flag.
-                    return Ok(Outcome::Failed { corrupt: false });
+                    // replaced the lease), not corruption: adopt the foreign
+                    // lease so the in-memory copy stops claiming ownership,
+                    // and return the error so the caller can react.
+                    return Ok(Outcome::OwnershipLost(lease));
                 }
                 if lease.state != ScratchState::Running {
                     // Terminal on disk: adopt the terminal state, no write.
@@ -769,6 +774,16 @@ impl ScratchDir {
                 self.lease = lease;
                 Ok(())
             }
+            Ok(Outcome::OwnershipLost(lease)) => {
+                // The on-disk lease belongs to another process. Adopt its
+                // state into the in-memory copy so the handle stops claiming
+                // ownership of a lease it no longer holds; the error is
+                // returned so the caller can react. The in-memory copy is
+                // NOT marked unknown (this is an expected lifecycle event,
+                // not corruption).
+                self.lease = lease;
+                Err(anyhow!("lease no longer owned by this handle"))
+            }
             Ok(Outcome::Failed { corrupt }) => {
                 if corrupt {
                     // Genuine corruption/unreachability: the in-memory copy
@@ -779,10 +794,7 @@ impl ScratchDir {
                         "heartbeat failed: lease unreadable or write failed"
                     ))
                 } else {
-                    // Expected lifecycle event: ownership loss. The error is
-                    // returned so the caller can react, but the in-memory
-                    // copy is NOT marked unknown.
-                    Err(anyhow!("lease no longer owned by this handle"))
+                    Err(anyhow!("heartbeat failed"))
                 }
             }
             Err(e) => Err(e),
@@ -922,6 +934,11 @@ impl ScratchDir {
         // the check and the write are one atomic critical section under
         // the flock. No other process holding the same lock can replace
         // the lease between the check and the write.
+        //
+        // The terminal lease write error is intentionally swallowed (the
+        // directory was disposed regardless, and a failed lease write must
+        // not block the disposal transition). The disposition and the trash
+        // entry record the outcome for auditing.
         let lease_path = trash_path.join(".zoder-scratch.json");
         let lock_path = lock_path_for(&lease_path);
         let pid = std::process::id();
@@ -1019,7 +1036,9 @@ impl ScratchDir {
             Err(e) => {
                 // The transition failed: the claim stays (one-way), the
                 // disposition records the failure, and the caller gets the
-                // error. The directory is still where it was.
+                // error. The directory is still where it was. The in-memory
+                // lease was NOT updated to `Kept` (see `do_keep`), so the
+                // handle's lease state is consistent with the filesystem.
                 self.disposition = Some(format!("kept: {} (transition failed: {})", reason, e));
                 return Err(e);
             }
@@ -1031,12 +1050,27 @@ impl ScratchDir {
     /// The body of [`ScratchDir::keep`]. Caller guarantees `settled == true`
     /// (the claim is never rolled back; on `Err` the handle stays claimed
     /// and the error is returned to the caller).
+    ///
+    /// The in-memory `lease.state` is updated to `Kept` ONLY AFTER the
+    /// filesystem transition (rename into `.keep`) succeeds: a failed
+    /// transition leaves the in-memory lease in its pre-transition state
+    /// (`Running`), so the handle never claims a `Kept` state that the
+    /// filesystem does not reflect. The disposition records the failure
+    /// (see [`ScratchDir::keep`]).
     fn do_keep(&mut self, reason: &str) -> Result<()> {
         self.stop_heartbeat();
 
-        self.lease.state = ScratchState::Kept;
-        self.lease.kept_unix = Some(now_unix());
-        self.lease.heartbeat_unix = now_unix();
+        // Build the kept-state lease (used for the terminal write and the
+        // reason file). The in-memory `self.lease` is NOT updated until the
+        // filesystem transition (rename into `.keep`) succeeds: a failed
+        // transition leaves the in-memory lease in its pre-transition state
+        // (`Running`), so the handle never claims a `Kept` state that the
+        // filesystem does not reflect.
+        let kept_unix = now_unix();
+        let mut kept_lease = self.lease.clone();
+        kept_lease.state = ScratchState::Kept;
+        kept_lease.kept_unix = Some(kept_unix);
+        kept_lease.heartbeat_unix = kept_unix;
 
         // Atomic rename to .keep FIRST (instant), then record the kept state
         // and the reason in the moved entry.
@@ -1049,9 +1083,19 @@ impl ScratchDir {
             .ok_or_else(|| anyhow!("scratch path has no file name"))?
             .to_string_lossy()
             .to_string();
-        let keep_path = keep_dir.join(&dir_name);
+        // Generate a unique sub-directory name within `.keep` to avoid
+        // collisions with existing kept directories. The name carries the
+        // original directory name plus a per-call counter and the pid, so
+        // two keeps of directories with the same name never collide.
+        let seq = LEASE_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let unique_name = format!("{}-kept-{}-{}", dir_name, std::process::id(), seq);
+        let keep_path = keep_dir.join(&unique_name);
         fs::rename(&self.path, &keep_path)
             .with_context(|| format!("failed to rename to keep: {}", keep_path.display()))?;
+
+        // The filesystem transition succeeded: NOW update the in-memory
+        // lease to reflect the kept state.
+        self.lease = kept_lease.clone();
 
         // Record the kept state in the moved entry's lease. Under the flock,
         // the on-disk lease is re-read and only overwritten while it still
@@ -1063,11 +1107,16 @@ impl ScratchDir {
         // No TOCTOU window: the ownership check and the write are one
         // atomic critical section inside the same `with_lease_lock`
         // closure, under the flock.
+        //
+        // The terminal lease write error is intentionally swallowed (the
+        // directory was kept regardless, and a failed lease write must not
+        // block the keep transition). The disposition and the `.reason`
+        // file record the outcome for auditing.
         let lease_path = keep_path.join(".zoder-scratch.json");
         let lock_path = lock_path_for(&lease_path);
         let pid = std::process::id();
-        let host = self.lease.host.clone();
-        let terminal = self.lease.clone();
+        let host = kept_lease.host.clone();
+        let terminal = kept_lease.clone();
         let _ = with_lease_lock(&lock_path, move || {
             let owns = match fs::read_to_string(&lease_path) {
                 Ok(content) => serde_json::from_str::<ScratchLease>(&content)
@@ -2033,18 +2082,84 @@ mod tests {
             ScratchDir::with_heartbeat(root, "test".to_string(), 0, Duration::from_millis(50))
                 .unwrap();
         let path = scratch.path().to_path_buf();
-        let dir_name = path.file_name().unwrap().to_string_lossy().to_string();
 
         scratch.keep("uncommitted changes").unwrap();
 
         assert!(!path.exists());
-        let kept = scratch.root.join(".keep").join(&dir_name);
-        wait_for("kept entry", || kept.exists().then_some(()));
+        // The kept entry is in `.keep` with a unique name (the original
+        // directory name plus a pid/counter suffix), not the original name.
+        let keep_dir = scratch.root.join(".keep");
+        let entries: Vec<_> = fs::read_dir(&keep_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().is_dir())
+            .collect();
+        assert_eq!(entries.len(), 1, "exactly one kept entry");
+        let kept = entries[0].path();
+        wait_for("kept entry", || kept.join(".reason").exists().then_some(()));
         assert!(kept.join(".reason").exists());
         let lease = lease_at(&kept);
         assert_eq!(lease.state, ScratchState::Kept);
         // The keep TTL is measured from the keep moment, not run start.
         assert!(lease.kept_unix.is_some());
+    }
+
+    #[test]
+    fn test_keep_unique_names_avoid_collision() {
+        // Two keeps of directories with the same name must not collide:
+        // the unique-name scheme (original name + pid + counter) ensures
+        // each kept entry gets a distinct path within `.keep`.
+        let mut env = EnvGuard::new();
+        let Some(temp_dir) = test_root(&mut env) else {
+            eprintln!("scratch test skipped: no non-tmpfs temp root available");
+            return;
+        };
+        let root = temp_dir.path().to_path_buf();
+
+        // Create two scratch directories with the same purpose (which
+        // produces the same base directory name).
+        let mut scratch1 = ScratchDir::with_heartbeat(
+            root.clone(),
+            "same".to_string(),
+            0,
+            Duration::from_millis(50),
+        )
+        .unwrap();
+        let mut scratch2 = ScratchDir::with_heartbeat(
+            root.clone(),
+            "same".to_string(),
+            0,
+            Duration::from_millis(50),
+        )
+        .unwrap();
+
+        // Both have the same base name; keep both.
+        scratch1.keep("first").unwrap();
+        scratch2.keep("second").unwrap();
+
+        // Both must be present in `.keep` with distinct names.
+        let keep_dir = root.join(".keep");
+        let entries: Vec<_> = fs::read_dir(&keep_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().is_dir())
+            .collect();
+        assert_eq!(
+            entries.len(),
+            2,
+            "two keeps with the same base name must not collide"
+        );
+
+        // Each kept entry has its own `.reason` file with the right text.
+        let mut reasons: Vec<String> = entries
+            .iter()
+            .map(|e| {
+                let reason_path = e.path().join(".reason");
+                fs::read_to_string(&reason_path).unwrap()
+            })
+            .collect();
+        reasons.sort();
+        assert_eq!(reasons, vec!["first".to_string(), "second".to_string()]);
     }
 
     #[test]
