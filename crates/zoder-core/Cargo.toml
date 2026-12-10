@@ -101,3 +101,7 @@ required-features = ["integration-tests"]
 name = "socket_lifetime_20261104"
 path = "tests/socket_lifetime_20261104.rs"
 required-features = ["integration-tests"]
+[[test]]
+name = "hanzo_quota"
+path = "tests/hanzo_quota.rs"
+required-features = ["integration-tests"]
