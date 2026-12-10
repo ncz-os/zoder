@@ -198,9 +198,11 @@ fn finops_tags_new_fields_are_invisible_when_unset_and_round_trip_when_set() {
     assert!(!text.contains("provider_identity_verified"), "{text}");
     let legacy: FinOpsTags = serde_json::from_str(r#"{"caller":"zoder"}"#).unwrap();
     assert_eq!(legacy.caller.as_deref(), Some("zoder"));
-    let mut set = FinOpsTags::default();
-    set.served_model_claimed = Some("zen-coder".into());
-    set.provider_identity_verified = Some(false);
+    let set = FinOpsTags {
+        served_model_claimed: Some("zen-coder".into()),
+        provider_identity_verified: Some(false),
+        ..Default::default()
+    };
     let back: FinOpsTags = serde_json::from_str(&serde_json::to_string(&set).unwrap()).unwrap();
     assert_eq!(back.served_model_claimed.as_deref(), Some("zen-coder"));
     assert_eq!(back.provider_identity_verified, Some(false));
