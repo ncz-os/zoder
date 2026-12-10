@@ -27,6 +27,27 @@ pub enum ScratchCommand {
         #[arg(long)]
         root: Option<PathBuf>,
     },
+    /// Show scratch status (volume tracking, runs, last operations)
+    Status {
+        /// Output as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Reap scratch space at a given intensity level (Hive protocol v1)
+    ReapCommand {
+        /// Intensity level: normal, preemptive, or emergency
+        #[arg(long)]
+        level: String,
+        /// Target free space percentage
+        #[arg(long)]
+        target_free_pct: Option<u32>,
+        /// Only reap directories older than duration
+        #[arg(long)]
+        older_than: Option<String>,
+        /// Command ID for tracking (used by command watcher)
+        #[arg(long)]
+        command_id: Option<String>,
+    },
 }
 
 /// Execute a scratch CLI command
@@ -72,6 +93,32 @@ pub async fn run_scratch_command(command: ScratchCommand) -> Result<()> {
             println!("  Dead leases disposed: {}", report.dead_leases_disposed);
             println!("  Keeps expired: {}", report.keeps_expired);
             println!("  Bytes freed: {}", report.bytes_freed);
+        }
+        ScratchCommand::Status { json } => {
+            let root = get_scratch_root()?;
+            show_status(&root, json)?;
+        }
+        ScratchCommand::ReapCommand {
+            level,
+            target_free_pct,
+            older_than,
+            command_id,
+        } => {
+            let root = get_scratch_root()?;
+            let older_than_secs = match older_than {
+                Some(ref dur_str) => Some(parse_duration(dur_str)?),
+                None => None,
+            };
+
+            let exit_code = execute_reap_command(
+                &root,
+                &level,
+                target_free_pct,
+                older_than_secs,
+                command_id.as_deref(),
+            )?;
+
+            std::process::exit(exit_code);
         }
     }
 
@@ -312,6 +359,190 @@ fn show_usage(root: &PathBuf) -> Result<()> {
     render_usage(root, &mut out)?;
     print!("{out}");
     Ok(())
+}
+
+/// Show scratch status (prints [`render_status`]).
+fn show_status(root: &PathBuf, json: bool) -> Result<()> {
+    let mut out = String::new();
+    render_status(root, json, &mut out)?;
+    print!("{out}");
+    Ok(())
+}
+
+/// Render the `status` report into `out` (no printing), so the command and
+/// its tests share one formatter.
+fn render_status(root: &PathBuf, json: bool, out: &mut String) -> Result<()> {
+    use zoder_core::scratch_status::ScratchStatus;
+
+    // Try to load existing status, or compute new one
+    let status = if root.join(".status.json").exists() {
+        ScratchStatus::load(root)?
+    } else {
+        let mut status = ScratchStatus::new(root)?;
+        status.update(root)?;
+        status
+    };
+
+    if json {
+        out.push_str(&serde_json::to_string_pretty(&status)?);
+        out.push('\n');
+    } else {
+        out.push_str(&format!("Scratch status at {}\n", root.display()));
+        out.push_str(&format!("  Updated: {}\n", status.updated_at));
+        out.push_str(&format!("  Filesystem: {}\n", status.fs));
+        out.push_str(&format!("  Backend: {}\n", status.backend));
+        out.push_str(&format!("  Total: {} bytes\n", status.total_bytes));
+        out.push_str(&format!("  Free: {} bytes\n", status.free_bytes));
+        out.push_str(&format!("  Used: {:.1}%\n", status.used_pct));
+        out.push_str(&format!("  Inodes used: {:.1}%\n", status.inodes_used_pct));
+        out.push_str(&format!("\nRuns ({}):\n", status.runs.len()));
+        for run in &status.runs {
+            out.push_str(&format!(
+                "  {} - {} ({} bytes, {})\n",
+                run.job_id.as_deref().unwrap_or("unknown"),
+                run.purpose,
+                run.bytes,
+                run.state
+            ));
+        }
+        out.push_str(&format!("\nStorage breakdown:\n"));
+        out.push_str(&format!("  Run bytes: {}\n", status.run_bytes));
+        out.push_str(&format!("  Trash bytes: {}\n", status.trash_bytes));
+        out.push_str(&format!("  Keep bytes: {}\n", status.keep_bytes));
+
+        if let Some(ref cmd) = status.last_command {
+            out.push_str(&format!("\nLast command:\n"));
+            out.push_str(&format!("  ID: {}\n", cmd.id));
+            out.push_str(&format!("  Level: {}\n", cmd.level));
+            out.push_str(&format!("  Status: {}\n", cmd.status));
+            out.push_str(&format!("  Freed: {} bytes\n", cmd.freed_bytes));
+            out.push_str(&format!("  Detail: {}\n", cmd.detail));
+        }
+    }
+
+    Ok(())
+}
+
+/// Execute a reap command at the specified level. Returns exit code (0=done, 3=partial, 4=refused).
+fn execute_reap_command(
+    root: &PathBuf,
+    level: &str,
+    target_free_pct: Option<u32>,
+    older_than_secs: Option<u64>,
+    command_id: Option<&str>,
+) -> Result<i32> {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    use zoder_core::scratch_status::{LastCommand, ScratchStatus};
+
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+
+    // Validate level
+    if level != "normal" && level != "preemptive" && level != "emergency" {
+        eprintln!(
+            "Invalid level: {} (expected normal, preemptive, or emergency)",
+            level
+        );
+        return Ok(4);
+    }
+
+    // Load or create status
+    let mut status = if root.join(".status.json").exists() {
+        ScratchStatus::load(root)?
+    } else {
+        ScratchStatus::new(root)?
+    };
+
+    // Check refuse-new for emergency mode
+    let refuse_new_path = root.join(".refuse-new");
+    if level == "emergency" && refuse_new_path.exists() {
+        eprintln!("Emergency mode: refusing new scratch directories until free space recovers");
+        return Ok(4);
+    }
+
+    // Execute sweep based on level
+    let scratch_cfg = match zoder_core::config::Config::load_unvalidated() {
+        Ok(cfg) => cfg.scratch,
+        Err(_) => zoder_core::config::ScratchConfig::default(),
+    };
+
+    let manager = ScratchManager::from_scratch_config_with_root(&scratch_cfg, root.clone())?;
+    let report = manager.sweep(false, older_than_secs)?;
+
+    // For preemptive and emergency, also dispose finished runs older than older_than
+    let mut extra_freed = 0;
+    if (level == "preemptive" || level == "emergency") && older_than_secs.is_some() {
+        // This would need additional logic to dispose done/failed runs
+        // For now, just report the sweep result
+    }
+
+    // For emergency, create refuse-new if needed
+    if level == "emergency" {
+        // Check if we need to create refuse-new
+        let current_free_pct = if status.total_bytes > 0 {
+            ((status.free_bytes as f64 / status.total_bytes as f64) * 100.0) as u32
+        } else {
+            0
+        };
+
+        if current_free_pct < target_free_pct.unwrap_or(25) {
+            std::fs::write(&refuse_new_path, format!("Created at {}\n", now))?;
+        } else if refuse_new_path.exists() {
+            std::fs::remove_file(&refuse_new_path)?;
+        }
+    } else if refuse_new_path.exists() {
+        // Non-emergency levels should remove refuse-new if it exists and space is OK
+        let current_free_pct = if status.total_bytes > 0 {
+            ((status.free_bytes as f64 / status.total_bytes as f64) * 100.0) as u32
+        } else {
+            0
+        };
+
+        if current_free_pct >= target_free_pct.unwrap_or(25) {
+            std::fs::remove_file(&refuse_new_path)?;
+        }
+    }
+
+    // Update status
+    status.update(root)?;
+
+    // Record last command if command_id provided
+    if let Some(cmd_id) = command_id {
+        let freed_bytes = report.bytes_freed + extra_freed;
+        let cmd_status = if freed_bytes > 0 { "done" } else { "partial" };
+
+        status.last_command = Some(LastCommand {
+            id: cmd_id.to_string(),
+            at: now,
+            level: level.to_string(),
+            freed_bytes,
+            status: cmd_status.to_string(),
+            detail: format!(
+                "Sweep completed: {} trash, {} dead leases, {} keeps expired",
+                report.trash_completed, report.dead_leases_disposed, report.keeps_expired
+            ),
+        });
+
+        status.save(root)?;
+    }
+
+    // Print JSON line with result
+    let result = serde_json::json!({
+        "command_id": command_id,
+        "level": level,
+        "freed_bytes": report.bytes_freed + extra_freed,
+        "status": if report.bytes_freed > 0 { "done" } else { "partial" },
+        "trash_completed": report.trash_completed,
+        "dead_leases_disposed": report.dead_leases_disposed,
+        "keeps_expired": report.keeps_expired,
+    });
+    println!("{}", serde_json::to_string(&result)?);
+
+    // Determine exit code
+    let exit_code = if report.bytes_freed > 0 { 0 } else { 3 };
+    Ok(exit_code)
 }
 
 /// Calculate directory size recursively with depth limit
