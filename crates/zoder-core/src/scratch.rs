@@ -66,6 +66,60 @@ pub enum Backend {
     Btrfs,
 }
 
+/// The operator's `[scratch] backend` preference. `Auto` detects Btrfs when
+/// the root sits on one; the other two force a backend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackendPreference {
+    Auto,
+    Plain,
+    Btrfs,
+}
+
+impl BackendPreference {
+    /// Parse the `[scratch] backend` string. Accepts `auto`, `plain` (and
+    /// the `dir` synonym) and `btrfs`; anything else is refused so a typo in
+    /// the config cannot silently pick the wrong backend.
+    pub fn parse(raw: &str) -> Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "plain" | "dir" => Ok(Self::Plain),
+            "btrfs" => Ok(Self::Btrfs),
+            other => Err(anyhow!(
+                "unknown [scratch] backend {other:?}: expected auto, plain (dir) or btrfs"
+            )),
+        }
+    }
+
+    /// The forced backend, or `None` for `Auto` (detect at creation time).
+    fn forced(self) -> Option<Backend> {
+        match self {
+            Self::Auto => None,
+            Self::Plain => Some(Backend::Plain),
+            Self::Btrfs => Some(Backend::Btrfs),
+        }
+    }
+}
+
+/// Refuse a value that is not exactly one safe path segment. The scratch
+/// directory is `<root>/<id>-<purpose>`, so a value holding a separator, a
+/// `..` component, a leading `.`, an absolute-path prefix, or a NUL would
+/// let a caller name a directory outside the validated root.
+fn validate_dir_segment(what: &str, value: &str) -> Result<()> {
+    let bad = value.is_empty()
+        || value == "."
+        || value == ".."
+        || value.starts_with('.')
+        || value.contains('\0')
+        || value.chars().any(|c| c == '/' || c == '\\');
+    if bad {
+        return Err(anyhow!(
+            "{what} {value:?} is not a single safe path segment \
+             (no '/', '\\', '..', leading '.' or NUL)"
+        ));
+    }
+    Ok(())
+}
+
 /// The caller's explicit outcome for a disposed run. Disposition is NEVER
 /// guessed from the reason text (the old `reason.contains("success")` rule
 /// recorded every normally completed run as `Failed`).
@@ -289,12 +343,6 @@ impl HeartbeatSignal {
         }
     }
 
-    /// Whether the settle side has asked the thread to stop. Called with the
-    /// mutex held.
-    fn stopped_locked(&self) -> bool {
-        self.lock().stopped
-    }
-
     /// Mark the thread exited (called by the heartbeat thread itself).
     fn mark_exited(&self) {
         let mut guard = self.lock();
@@ -335,26 +383,38 @@ impl HeartbeatCtx {
     /// the settle side owns: the lease file is the only shared state, and
     /// every read-modify-write happens under the lease's flock.
     fn run(self) {
-        let mut guard = self.signal.lock();
         loop {
-            // Wait up to one interval for a stop request.
-            let (g, _timeout) = self
-                .signal
-                .stop_cv
-                .wait_timeout(guard, self.interval)
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            guard = g;
-            if self.signal.stopped_locked() {
+            // Take the wait lock briefly and read the stop flag from the
+            // HELD guard. Never call `stopped_locked()` here: it would lock
+            // the (non-reentrant) std `Mutex` a second time and deadlock the
+            // thread on its very first wake, which would hang every settle
+            // that joins this thread.
+            let stopped = {
+                let mut guard = self.signal.lock();
+                if !guard.stopped {
+                    // Wait up to one interval for a stop request. A spurious
+                    // or timed-out wake re-checks the flag on the next pass.
+                    let (g, _timeout) = self
+                        .signal
+                        .stop_cv
+                        .wait_timeout(guard, self.interval)
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    guard = g;
+                }
+                guard.stopped
+            }; // the wait lock is released here, before the tick
+            if stopped {
                 break;
             }
-            // One locked tick, outside the wait lock (the flock is the
-            // serialisation point for lease writers, not this mutex).
-            drop(guard);
+            // One flock-protected tick, outside the wait lock (the lease
+            // flock is the serialisation point for lease writers, not this
+            // mutex).
             self.tick();
-            guard = self.signal.lock();
         }
         // The thread is now finished: no further tick can ever touch the
-        // lease, so settle-side joins and tests can rely on this flag.
+        // lease, so settle-side joins and tests can rely on this flag. This
+        // takes the wait lock again, which is safe here because the guard
+        // above was dropped before this point (no second lock on one path).
         self.signal.mark_exited();
     }
 
@@ -521,15 +581,16 @@ pub struct ScratchDir {
     disposed_ms: Option<u64>,
     disposition: Option<String>,
     heartbeat_interval: Duration,
-    /// One-way settle claim. `compare_exchange(false, true)` is the ONLY
-    /// way a transition starts; once set it is NEVER rolled back, so a
-    /// second concurrent `dispose`/`keep` can never see "unsettled" and
-    /// start a competing transition while the first is mid-flight.
-    /// `settled` therefore describes "a transition has been claimed"
-    /// (and, after a successful one, the physical state); a FAILED
-    /// transition returns an error and the handle stays claimed — the
-    /// caller retries through the same path, never racing a stale
-    /// `false` against a live transition.
+    /// Settle claim. `compare_exchange(false, true)` is the ONLY way a
+    /// transition starts, so a second concurrent `dispose`/`keep` can never
+    /// start a competing transition while the first is mid-flight. The
+    /// claim is rolled back ONLY by the very call that made it, and only
+    /// when its filesystem step failed: the directory is then provably
+    /// still where it was, so the next call may safely claim again and
+    /// retry. `settled` therefore means exactly "a transition has
+    /// completed" (or one is running right now); it is NEVER left true
+    /// merely because an attempt failed, so a retry can never return a
+    /// false success for a transition that did not happen.
     settled: AtomicBool,
     /// Set when the in-memory lease copy can no longer be trusted (a
     /// heartbeat RMW failed to confirm ownership). The sweeper and the
@@ -563,12 +624,38 @@ impl ScratchDir {
         cap_bytes: u64,
         heartbeat_interval: Duration,
     ) -> Result<Self> {
+        Self::with_backend_override(
+            root,
+            purpose,
+            cap_bytes,
+            heartbeat_interval,
+            BackendPreference::Auto,
+        )
+    }
+
+    /// [`ScratchDir::with_heartbeat`] plus the operator's `[scratch] backend`
+    /// preference. `Auto` detects Btrfs when the root sits on one; `Plain`
+    /// and `Btrfs` force the backend (a forced Btrfs on a non-Btrfs root
+    /// fails loudly at `subvolume create` rather than silently degrading).
+    pub fn with_backend_override(
+        root: PathBuf,
+        purpose: String,
+        cap_bytes: u64,
+        heartbeat_interval: Duration,
+        backend_preference: BackendPreference,
+    ) -> Result<Self> {
         let id = uuid::Uuid::new_v4()
             .to_string()
             .replace("-", "")
             .chars()
             .take(26)
             .collect::<String>();
+        // The directory name is `<id>-<purpose>` joined under the root, so
+        // both halves must be single safe path segments: a purpose holding
+        // `/`, `\`, `..`, or a NUL would otherwise escape the validated
+        // root (or break the path outright). Refuse before any side effect.
+        validate_dir_segment("scratch id", &id)?;
+        validate_dir_segment("scratch purpose", &purpose)?;
         let dir_name = format!("{}-{}", id, purpose);
         let path = root.join(&dir_name);
 
@@ -588,8 +675,9 @@ impl ScratchDir {
         // real directory.
         Self::validate_scratch_root(&root)?;
 
-        // Detect backend
-        let backend = Self::detect_backend(&root)?;
+        // Resolve the backend: the operator's override wins, `Auto` detects
+        // Btrfs when the root sits on one.
+        let backend = Self::detect_backend(&root, backend_preference)?;
         let backend_ops: Arc<dyn BackendOps + Send + Sync> = match backend {
             Backend::Btrfs => Arc::new(BtrfsBackend),
             Backend::Plain => Arc::new(PlainBackend),
@@ -831,45 +919,49 @@ impl ScratchDir {
     /// caller's own outcome (never guessed from the reason text) into the
     /// trash entry's lease, and finish the removal in the background.
     ///
-    /// `settled` is a ONE-WAY claim: `compare_exchange(false, true)` is the
-    /// only way a transition starts, and the claim is NEVER rolled back. A
-    /// failed transition returns an error and the handle stays claimed, so
-    /// a concurrent second call can never start a competing transition
-    /// against a live one (the old swap-then-rollback pattern let a failing
-    /// caller reset `settled` while another thread's transition was still
-    /// in flight). The caller retries the SAME transition on error; the
-    /// physical directory is where the error says it is.
+    /// `settled` is claimed with `compare_exchange(false, true)`, so a
+    /// concurrent second call can never start a competing transition against
+    /// a live one. On success the claim stays set and a later call is a
+    /// no-op (`Ok`). On FAILURE the claim is rolled back by this very call
+    /// and the error is returned: the directory is provably still in place,
+    /// so a later call retries the filesystem step instead of returning a
+    /// false success for a transition that never happened.
     pub fn dispose(&mut self, outcome: ScratchOutcome, reason: &str) -> Result<()> {
         let start = SystemTime::now();
 
-        // Claim the transition. A second caller (or a retry after a failed
-        // attempt) sees `settled == true` and returns Ok: the transition
-        // either completed or is represented by the error the first caller
-        // received. Never a silent "already settled" for a live transition.
+        // Claim the transition. A later call after a COMPLETED transition
+        // sees `settled == true` and is a no-op.
         if self
             .settled
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
             .is_err()
         {
-            // Already claimed (disposed/kept/dropped, or a transition in
-            // flight or failed): nothing to do.
+            if self.lease.state == ScratchState::Running {
+                // A transition was claimed but never completed (the other
+                // caller is running it right now, or its retry is in
+                // flight). This handle cannot truthfully claim the run is
+                // settled, so report that instead of a silent success.
+                return Err(anyhow!(
+                    "scratch transition already in progress: {}",
+                    self.disposition.as_deref().unwrap_or("unknown")
+                ));
+            }
+            // The directory already reached a terminal state: nothing to do.
             return Ok(());
         }
 
         // Record the disposition BEFORE the transition so a failed attempt
-        // still leaves the handle with a populated `disposition` (the
-        // `settled` claim is one-way and never rolled back; a zombie
-        // "claimed but disposition == None" state would break telemetry
-        // that expects disposition once settled is true). On success the
-        // disposition is finalised below with the measured elapsed time.
+        // still leaves the handle with a populated `disposition`. On success
+        // it is finalised below with the measured elapsed time.
         self.disposition = Some(format!("{}: {}", outcome_label(outcome), reason));
 
         match self.do_dispose(outcome) {
             Ok(()) => {}
             Err(e) => {
-                // The transition failed: the claim stays (one-way), the
-                // disposition records the failure, and the caller gets the
-                // error. The directory is still where it was.
+                // The filesystem step failed and the directory is still in
+                // place: release the claim so a later call retries, record
+                // the failure, and return the original error. Never `Ok`.
+                self.settled.store(false, Ordering::SeqCst);
                 self.disposition = Some(format!(
                     "{}: {} (transition failed: {})",
                     outcome_label(outcome),
@@ -888,9 +980,8 @@ impl ScratchDir {
 
     /// The body of [`ScratchDir::dispose`]: stop the heartbeat thread, move
     /// the directory into `.trash`, record the terminal lease, spawn the
-    /// background remover. Caller guarantees `settled == true` (the claim is
-    /// never rolled back; on `Err` the handle stays claimed and the error
-    /// is returned to the caller).
+    /// background remover. Caller guarantees `settled == true`; on `Err` it
+    /// rolls the claim back so the next call retries from the top.
     fn do_dispose(&mut self, outcome: ScratchOutcome) -> Result<()> {
         // Stop the heartbeat thread and wait for it to finish. The condvar
         // wakes it immediately; the flock guarantees the final tick (if any)
@@ -1009,36 +1100,43 @@ impl ScratchDir {
     /// The keep TTL is measured from THIS moment (`.keep` timestamp in the
     /// lease), not from when the run started.
     ///
-    /// Like [`ScratchDir::dispose`], `settled` is a ONE-WAY claim set by
-    /// `compare_exchange`; it is never rolled back. A failed keep returns
-    /// the error and leaves the handle claimed, so a concurrent caller can
-    /// never start a competing transition against a live one.
+    /// Like [`ScratchDir::dispose`], `settled` is claimed with
+    /// `compare_exchange`: a concurrent second caller can never start a
+    /// competing transition. On success the claim stays set and a later call
+    /// is a no-op. On FAILURE the claim is rolled back by this call and the
+    /// error is returned, so a later call retries the filesystem step rather
+    /// than reporting a keep that never happened.
     pub fn keep(&mut self, reason: &str) -> Result<()> {
         if self
             .settled
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
             .is_err()
         {
-            // Already claimed (disposed/kept/dropped, or a transition in
-            // flight or failed): nothing to do.
+            if self.lease.state == ScratchState::Running {
+                // Claimed but not yet completed by the other caller: report
+                // the in-flight transition instead of a silent success.
+                return Err(anyhow!(
+                    "scratch transition already in progress: {}",
+                    self.disposition.as_deref().unwrap_or("unknown")
+                ));
+            }
+            // Already reached a terminal (kept) state: nothing to do.
             return Ok(());
         }
 
         // Record the disposition BEFORE the transition so a failed attempt
-        // still leaves the handle with a populated `disposition` (the
-        // `settled` claim is one-way and never rolled back; a zombie
-        // "claimed but disposition == None" state would break telemetry
-        // that expects disposition once settled is true).
+        // still leaves the handle with a populated `disposition`.
         self.disposition = Some(format!("kept: {}", reason));
 
         match self.do_keep(reason) {
             Ok(()) => {}
             Err(e) => {
-                // The transition failed: the claim stays (one-way), the
-                // disposition records the failure, and the caller gets the
-                // error. The directory is still where it was. The in-memory
+                // The rename failed and the directory is still in place:
+                // release the claim so a later call retries, record the
+                // failure, and return the original error. The in-memory
                 // lease was NOT updated to `Kept` (see `do_keep`), so the
-                // handle's lease state is consistent with the filesystem.
+                // handle's lease state stays consistent with the filesystem.
+                self.settled.store(false, Ordering::SeqCst);
                 self.disposition = Some(format!("kept: {} (transition failed: {})", reason, e));
                 return Err(e);
             }
@@ -1047,9 +1145,9 @@ impl ScratchDir {
         Ok(())
     }
 
-    /// The body of [`ScratchDir::keep`]. Caller guarantees `settled == true`
-    /// (the claim is never rolled back; on `Err` the handle stays claimed
-    /// and the error is returned to the caller).
+    /// The body of [`ScratchDir::keep`]. Caller guarantees `settled == true`;
+    /// on `Err` it rolls the claim back so the next call retries from the
+    /// top.
     ///
     /// The in-memory `lease.state` is updated to `Kept` ONLY AFTER the
     /// filesystem transition (rename into `.keep`) succeeds: a failed
@@ -1345,7 +1443,12 @@ impl ScratchDir {
     }
 
     /// Detect the scratch backend (Btrfs or Plain)
-    fn detect_backend(root: &Path) -> Result<Backend> {
+    fn detect_backend(root: &Path, preference: BackendPreference) -> Result<Backend> {
+        // An explicit override is honored as given; the caller asked for it.
+        if let Some(forced) = preference.forced() {
+            return Ok(forced);
+        }
+
         let output = Command::new("btrfs").args(["--version"]).output();
 
         match output {
@@ -1450,10 +1553,10 @@ impl Drop for ScratchDir {
         // Stop the heartbeat thread FIRST (via the same one path as every
         // other settle: `stop_heartbeat` requests the stop and joins), so it
         // can never wake up against a half-dropped handle. Then dispose
-        // anything still running. The sequence is atomic relative to any
-        // other thread's interaction with this handle: `settled` is the
-        // one-way claim token (never rolled back), and the heartbeat thread
-        // owns no handle state (only the lease file, behind its flock).
+        // anything still running. The heartbeat thread owns no handle state
+        // (only the lease file, behind its flock), and `settled` is cleared
+        // only by a failed transition, so a still-`Running` lease with a
+        // cleared claim is exactly the "no outcome was recorded" case.
         self.stop_heartbeat();
         if !self.settled.load(Ordering::SeqCst) && self.lease.state == ScratchState::Running {
             // A handle that goes away without an explicit dispose/keep is an
@@ -1470,6 +1573,7 @@ pub struct ScratchManager {
     stale_after_s: u64,
     sweep_budget_s: u64,
     cap_bytes: u64,
+    backend: BackendPreference,
 }
 
 impl ScratchManager {
@@ -1480,6 +1584,7 @@ impl ScratchManager {
             stale_after_s: 600,
             sweep_budget_s: 30,
             cap_bytes: 0,
+            backend: BackendPreference::Auto,
         }
     }
 
@@ -1490,6 +1595,7 @@ impl ScratchManager {
             stale_after_s,
             sweep_budget_s: 30,
             cap_bytes: 0,
+            backend: BackendPreference::Auto,
         }
     }
 
@@ -1506,6 +1612,7 @@ impl ScratchManager {
             stale_after_s,
             sweep_budget_s,
             cap_bytes: 0,
+            backend: BackendPreference::Auto,
         }
     }
 
@@ -1527,7 +1634,18 @@ impl ScratchManager {
             stale_after_s: cfg.stale_after_s,
             sweep_budget_s: cfg.sweep_budget_s,
             cap_bytes: cfg.cap_bytes,
+            backend: Self::parse_backend(cfg)?,
         })
+    }
+
+    /// Resolve the `[scratch] backend` string into a preference. Absent means
+    /// `Auto`; a value that is not auto/plain/dir/btrfs is an error so a
+    /// typo cannot silently pick the wrong backend.
+    fn parse_backend(cfg: &crate::config::ScratchConfig) -> Result<BackendPreference> {
+        match cfg.backend.as_deref() {
+            Some(raw) => BackendPreference::parse(raw),
+            None => Ok(BackendPreference::Auto),
+        }
     }
 
     /// Build a manager from the operator's `[scratch]` config block,
@@ -1536,14 +1654,15 @@ impl ScratchManager {
     pub fn from_scratch_config_with_root(
         cfg: &crate::config::ScratchConfig,
         root: PathBuf,
-    ) -> Self {
-        Self {
+    ) -> Result<Self> {
+        Ok(Self {
             root,
             keep_failed_hours: cfg.keep_failed_hours,
             stale_after_s: cfg.stale_after_s,
             sweep_budget_s: cfg.sweep_budget_s,
             cap_bytes: cfg.cap_bytes,
-        }
+            backend: Self::parse_backend(cfg)?,
+        })
     }
 
     /// The built-in default scratch root: `~/.zoder/scratch`.
@@ -1562,6 +1681,13 @@ impl ScratchManager {
     /// `[scratch]` config. New handles created through the CLI inherit it.
     pub fn cap_bytes(&self) -> u64 {
         self.cap_bytes
+    }
+
+    /// The configured backend preference (`[scratch] backend`, parsed).
+    /// Handles created through this manager inherit it via
+    /// [`ScratchDir::with_backend_override`].
+    pub fn backend_preference(&self) -> BackendPreference {
+        self.backend
     }
 
     /// Sweep scratch directories (trash, dead leases, expired keeps) with time budget
@@ -2526,7 +2652,6 @@ mod tests {
         )
         .unwrap();
         let path = scratch.path().to_path_buf();
-        let dir_name = path.file_name().unwrap().to_string_lossy().to_string();
 
         // Simulate a foreign process having taken over the lease while the
         // directory still sat in the root: rewrite the lease with a foreign
@@ -2544,10 +2669,26 @@ mod tests {
 
         scratch.keep("test").unwrap();
 
-        let kept = root.join(".keep").join(&dir_name);
-        wait_for("kept entry", || kept.exists().then_some(()));
-        // The foreign lease survived: the terminal write was skipped.
-        let on_disk = lease_at(&kept);
+        // `do_keep` renames into `.keep` with a UNIQUE name
+        // (`<dir>-kept-<pid>-<seq>`), so waiting for the original directory
+        // name under `.keep` would time out and the assertion below would
+        // never run. Resolve the single entry the way `test_keep_on_failure`
+        // does.
+        let keep_dir = root.join(".keep");
+        let kept = wait_for("kept entry under .keep", || {
+            fs::read_dir(&keep_dir)
+                .ok()?
+                .filter_map(|e| e.ok())
+                .map(|e| e.path())
+                .find(|p| p.is_dir())
+        });
+        // Prove the assertion is reachable and load-bearing: the kept entry
+        // carries the foreign pid/host, so a skipped terminal write leaves
+        // them intact.
+        let on_disk = wait_for("lease readable in kept entry", || {
+            let lease_path = kept.join(".zoder-scratch.json");
+            lease_path.exists().then(|| lease_at(&kept))
+        });
         assert_eq!(on_disk.pid, 424242);
         assert_eq!(on_disk.host, "another-machine");
         assert_eq!(on_disk.state, ScratchState::Running);
@@ -2648,9 +2789,9 @@ mod tests {
 
     #[test]
     fn test_disposition_populated_even_on_transition_failure() {
-        // A failed dispose/keep must still leave `disposition` populated
-        // (the `settled` claim is one-way and never rolled back; a zombie
-        // "claimed but disposition == None" state would break telemetry).
+        // A failed dispose/keep must still leave `disposition` populated (a
+        // zombie "no claim and disposition == None" state would break
+        // telemetry).
         let mut env = EnvGuard::new();
         let Some(temp_dir) = test_root(&mut env) else {
             eprintln!("scratch test skipped: no non-tmpfs temp root available");
@@ -2761,5 +2902,261 @@ mod tests {
         });
         let lease = lease_at(&trash_entry);
         assert_eq!(lease.state, ScratchState::Failed);
+    }
+
+    /// Run `f` on a helper thread and fail the test (instead of hanging the
+    /// whole suite) if it does not return within `timeout`. A deadlocked
+    /// heartbeat thread makes `stop_heartbeat`'s `join` block forever; the
+    /// detached helper keeps that hang contained so the assertion is what
+    /// fails.
+    fn run_with_timeout<F>(what: &str, timeout: Duration, f: F)
+    where
+        F: FnOnce() + Send + 'static,
+    {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            f();
+            let _ = tx.send(());
+        });
+        assert!(
+            rx.recv_timeout(timeout).is_ok(),
+            "{what} did not return within {timeout:?} (deadlock?)"
+        );
+    }
+
+    #[test]
+    fn test_heartbeat_advances_then_dispose_returns_without_deadlock() {
+        // Regression for the heartbeat thread locking the `HeartbeatSignal`
+        // mutex twice on one path (`run` held the guard, then called the
+        // guard-taking `stopped_locked`). That deadlocked the thread on its
+        // first wake, and `stop_heartbeat`'s join then hung every settle.
+        // This test proves the thread reaches `tick`, and that `dispose`
+        // (which joins it) returns within a bounded time.
+        let mut env = EnvGuard::new();
+        let Some(temp_dir) = test_root(&mut env) else {
+            eprintln!("scratch test skipped: no non-tmpfs temp root available");
+            return;
+        };
+        let root = temp_dir.path().to_path_buf();
+
+        let mut scratch = ScratchDir::with_heartbeat(
+            root,
+            "hbdeadlock".to_string(),
+            0,
+            Duration::from_millis(20),
+        )
+        .unwrap();
+        let path = scratch.path().to_path_buf();
+
+        let start = lease_at(&path).heartbeat_unix;
+        // Wait for at least one tick: the heartbeat must advance
+        // `heartbeat_unix` past the start. On the buggy code the thread
+        // deadlocks on its first wake and this never happens.
+        let advanced = wait_for("a heartbeat tick to advance heartbeat_unix", || {
+            let hb = lease_at(&path).heartbeat_unix;
+            (hb > start).then_some(hb)
+        });
+        assert!(advanced > start, "heartbeat must advance the lease");
+
+        scratch.cancel_trash_removal();
+        // dispose joins the heartbeat thread; a deadlocked thread makes this
+        // hang. The helper thread carries the bounded timeout so a
+        // regression fails the test instead of hanging the suite.
+        run_with_timeout("ScratchDir dispose", Duration::from_secs(10), move || {
+            scratch
+                .dispose(ScratchOutcome::Success, "done")
+                .expect("dispose must succeed");
+        });
+    }
+
+    #[test]
+    fn test_drop_returns_without_heartbeat_deadlock() {
+        // The Drop guard also joins the heartbeat thread. A deadlocked
+        // thread would hang the drop; run it on a helper thread with a
+        // bounded timeout so a regression fails instead of hanging.
+        let mut env = EnvGuard::new();
+        let Some(temp_dir) = test_root(&mut env) else {
+            eprintln!("scratch test skipped: no non-tmpfs temp root available");
+            return;
+        };
+        let root = temp_dir.path().to_path_buf();
+
+        let scratch =
+            ScratchDir::with_heartbeat(root, "hbdrop".to_string(), 0, Duration::from_millis(20))
+                .unwrap();
+        let path = scratch.path().to_path_buf();
+        // Let the heartbeat thread wake at least once before dropping.
+        std::thread::sleep(Duration::from_millis(80));
+
+        run_with_timeout("ScratchDir drop", Duration::from_secs(10), move || {
+            drop(scratch);
+        });
+        assert!(
+            !path.exists(),
+            "drop guard must have disposed the directory"
+        );
+    }
+
+    #[test]
+    fn test_keep_returns_without_heartbeat_deadlock() {
+        // `keep` also joins the heartbeat thread; same bounded-time guard.
+        let mut env = EnvGuard::new();
+        let Some(temp_dir) = test_root(&mut env) else {
+            eprintln!("scratch test skipped: no non-tmpfs temp root available");
+            return;
+        };
+        let root = temp_dir.path().to_path_buf();
+
+        let mut scratch =
+            ScratchDir::with_heartbeat(root, "hbkeep".to_string(), 0, Duration::from_millis(20))
+                .unwrap();
+        std::thread::sleep(Duration::from_millis(80));
+
+        run_with_timeout("ScratchDir keep", Duration::from_secs(10), move || {
+            scratch.keep("dirty").unwrap();
+        });
+    }
+
+    #[test]
+    fn test_failed_dispose_retries_and_never_reports_false_success() {
+        // Finding: a failed transition claimed `settled` and a later call
+        // returned `Ok(())` without repeating the rename, leaving a live
+        // directory behind a stopped heartbeat. A later call must either
+        // retry the filesystem step (and only report success once the
+        // directory really moved) or return the original error.
+        let mut env = EnvGuard::new();
+        let Some(temp_dir) = test_root(&mut env) else {
+            eprintln!("scratch test skipped: no non-tmpfs temp root available");
+            return;
+        };
+        let root = temp_dir.path().to_path_buf();
+
+        let mut scratch = ScratchDir::with_heartbeat(
+            root.clone(),
+            "retry".to_string(),
+            0,
+            Duration::from_millis(50),
+        )
+        .unwrap();
+        let path = scratch.path().to_path_buf();
+        let dir_name = path.file_name().unwrap().to_string_lossy().to_string();
+
+        // Force the FIRST transition to fail: remove the source directory so
+        // the rename into `.trash` fails.
+        fs::remove_dir_all(&path).unwrap();
+        let first = scratch.dispose(ScratchOutcome::Failure, "boom");
+        assert!(first.is_err(), "the first dispose must report the failure");
+
+        // Re-create the directory at the same path (the run "came back", as
+        // a retried step would see it) and retry. The retry must actually
+        // perform the rename, not return a bare `Ok`.
+        fs::create_dir_all(&path).unwrap();
+        fs::write(path.join(".zoder-scratch.json"), b"{}").unwrap();
+        scratch.dispose(ScratchOutcome::Failure, "boom").unwrap();
+
+        // Success is only reported once the directory really moved.
+        assert!(!path.exists(), "retry must have moved the directory");
+        let trash_entry = root.join(".trash").join(&dir_name);
+        wait_for("trash entry after a successful retry", || {
+            trash_entry.exists().then_some(())
+        });
+    }
+
+    #[test]
+    fn test_second_dispose_after_success_is_a_noop() {
+        // The retry path must not regress the common case: a second call
+        // after a COMPLETED transition is a harmless no-op.
+        let mut env = EnvGuard::new();
+        let Some(temp_dir) = test_root(&mut env) else {
+            eprintln!("scratch test skipped: no non-tmpfs temp root available");
+            return;
+        };
+        let root = temp_dir.path().to_path_buf();
+
+        let mut scratch =
+            ScratchDir::with_heartbeat(root, "twice".to_string(), 0, Duration::from_millis(50))
+                .unwrap();
+        scratch.cancel_trash_removal();
+        scratch.dispose(ScratchOutcome::Success, "done").unwrap();
+        scratch
+            .dispose(ScratchOutcome::Success, "done again")
+            .expect("a second dispose after success is a no-op");
+    }
+
+    #[test]
+    fn test_purpose_with_separator_or_dotdot_is_rejected() {
+        // A purpose containing `/` or `..` would let `root.join("<id>-<purpose>")`
+        // escape the validated root; it must be refused before any side
+        // effect.
+        let mut env = EnvGuard::new();
+        let Some(temp_dir) = test_root(&mut env) else {
+            eprintln!("scratch test skipped: no non-tmpfs temp root available");
+            return;
+        };
+        let root = temp_dir.path().to_path_buf();
+        let sentinel = root.join("sentinel");
+
+        for purpose in ["../escape", "a/b", "..", "/abs", "nul\u{0}x"] {
+            let err = ScratchDir::with_heartbeat(
+                root.join("sentinel"),
+                purpose.to_string(),
+                0,
+                Duration::from_millis(50),
+            )
+            .err()
+            .unwrap_or_else(|| panic!("a purpose that is not one path segment must be refused"));
+            let msg = format!("{err}");
+            assert!(
+                msg.contains("safe path segment"),
+                "unexpected error for purpose {purpose:?}: {msg}"
+            );
+        }
+        // Nothing was created: a refused purpose has no side effect.
+        assert!(!sentinel.exists(), "a refused purpose must create nothing");
+    }
+
+    #[test]
+    fn test_backend_preference_override_is_honored() {
+        // `[scratch] backend` used to be parsed and never read. A forced
+        // Plain backend must be used even where auto-detect could differ,
+        // and parsing a bad value must fail loudly.
+        assert_eq!(
+            BackendPreference::parse("auto").unwrap(),
+            BackendPreference::Auto
+        );
+        assert_eq!(
+            BackendPreference::parse("plain").unwrap(),
+            BackendPreference::Plain
+        );
+        assert_eq!(
+            BackendPreference::parse("dir").unwrap(),
+            BackendPreference::Plain
+        );
+        assert_eq!(
+            BackendPreference::parse("btrfs").unwrap(),
+            BackendPreference::Btrfs
+        );
+        assert!(BackendPreference::parse("reflink").is_err());
+
+        let mut env = EnvGuard::new();
+        let Some(temp_dir) = test_root(&mut env) else {
+            eprintln!("scratch test skipped: no non-tmpfs temp root available");
+            return;
+        };
+        let root = temp_dir.path().to_path_buf();
+
+        let plain = ScratchDir::with_backend_override(
+            root.clone(),
+            "forced".to_string(),
+            0,
+            Duration::from_millis(50),
+            BackendPreference::Plain,
+        )
+        .unwrap();
+        assert_eq!(
+            plain.ledger_entry().get("backend"),
+            Some(&serde_json::json!(Backend::Plain))
+        );
+        assert!(plain.path().exists());
     }
 }
