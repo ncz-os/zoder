@@ -452,14 +452,23 @@ fn execute_reap_command(
         .unwrap_or_default()
         .as_secs();
 
-    // Validate level
+    // A bad level or id is a usage error (the command never ran), reported as
+    // an error rather than as the protocol's "refused" outcome (exit 4).
     if level != "normal" && level != "preemptive" && level != "emergency" {
-        eprintln!(
-            "Invalid level: {} (expected normal, preemptive, or emergency)",
+        anyhow::bail!(
+            "invalid level: {} (expected normal, preemptive, or emergency)",
             level
         );
-        return Ok(4);
     }
+    if let Some(cmd_id) = command_id {
+        zoder_core::scratch_status::validate_command_id(cmd_id)?;
+    }
+
+    // One reap command per root at a time: the honored-id check, the sweep
+    // and the recording of the id are one unit, so a retry racing the
+    // original waits here and then replays the recorded result instead of
+    // sweeping a second time or overwriting the first result.
+    let _reap_lock = zoder_core::scratch_status::lock_reap_command(root)?;
 
     // Load or create status
     let mut status = if root.join(".status.json").exists() {
@@ -491,10 +500,11 @@ fn execute_reap_command(
                         cmd_id
                     );
                 }
-                let current_free_pct = if status.total_bytes > 0 {
-                    ((status.free_bytes as f64 / status.total_bytes as f64) * 100.0) as u32
+                // Unknown totals report null, never 0 (which reads as full).
+                let current_free_pct: Option<u32> = if status.total_bytes > 0 {
+                    Some(((status.free_bytes as f64 / status.total_bytes as f64) * 100.0) as u32)
                 } else {
-                    0
+                    None
                 };
                 let target_pct = target_free_pct.unwrap_or(25);
 
@@ -693,9 +703,11 @@ fn execute_reap_command(
                 target_pct
             ),
         });
-
-        status.save(root)?;
     }
+
+    // Persist the post-sweep stats whether or not an id was given, so
+    // `.status.json` is not left stale after a manual reap.
+    status.save(root)?;
 
     // Print JSON line with result
     let result = serde_json::json!({
@@ -949,6 +961,127 @@ mod tests {
         assert!(
             reloaded.total_bytes > 0 && reloaded.free_bytes > 0,
             "the retry must persist live free-space stats, not the seeded zeros"
+        );
+    }
+
+    #[test]
+    fn a_reap_command_waits_while_another_holds_the_root_lock() {
+        use zoder_core::scratch_status::{lock_reap_command, ScratchStatus};
+
+        let guard = temp_root();
+        let root = guard.path().to_path_buf();
+        let held = lock_reap_command(&root).unwrap();
+
+        let thread_root = root.clone();
+        let handle = std::thread::spawn(move || {
+            execute_reap_command(&thread_root, "normal", Some(0), None, Some("cmd-locked"))
+        });
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        assert!(
+            !handle.is_finished(),
+            "the command must wait for the lock, not run beside its holder"
+        );
+        assert!(
+            ScratchStatus::load(&root).unwrap().last_command.is_none(),
+            "nothing is recorded while the lock is held elsewhere"
+        );
+
+        drop(held);
+        let exit = handle.join().unwrap().unwrap();
+        assert_eq!(exit, 0);
+        let last = ScratchStatus::load(&root).unwrap().last_command.unwrap();
+        assert_eq!(last.id, "cmd-locked");
+    }
+
+    #[test]
+    fn concurrent_commands_with_one_id_record_one_result_and_a_readable_status() {
+        use zoder_core::scratch_status::ScratchStatus;
+
+        let guard = temp_root();
+        let root = guard.path().to_path_buf();
+        // A foreign-host lease whose heartbeat is stale far beyond the window:
+        // the sweep reaps it, so exactly one run has real work to record.
+        let stale = root.join("stale-run");
+        std::fs::create_dir_all(&stale).unwrap();
+        let long_ago = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            - 10_000_000;
+        let lease = serde_json::json!({
+            "version": 1,
+            "pid": 0,
+            "host": "test-host",
+            "start_unix": long_ago,
+            "heartbeat_unix": long_ago,
+            "purpose": "build",
+            "state": "running",
+            "cap_bytes": 0,
+        });
+        std::fs::write(
+            stale.join(".zoder-scratch.json"),
+            serde_json::to_string(&lease).unwrap(),
+        )
+        .unwrap();
+
+        let handles: Vec<_> = (0..6)
+            .map(|_| {
+                let r = root.clone();
+                std::thread::spawn(move || {
+                    execute_reap_command(&r, "normal", Some(0), None, Some("cmd-race"))
+                })
+            })
+            .collect();
+        let exits: Vec<i32> = handles
+            .into_iter()
+            .map(|h| h.join().unwrap().unwrap())
+            .collect();
+        assert!(
+            exits.iter().all(|e| *e == exits[0]),
+            "every caller reports the one recorded outcome: {exits:?}"
+        );
+
+        let status = ScratchStatus::load(&root).expect("status stays parseable after the race");
+        let last = status.last_command.unwrap();
+        assert_eq!(last.id, "cmd-race");
+        assert!(
+            last.detail.contains("1 dead leases"),
+            "the recorded result is the run that swept, not a later no-op: {}",
+            last.detail
+        );
+    }
+
+    #[test]
+    fn a_bad_level_or_command_id_is_an_error_not_a_refusal() {
+        let guard = temp_root();
+        let root = guard.path().to_path_buf();
+
+        let level = execute_reap_command(&root, "bogus", Some(25), None, Some("cmd-ok"));
+        assert!(level.is_err(), "an invalid level is a usage error");
+
+        for bad in ["", "../escape", "a/b", ".hidden"] {
+            let res = execute_reap_command(&root, "normal", Some(25), None, Some(bad));
+            assert!(res.is_err(), "command id {bad:?} must be rejected");
+        }
+        assert!(
+            !root.join(".status.json").exists(),
+            "a rejected command writes nothing"
+        );
+    }
+
+    #[test]
+    fn a_manual_reap_without_an_id_still_persists_fresh_stats() {
+        use zoder_core::scratch_status::ScratchStatus;
+
+        let guard = temp_root();
+        let root = guard.path().to_path_buf();
+        let exit = execute_reap_command(&root, "normal", Some(0), None, None).unwrap();
+        assert_eq!(exit, 0);
+        let status = ScratchStatus::load(&root).unwrap();
+        assert!(status.last_command.is_none());
+        assert!(
+            status.total_bytes > 0,
+            "stats are persisted even with no command id"
         );
     }
 

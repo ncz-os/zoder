@@ -116,11 +116,15 @@ impl ScratchStatus {
     /// Write status file atomically with unique temp name
     pub fn save(&self, root: &Path) -> Result<()> {
         let status_path = root.join(".status.json");
-        // Use a unique temp name per process to avoid collisions
+        // Unique per process AND per call: two saves in the same second (the
+        // same process, or threads of it) must never share a temp file, or
+        // one writer truncates the other's file before its rename.
+        static SAVE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let temp_path = root.join(format!(
-            ".status.json.tmp{}-{}",
+            ".status.json.tmp{}-{}-{}",
             std::process::id(),
-            now_unix()
+            now_unix(),
+            SAVE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
 
         let json = serde_json::to_string_pretty(self)?;
@@ -440,9 +444,58 @@ impl ScratchReapCommand {
     }
 }
 
+/// How long `lock_reap_command` waits for another reap command to finish.
+const REAP_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(900);
+
+/// Take the exclusive per-root lock that serializes reap commands.
+///
+/// A reap command reads `.status.json`, decides whether its id was already
+/// honored, sweeps, and records the id. Run by two callers at once (a retried
+/// Hive command racing the original) the check-then-record cycle would let
+/// both sweep and the later save overwrite the first result. Holding this
+/// lock across the whole command makes the second caller wait, then see the
+/// recorded id and replay it. The lock is released when the returned `File`
+/// is dropped (also on error, panic, or process death), so a crashed command
+/// never blocks the next one. Waits up to 15 minutes, then fails.
+#[cfg(unix)]
+pub fn lock_reap_command(root: &Path) -> Result<fs::File> {
+    use std::os::unix::io::AsRawFd;
+
+    let lock_path = root.join(".reap-command.lock");
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&lock_path)
+        .with_context(|| format!("failed to open reap lock {}", lock_path.display()))?;
+    let started = std::time::Instant::now();
+    loop {
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc == 0 {
+            return Ok(file);
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() != std::io::ErrorKind::WouldBlock {
+            return Err(anyhow::anyhow!(
+                "failed to lock {}: {}",
+                lock_path.display(),
+                err
+            ));
+        }
+        if started.elapsed() >= REAP_LOCK_WAIT {
+            return Err(anyhow::anyhow!(
+                "another reap command held {} for over {}s",
+                lock_path.display(),
+                REAP_LOCK_WAIT.as_secs()
+            ));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
 /// Validate that a command ID is safe for use in file paths.
 /// Rejects empty IDs, path separators, traversal sequences, and NUL bytes.
-fn validate_command_id(id: &str) -> Result<()> {
+pub fn validate_command_id(id: &str) -> Result<()> {
     if id.is_empty() {
         return Err(anyhow::anyhow!("command id cannot be empty"));
     }
@@ -1186,5 +1239,39 @@ mod tests {
         status
             .update(root)
             .expect("update must tolerate an unreadable sibling lease");
+    }
+
+    #[test]
+    fn concurrent_saves_never_share_a_temp_file_and_leave_none_behind() {
+        let guard = test_root();
+        let root = guard.path().to_path_buf();
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let r = root.clone();
+                std::thread::spawn(move || {
+                    let status = ScratchStatus::new(&r).unwrap();
+                    for _ in 0..25 {
+                        status.save(&r).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        ScratchStatus::load(&root).expect("the status file is whole after racing saves");
+        let leftovers: Vec<_> = std::fs::read_dir(&root)
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(".status.json.tmp")
+            })
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "temp files left behind: {leftovers:?}"
+        );
     }
 }
