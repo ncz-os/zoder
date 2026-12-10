@@ -1,6 +1,7 @@
 //! Scratch management CLI commands.
 
 use std::path::PathBuf;
+use std::time::Duration;
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use zoder_core::scratch::ScratchManager;
@@ -56,18 +57,20 @@ pub async fn run_scratch_command(args: ScratchArgs) -> Result<()> {
                 None => get_scratch_root().context("failed to resolve scratch root")?,
             };
 
+            // Parse older_than duration if provided
+            let older_than_secs = match older_than {
+                Some(ref dur_str) => Some(parse_duration(dur_str)?),
+                None => None,
+            };
+
             let manager = ScratchManager::new(root);
-            let report = manager.sweep(dry_run)?;
+            let report = manager.sweep(dry_run, older_than_secs)?;
 
             println!("Sweep complete:");
             println!("  Trash completed: {}", report.trash_completed);
             println!("  Dead leases disposed: {}", report.dead_leases_disposed);
             println!("  Keeps expired: {}", report.keeps_expired);
             println!("  Bytes freed: {}", report.bytes_freed);
-
-            if let Some(ref older) = older_than {
-                println!("  (note: --older-than {} is not yet implemented)", older);
-            }
         }
     }
 
@@ -76,13 +79,43 @@ pub async fn run_scratch_command(args: ScratchArgs) -> Result<()> {
 
 /// Get the scratch root directory
 fn get_scratch_root() -> Result<PathBuf> {
+    // Check environment variable first
     if let Ok(root) = std::env::var("ZODER_SCRATCH_ROOT") {
         return Ok(PathBuf::from(root));
     }
 
-    // Use zoder_core's config home lookup
+    // Try to load from config
+    if let Ok(config) = zoder_core::config::Config::load() {
+        // Check if config has scratch.root (this would require adding it to Config struct)
+        // For now, fall back to default
+    }
+
+    // Default: ~/.zoder/scratch
     let home = zoder_core::config::Config::home();
     Ok(home.join("scratch"))
+}
+
+/// Parse duration string (e.g., "24h", "7d", "30m")
+fn parse_duration(s: &str) -> Result<u64> {
+    let s = s.trim();
+    
+    if let Some(num_str) = s.strip_suffix('h') {
+        let hours: u64 = num_str.parse().context("invalid hours in duration")?;
+        Ok(hours * 3600)
+    } else if let Some(num_str) = s.strip_suffix('d') {
+        let days: u64 = num_str.parse().context("invalid days in duration")?;
+        Ok(days * 86400)
+    } else if let Some(num_str) = s.strip_suffix('m') {
+        let mins: u64 = num_str.parse().context("invalid minutes in duration")?;
+        Ok(mins * 60)
+    } else if let Some(num_str) = s.strip_suffix('s') {
+        let secs: u64 = num_str.parse().context("invalid seconds in duration")?;
+        Ok(secs)
+    } else {
+        // Try parsing as plain seconds
+        let secs: u64 = s.parse().context("invalid duration format (use Nh, Nd, Nm, Ns, or plain seconds)")?;
+        Ok(secs)
+    }
 }
 
 /// List scratch directories
@@ -102,7 +135,13 @@ fn list_scratch_dirs(root: &PathBuf, json: bool) -> Result<()> {
         let entry = entry?;
         let path = entry.path();
 
-        if path.is_dir() && !path.file_name().unwrap().to_string_lossy().starts_with('.') {
+        if path.is_dir() {
+            if let Some(file_name) = path.file_name() {
+                if file_name.to_string_lossy().starts_with('.') {
+                    continue;
+                }
+            }
+
             let lease_path = path.join(".zoder-scratch.json");
             if lease_path.exists() {
                 let content = std::fs::read_to_string(&lease_path)?;
@@ -120,7 +159,14 @@ fn list_scratch_dirs(root: &PathBuf, json: bool) -> Result<()> {
                         .and_then(|v| v.as_str())
                         .unwrap_or("unknown");
                     let pid = lease.get("pid").and_then(|v| v.as_u64()).unwrap_or(0);
-                    println!("{}: {} (pid {})", path.file_name().unwrap().to_string_lossy(), purpose, pid);
+                    
+                    if let Some(file_name) = path.file_name() {
+                        println!("{}: {} (pid {})", 
+                            file_name.to_string_lossy(), 
+                            purpose, 
+                            pid
+                        );
+                    }
                 }
             }
         }
@@ -162,7 +208,13 @@ fn show_usage(root: &PathBuf) -> Result<()> {
         let entry = entry?;
         let path = entry.path();
 
-        if path.is_dir() && !path.file_name().unwrap().to_string_lossy().starts_with('.') {
+        if path.is_dir() {
+            if let Some(file_name) = path.file_name() {
+                if file_name.to_string_lossy().starts_with('.') {
+                    continue;
+                }
+            }
+
             let lease_path = path.join(".zoder-scratch.json");
             if lease_path.exists() {
                 let content = std::fs::read_to_string(&lease_path)?;
@@ -192,7 +244,7 @@ fn show_usage(root: &PathBuf) -> Result<()> {
 fn calculate_dir_size(path: &PathBuf) -> Result<u64> {
     fn size_recursive(path: &PathBuf, depth: u32) -> Result<u64> {
         if depth > 50 {
-            return Ok(0); // Skip deep recursion
+            return Ok(0);
         }
 
         let mut size = 0;
@@ -206,7 +258,6 @@ fn calculate_dir_size(path: &PathBuf) -> Result<u64> {
                 let entry = entry?;
                 let path = entry.path();
 
-                // Skip symlinks
                 if path.is_symlink() {
                     continue;
                 }

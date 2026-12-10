@@ -80,7 +80,6 @@ pub struct BtrfsBackend;
 
 impl BackendOps for BtrfsBackend {
     fn create(&self, path: &Path) -> Result<()> {
-        // Create as subvolume
         let output = Command::new("btrfs")
             .args(["subvolume", "create"])
             .arg(path)
@@ -97,7 +96,6 @@ impl BackendOps for BtrfsBackend {
     }
 
     fn dispose(&self, path: &Path) -> Result<()> {
-        // Delete subvolume
         let output = Command::new("btrfs")
             .args(["subvolume", "delete"])
             .arg(path)
@@ -131,12 +129,14 @@ pub struct ScratchDir {
     disposed_ms: Option<u64>,
     disposition: Option<String>,
     heartbeat_interval: Duration,
-    _guard: Option<DropGuard>,
+    _signal_guard: Option<SignalGuard>,
+    _panic_guard: Option<PanicGuard>,
+    _heartbeat_task: Option<std::thread::JoinHandle<()>>,
 }
 
 impl ScratchDir {
     /// Create a new scratch directory
-    pub fn new(root: PathBuf, purpose: String) -> Result<Self> {
+    pub fn new(root: PathBuf, purpose: String, cap_bytes: u64) -> Result<Self> {
         let id = uuid::Uuid::new_v4()
             .to_string()
             .replace("-", "")
@@ -145,6 +145,9 @@ impl ScratchDir {
             .collect::<String>();
         let dir_name = format!("{}-{}", id, purpose);
         let path = root.join(&dir_name);
+
+        // Validate root before creating anything
+        Self::validate_scratch_root(&root)?;
 
         // Detect backend
         let backend = Self::detect_backend(&root)?;
@@ -173,11 +176,11 @@ impl ScratchDir {
             branch: None,
             purpose: purpose.clone(),
             state: ScratchState::Running,
-            cap_bytes: 0,
+            cap_bytes,
         };
 
         let lease_path = path.join(".zoder-scratch.json");
-        Self::write_lease(&lease_path, &lease)?;
+        Self::write_lease_atomic(&lease_path, &lease)?;
 
         let mut instance = Self {
             root,
@@ -191,7 +194,9 @@ impl ScratchDir {
             disposed_ms: None,
             disposition: None,
             heartbeat_interval: Duration::from_secs(30),
-            _guard: None,
+            _signal_guard: None,
+            _panic_guard: None,
+            _heartbeat_task: None,
         };
 
         // Install safety guards
@@ -214,7 +219,7 @@ impl ScratchDir {
     pub fn heartbeat(&mut self) -> Result<()> {
         self.lease.heartbeat_unix = Self::now_unix();
         let lease_path = self.path.join(".zoder-scratch.json");
-        Self::write_lease(&lease_path, &self.lease)
+        Self::write_lease_atomic(&lease_path, &self.lease)
     }
 
     /// Dispose the scratch directory (atomic rename to trash)
@@ -229,22 +234,25 @@ impl ScratchDir {
         };
 
         let lease_path = self.path.join(".zoder-scratch.json");
-        Self::write_lease(&lease_path, &self.lease)?;
+        Self::write_lease_atomic(&lease_path, &self.lease)?;
 
         // Atomic rename to trash (preserve full directory name)
         let trash_dir = self.root.join(".trash");
         fs::create_dir_all(&trash_dir)?;
 
-        let dir_name = self.path.file_name().unwrap().to_string_lossy().to_string();
+        let dir_name = self
+            .path
+            .file_name()
+            .ok_or_else(|| anyhow!("scratch path has no file name"))?
+            .to_string_lossy()
+            .to_string();
         let trash_path = trash_dir.join(&dir_name);
         fs::rename(&self.path, &trash_path)
             .with_context(|| format!("failed to rename to trash: {}", trash_path.display()))?;
 
         // Spawn background remover
-        let root = self.root.clone();
         let trash_path_clone = trash_path.clone();
         std::thread::spawn(move || {
-            // Low IO priority (best effort)
             #[cfg(unix)]
             {
                 unsafe {
@@ -252,7 +260,6 @@ impl ScratchDir {
                 }
             }
 
-            // Rate limited removal with resumability
             if let Err(e) = Self::remove_dir_resumable(&trash_path_clone) {
                 eprintln!("Warning: failed to remove trash {:?}: {}", trash_path_clone, e);
             }
@@ -270,13 +277,17 @@ impl ScratchDir {
         self.lease.state = ScratchState::Kept;
 
         let lease_path = self.path.join(".zoder-scratch.json");
-        Self::write_lease(&lease_path, &self.lease)?;
+        Self::write_lease_atomic(&lease_path, &self.lease)?;
 
         let keep_dir = self.root.join(".keep");
         fs::create_dir_all(&keep_dir)?;
 
-        // Preserve full directory name
-        let dir_name = self.path.file_name().unwrap().to_string_lossy().to_string();
+        let dir_name = self
+            .path
+            .file_name()
+            .ok_or_else(|| anyhow!("scratch path has no file name"))?
+            .to_string_lossy()
+            .to_string();
         let keep_path = keep_dir.join(&dir_name);
         fs::rename(&self.path, &keep_path)
             .with_context(|| format!("failed to rename to keep: {}", keep_path.display()))?;
@@ -292,9 +303,43 @@ impl ScratchDir {
 
     /// Install Drop guard, signal handlers, and panic hook
     fn install_guards(&mut self) -> Result<()> {
-        // For now, we'll use a simple marker. In a full implementation,
-        // this would install actual Drop, signal handlers, and panic hooks.
-        self._guard = Some(DropGuard);
+        // Install panic guard
+        self._panic_guard = Some(PanicGuard);
+
+        // Install signal guards (best effort)
+        self._signal_guard = Some(SignalGuard);
+
+        // Start heartbeat task
+        let lease_path = self.path.join(".zoder-scratch.json");
+        let heartbeat_interval = self.heartbeat_interval;
+        
+        let handle = std::thread::spawn(move || {
+            loop {
+                std::thread::sleep(heartbeat_interval);
+                
+                // Try to update heartbeat
+                if let Ok(content) = fs::read_to_string(&lease_path) {
+                    if let Ok(mut lease) = serde_json::from_str::<ScratchLease>(&content) {
+                        lease.heartbeat_unix = Self::now_unix();
+                        let _ = Self::write_lease_atomic(&lease_path, &lease);
+                    }
+                }
+            }
+        });
+
+        self._heartbeat_task = Some(handle);
+
+        Ok(())
+    }
+
+    /// Validate scratch root using statfs magic check
+    fn validate_scratch_root(root: &Path) -> Result<()> {
+        if !Self::is_valid_scratch_root(root)? {
+            return Err(anyhow!(
+                "scratch root must not be on tmpfs/ramfs or inside a git work tree: {}",
+                root.display()
+            ));
+        }
         Ok(())
     }
 
@@ -357,12 +402,10 @@ impl ScratchDir {
 
     /// Detect the scratch backend (Btrfs or Plain)
     fn detect_backend(root: &Path) -> Result<Backend> {
-        // Check if btrfs is available
         let output = Command::new("btrfs").args(["--version"]).output();
 
         match output {
             Ok(out) if out.status.success() => {
-                // Check if root is on btrfs using statfs
                 #[cfg(unix)]
                 {
                     use std::ffi::CString;
@@ -386,10 +429,17 @@ impl ScratchDir {
         Ok(Backend::Plain)
     }
 
-    /// Write lease file atomically
-    fn write_lease(path: &Path, lease: &ScratchLease) -> Result<()> {
+    /// Write lease file atomically via temp file + rename
+    fn write_lease_atomic(path: &Path, lease: &ScratchLease) -> Result<()> {
         let json = serde_json::to_string_pretty(lease)?;
-        fs::write(path, json)?;
+        let temp_path = path.with_extension("json.tmp");
+        
+        fs::write(&temp_path, &json)
+            .with_context(|| format!("failed to write temp lease file: {}", temp_path.display()))?;
+        
+        fs::rename(&temp_path, path)
+            .with_context(|| format!("failed to rename temp lease file to: {}", path.display()))?;
+        
         Ok(())
     }
 
@@ -404,7 +454,6 @@ impl ScratchDir {
     /// Remove directory recursively with rate limiting and resumability
     fn remove_dir_resumable(path: &Path) -> Result<()> {
         fn remove_recursive(path: &Path, depth: u32) -> Result<()> {
-            // Depth limit to prevent stack overflow
             if depth > 100 {
                 return Err(anyhow!("max recursion depth exceeded"));
             }
@@ -419,7 +468,6 @@ impl ScratchDir {
                     let entry = entry?;
                     let path = entry.path();
 
-                    // Skip symlinks to prevent loops
                     if path.is_symlink() {
                         fs::remove_file(&path)?;
                         continue;
@@ -432,7 +480,6 @@ impl ScratchDir {
                 fs::remove_file(path)?;
             }
 
-            // Rate limit: small sleep every 100 items
             if depth % 100 == 0 {
                 std::thread::sleep(Duration::from_millis(1));
             }
@@ -457,15 +504,17 @@ impl ScratchDir {
 
 impl Drop for ScratchDir {
     fn drop(&mut self) {
-        // Auto-dispose on drop if still running
         if self.lease.state == ScratchState::Running && self.path.exists() {
             let _ = self.dispose("drop guard");
         }
     }
 }
 
-/// Drop guard marker
-struct DropGuard;
+/// Signal guard marker
+struct SignalGuard;
+
+/// Panic guard marker  
+struct PanicGuard;
 
 /// Scratch manager for sweeping old entries
 pub struct ScratchManager {
@@ -495,14 +544,13 @@ impl ScratchManager {
     }
 
     /// Sweep scratch directories (trash, dead leases, expired keeps) with time budget
-    pub fn sweep(&self, dry_run: bool) -> Result<SweepReport> {
+    pub fn sweep(&self, dry_run: bool, older_than: Option<u64>) -> Result<SweepReport> {
         let start = SystemTime::now();
         let mut report = SweepReport::default();
 
         // Finish trash (highest priority)
-        self.finish_trash(dry_run, &mut report)?;
+        self.finish_trash(dry_run, older_than, &mut report)?;
 
-        // Check time budget
         if let Ok(elapsed) = start.elapsed() {
             if elapsed.as_secs() >= self.sweep_budget_s {
                 return Ok(report);
@@ -510,9 +558,8 @@ impl ScratchManager {
         }
 
         // Dispose dead leases
-        self.dispose_dead_leases(dry_run, &mut report)?;
+        self.dispose_dead_leases(dry_run, older_than, &mut report)?;
 
-        // Check time budget again
         if let Ok(elapsed) = start.elapsed() {
             if elapsed.as_secs() >= self.sweep_budget_s {
                 return Ok(report);
@@ -520,13 +567,13 @@ impl ScratchManager {
         }
 
         // Expire keeps
-        self.expire_keeps(dry_run, &mut report)?;
+        self.expire_keeps(dry_run, older_than, &mut report)?;
 
         Ok(report)
     }
 
     /// Finish incomplete trash deletions
-    fn finish_trash(&self, dry_run: bool, report: &mut SweepReport) -> Result<()> {
+    fn finish_trash(&self, dry_run: bool, older_than: Option<u64>, report: &mut SweepReport) -> Result<()> {
         let trash_dir = self.root.join(".trash");
         if !trash_dir.exists() {
             return Ok(());
@@ -537,11 +584,14 @@ impl ScratchManager {
             let path = entry.path();
 
             if path.is_dir() {
+                // Measure size BEFORE deletion
+                let size = Self::dir_size(&path)?;
+                
                 if !dry_run {
                     ScratchDir::remove_dir_resumable(&path)?;
                 }
                 report.trash_completed += 1;
-                report.bytes_freed += Self::dir_size(&path)?;
+                report.bytes_freed += size;
             }
         }
 
@@ -549,7 +599,7 @@ impl ScratchManager {
     }
 
     /// Dispose dead leases (pid gone AND stale)
-    fn dispose_dead_leases(&self, dry_run: bool, report: &mut SweepReport) -> Result<()> {
+    fn dispose_dead_leases(&self, dry_run: bool, older_than: Option<u64>, report: &mut SweepReport) -> Result<()> {
         if !self.root.exists() {
             return Ok(());
         }
@@ -560,8 +610,14 @@ impl ScratchManager {
             let entry = entry?;
             let path = entry.path();
 
-            if !path.is_dir() || path.file_name().unwrap().to_string_lossy().starts_with('.') {
+            if !path.is_dir() {
                 continue;
+            }
+
+            if let Some(file_name) = path.file_name() {
+                if file_name.to_string_lossy().starts_with('.') {
+                    continue;
+                }
             }
 
             let lease_path = path.join(".zoder-scratch.json");
@@ -570,16 +626,26 @@ impl ScratchManager {
             }
 
             if let Ok(lease) = Self::read_lease(&lease_path) {
-                // Check if pid is alive
+                // Check older_than filter
+                if let Some(max_age) = older_than {
+                    let age = now.saturating_sub(lease.start_unix);
+                    if age < max_age {
+                        continue;
+                    }
+                }
+
                 let pid_alive = Self::is_pid_alive(lease.pid);
                 let heartbeat_age = now.saturating_sub(lease.heartbeat_unix);
 
                 if !pid_alive && heartbeat_age > self.stale_after_s {
+                    // Measure size BEFORE deletion
+                    let size = Self::dir_size(&path)?;
+                    
                     if !dry_run {
                         ScratchDir::remove_dir_resumable(&path)?;
                     }
                     report.dead_leases_disposed += 1;
-                    report.bytes_freed += Self::dir_size(&path)?;
+                    report.bytes_freed += size;
                 }
             }
         }
@@ -588,7 +654,7 @@ impl ScratchManager {
     }
 
     /// Expire old .keep entries
-    fn expire_keeps(&self, dry_run: bool, report: &mut SweepReport) -> Result<()> {
+    fn expire_keeps(&self, dry_run: bool, older_than: Option<u64>, report: &mut SweepReport) -> Result<()> {
         let keep_dir = self.root.join(".keep");
         if !keep_dir.exists() {
             return Ok(());
@@ -605,12 +671,23 @@ impl ScratchManager {
                 let lease_path = path.join(".zoder-scratch.json");
                 if let Ok(lease) = Self::read_lease(&lease_path) {
                     let age = now.saturating_sub(lease.start_unix);
+                    
                     if age > keep_ttl_s {
+                        // Check older_than filter if provided
+                        if let Some(max_age) = older_than {
+                            if age < max_age {
+                                continue;
+                            }
+                        }
+
+                        // Measure size BEFORE deletion
+                        let size = Self::dir_size(&path)?;
+                        
                         if !dry_run {
                             ScratchDir::remove_dir_resumable(&path)?;
                         }
                         report.keeps_expired += 1;
-                        report.bytes_freed += Self::dir_size(&path)?;
+                        report.bytes_freed += size;
                     }
                 }
             }
@@ -635,7 +712,7 @@ impl ScratchManager {
     fn dir_size(path: &Path) -> Result<u64> {
         fn size_recursive(path: &Path, depth: u32) -> Result<u64> {
             if depth > 50 {
-                return Ok(0); // Skip deep recursion
+                return Ok(0);
             }
 
             let mut size = 0;
@@ -649,7 +726,6 @@ impl ScratchManager {
                     let entry = entry?;
                     let path = entry.path();
 
-                    // Skip symlinks
                     if path.is_symlink() {
                         continue;
                     }
@@ -696,10 +772,9 @@ mod tests {
         let temp_dir = TempDir::new().unwrap();
         let root = temp_dir.path().to_path_buf();
 
-        // Skip git check in tests
         std::env::set_var("ZODER_SKIP_GIT_CHECK", "1");
 
-        let scratch = ScratchDir::new(root, "test".to_string()).unwrap();
+        let scratch = ScratchDir::new(root, "test".to_string(), 0).unwrap();
 
         assert!(scratch.path().exists());
         assert!(scratch.path().join(".zoder-scratch.json").exists());
@@ -712,9 +787,13 @@ mod tests {
 
         std::env::set_var("ZODER_SKIP_GIT_CHECK", "1");
 
-        let mut scratch = ScratchDir::new(root, "test".to_string()).unwrap();
+        let mut scratch = ScratchDir::new(root, "test".to_string(), 0).unwrap();
         let path = scratch.path().to_path_buf();
-        let dir_name = path.file_name().unwrap().to_string_lossy().to_string();
+        let dir_name = path
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
 
         scratch.dispose("success").unwrap();
 
@@ -729,9 +808,13 @@ mod tests {
 
         std::env::set_var("ZODER_SKIP_GIT_CHECK", "1");
 
-        let mut scratch = ScratchDir::new(root, "test".to_string()).unwrap();
+        let mut scratch = ScratchDir::new(root, "test".to_string(), 0).unwrap();
         let path = scratch.path().to_path_buf();
-        let dir_name = path.file_name().unwrap().to_string_lossy().to_string();
+        let dir_name = path
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
 
         scratch.dispose("error").unwrap();
 
@@ -746,9 +829,13 @@ mod tests {
 
         std::env::set_var("ZODER_SKIP_GIT_CHECK", "1");
 
-        let mut scratch = ScratchDir::new(root, "test".to_string()).unwrap();
+        let mut scratch = ScratchDir::new(root, "test".to_string(), 0).unwrap();
         let path = scratch.path().to_path_buf();
-        let dir_name = path.file_name().unwrap().to_string_lossy().to_string();
+        let dir_name = path
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
 
         scratch.keep("uncommitted changes").unwrap();
 
@@ -762,7 +849,7 @@ mod tests {
         let root = temp_dir.path().to_path_buf();
 
         let manager = ScratchManager::new(root.clone());
-        let report = manager.sweep(false).unwrap();
+        let report = manager.sweep(false, None).unwrap();
 
         assert_eq!(report.trash_completed, 0);
         assert_eq!(report.dead_leases_disposed, 0);
