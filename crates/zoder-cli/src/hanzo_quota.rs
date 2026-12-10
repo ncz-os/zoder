@@ -12,6 +12,13 @@ use zoder_core::hanzo::{
     should_retry, Allowance, CallClass, TierInfo, MAX_ATTEMPTS,
 };
 
+/// How long `fetch` will wait to acquire the process-wide Hanzo single-call
+/// permit before returning a typed transient error. Production uses 60 s. It is
+/// a parameter of [`fetch`] rather than a global so the bound test can use a
+/// short value without changing the wait every other test (and the product)
+/// sees.
+const PERMIT_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// Plain inputs for a Hanzo quota collection; never reads config or credentials.
 pub struct Options<'a> {
     /// Provider base URL, either `https://host/v1` or `https://host`.
@@ -68,27 +75,40 @@ async fn fetch(
     token: &str,
     retry_unit_ms: u64,
 ) -> Result<String, FetchError> {
+    fetch_with_permit_timeout(client, url, token, retry_unit_ms, PERMIT_WAIT_TIMEOUT).await
+}
+
+/// [`fetch`] with an explicit permit-wait bound. Production passes
+/// [`PERMIT_WAIT_TIMEOUT`]; the bound test passes a short value so it can prove
+/// the timeout without sleeping a real minute or changing what every other
+/// caller waits.
+async fn fetch_with_permit_timeout(
+    client: &reqwest::Client,
+    url: &str,
+    token: &str,
+    retry_unit_ms: u64,
+    permit_wait: std::time::Duration,
+) -> Result<String, FetchError> {
     let mut attempt = 1u32;
     loop {
         // The call slot is held for the request only: it is released when this
         // block ends, before any backoff sleep below.
-        let permit =
-            match tokio::time::timeout(std::time::Duration::from_secs(60), acquire_call_slot())
-                .await
-            {
-                Ok(permit) => permit,
-                Err(_) => {
-                    // Return a typed transient failure so the existing quota
-                    // retry/classification path remains responsible for the final
-                    // report. This bounded acquisition prevents an unavailable
-                    // single-call permit from hanging the command indefinitely.
-                    return Err(FetchError {
-                        class: CallClass::Transient,
-                        desc: "timed out acquiring Hanzo single-call permit after 60 seconds"
-                            .to_string(),
-                    });
-                }
-            };
+        let permit = match tokio::time::timeout(permit_wait, acquire_call_slot()).await {
+            Ok(permit) => permit,
+            Err(_) => {
+                // Return a typed transient failure so the existing quota
+                // retry/classification path remains responsible for the final
+                // report. This bounded acquisition prevents an unavailable
+                // single-call permit from hanging the command indefinitely.
+                return Err(FetchError {
+                    class: CallClass::Transient,
+                    desc: format!(
+                        "timed out acquiring Hanzo single-call permit after {} seconds",
+                        permit_wait.as_secs_f32()
+                    ),
+                });
+            }
+        };
         let result = {
             let _permit = permit;
             match client.get(url).bearer_auth(token).send().await {
@@ -679,21 +699,42 @@ mod tests {
     async fn single_call_permit_wait_is_bounded() {
         // Hold the process-wide Hanzo single-call permit, then verify that a
         // quota fetch returns the typed timeout instead of waiting forever.
+        // The bound is passed in (a short value here) rather than read from a
+        // global, so the proof does not sleep a real minute and every other
+        // test keeps the production 60 s wait: the fetch must return AFTER the
+        // permit timeout elapsed (it waited, it did not fail for another
+        // reason) and well BEFORE the timeout plus slack (it did not wait for
+        // the outer guard or forever).
+        let permit_wait = Duration::from_millis(200);
         let _held = zoder_core::hanzo::acquire_call_slot().await;
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(2))
             .build()
             .unwrap();
         let started = Instant::now();
-        let error = tokio::time::timeout(
-            Duration::from_secs(61),
-            fetch(&client, "http://127.0.0.1:1/v1/allowance", "test-token", 1),
+        let error = fetch_with_permit_timeout(
+            &client,
+            "http://127.0.0.1:1/v1/allowance",
+            "test-token",
+            1,
+            permit_wait,
         )
         .await
-        .expect("the permit timeout must return before the test guard")
         .expect_err("an unavailable permit must produce a typed error");
+        let elapsed = started.elapsed();
         assert_eq!(error.class, CallClass::Transient);
-        assert!(error.desc.contains("Hanzo single-call permit"));
-        assert!(started.elapsed() < Duration::from_secs(61));
+        assert!(
+            error.desc.contains("Hanzo single-call permit"),
+            "{}",
+            error.desc
+        );
+        assert!(
+            elapsed >= permit_wait,
+            "the fetch must actually wait the permit timeout, got {elapsed:?}"
+        );
+        assert!(
+            elapsed < permit_wait + Duration::from_secs(2),
+            "the fetch must return soon after the permit timeout, got {elapsed:?}"
+        );
     }
 }

@@ -2662,7 +2662,21 @@ fn install_signal_handler(_plan: ReapPlan) {}
 /// * if no reaper handler is installed, the watchdog's own bounded wait on
 ///   `REAPER_CLEANUP_DONE` times out and it exits itself with the agreed code.
 static REAPER_CLEANUP_DONE: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+/// Dump-complete state that survives notification ordering. `Notify::notify_waiters`
+/// stores no permit: on SIGTERM the watchdog dumps fast and the reaper cleans up
+/// slowly, so a `notify_waiters` fired before the reaper registers its waiter is
+/// lost and the reaper waits the full timeout for nothing. The `AtomicBool` below
+/// is checked after registering (and before), and `notify_one` stores one permit,
+/// so both orderings — signal before wait, wait before signal — complete promptly.
 static WATCHDOG_DUMP_DONE: tokio::sync::Notify = tokio::sync::Notify::const_new();
+static WATCHDOG_DUMP_DONE_FLAG: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+/// A watchdog dump for a signal is in flight: set before the dump starts, cleared
+/// once it is published. The reaper handler only waits for the dump when this is
+/// set, so a plain SIGTERM with no runtime watchdog never pays the timeout.
+static WATCHDOG_DUMP_PENDING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 /// The exit code the reaper's handler decided for the observed signal, if any.
 /// Published before `REAPER_CLEANUP_DONE` fires so a watcher reads a coherent
@@ -2686,16 +2700,48 @@ pub(crate) fn signal_exit_code() -> Option<i32> {
     (code != 0).then_some(code)
 }
 
+/// The watchdog is about to write a diagnostic dump for `SIGTERM`. Set before
+/// the dump starts, so the reaper's handler knows a dump is actually pending and
+/// only then waits for it.
+pub(crate) fn begin_watchdog_dump() {
+    WATCHDOG_DUMP_PENDING.store(true, std::sync::atomic::Ordering::Release);
+}
+
+/// Whether a watchdog dump for a signal is still in flight.
+pub(crate) fn watchdog_dump_pending() -> bool {
+    WATCHDOG_DUMP_PENDING.load(std::sync::atomic::Ordering::Acquire)
+}
+
 /// The watchdog announces it has written its diagnostic dump. The reaper waits
 /// on this (bounded) before exiting so the dump can never be truncated.
+///
+/// The flag is set BEFORE the notify and checked by the waiter before it parks,
+/// so the announcement is not lost whichever side runs first; `notify_one` also
+/// stores one permit for a waiter that has not registered yet.
 pub(crate) fn notify_watchdog_dumped() {
-    WATCHDOG_DUMP_DONE.notify_waiters();
+    WATCHDOG_DUMP_DONE_FLAG.store(true, std::sync::atomic::Ordering::Release);
+    WATCHDOG_DUMP_PENDING.store(false, std::sync::atomic::Ordering::Release);
+    WATCHDOG_DUMP_DONE.notify_one();
 }
 
 /// Wait (bounded) for the watchdog to announce its dump. Called by the reaper
-/// handler after its cleanup and before `exit`.
+/// handler after its cleanup and before `exit`. Returns promptly when the dump
+/// was already announced (either ordering), so a fast watchdog never costs the
+/// reaper the whole timeout.
 async fn wait_for_watchdog_dump(timeout: std::time::Duration) {
-    let _ = tokio::time::timeout(timeout, WATCHDOG_DUMP_DONE.notified()).await;
+    use std::sync::atomic::Ordering;
+    if WATCHDOG_DUMP_DONE_FLAG.load(Ordering::Acquire) {
+        return;
+    }
+    // Register the waiter BEFORE the second check: a notify that lands between
+    // the check and the `.await` is held as a permit (`notify_one`), so the wait
+    // still returns immediately. If the dump completed just now, the flag
+    // short-circuits the wait instead.
+    let notified = WATCHDOG_DUMP_DONE.notified();
+    if WATCHDOG_DUMP_DONE_FLAG.load(Ordering::Acquire) {
+        return;
+    }
+    let _ = tokio::time::timeout(timeout, notified).await;
 }
 
 #[cfg(unix)]
@@ -2785,7 +2831,13 @@ fn install_signal_handler(plan: ReapPlan) {
         // deterministic hand-off, not a fire-and-forget notify racing `exit`.
         SIGNAL_EXIT_CODE.store(code, std::sync::atomic::Ordering::Release);
         REAPER_CLEANUP_DONE.notify_waiters();
-        wait_for_watchdog_dump(std::time::Duration::from_secs(5)).await;
+        // Only wait when a runtime watchdog actually has a dump in flight for
+        // this signal. With no watchdog installed (the default, and every
+        // command that never selects one) nothing sets the pending flag, so a
+        // plain SIGTERM is not delayed by the hand-off timeout.
+        if watchdog_dump_pending() {
+            wait_for_watchdog_dump(std::time::Duration::from_secs(5)).await;
+        }
         std::process::exit(code);
     });
 }
@@ -6909,7 +6961,9 @@ mod tests {
     /// waits (bounded) for the reaper's cleanup-complete signal. Exercise both
     /// waits against the module-global signals, in order.
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn signal_handoff_is_a_two_way_rendezvous() {
+        let _slot = reap_test_lock();
         // The watchdog-side wait must return once the reaper publishes its
         // cleanup-complete signal, and the published code must be readable.
         {
@@ -6925,6 +6979,7 @@ mod tests {
             assert_eq!(signal_exit_code(), Some(143));
         }
 
+        reset_watchdog_dump_state();
         // The reaper-side wait must return once the watchdog announces its
         // dump. Without the notify the wait would block to its timeout, so the
         // elapsed check proves the notify path is wired.
@@ -6941,6 +6996,100 @@ mod tests {
             started.elapsed() < Duration::from_secs(2),
             "the reaper must proceed as soon as the watchdog dumps, not at the timeout"
         );
+    }
+
+    /// `Notify::notify_waiters` stores no permit: a dump that lands before the
+    /// reaper registers its waiter was lost, and the reaper then waited the full
+    /// timeout. Both orderings — dump then wait, wait then dump — must return
+    /// well under the timeout.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn watchdog_dump_notification_survives_both_orderings() {
+        let _slot = reap_test_lock();
+
+        // Ordering A: the watchdog dumps BEFORE the reaper waits.
+        reset_watchdog_dump_state();
+        notify_watchdog_dumped();
+        let started = std::time::Instant::now();
+        wait_for_watchdog_dump(Duration::from_secs(5)).await;
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "dump-before-wait must not wait the timeout, got {:?}",
+            started.elapsed()
+        );
+
+        // Ordering B: the reaper waits FIRST, then the watchdog dumps.
+        reset_watchdog_dump_state();
+        let started = std::time::Instant::now();
+        let dumper = tokio::spawn(async {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            notify_watchdog_dumped();
+        });
+        wait_for_watchdog_dump(Duration::from_secs(5)).await;
+        dumper.await.expect("dumper task");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "wait-before-dump must return on the dump, got {:?}",
+            started.elapsed()
+        );
+    }
+
+    /// With no runtime watchdog (the default) nothing marks a dump pending, so
+    /// the reaper's handler must not wait the hand-off timeout on a plain
+    /// SIGTERM. The pending gate is the whole point of defect 2.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn no_watchdog_pending_means_no_dump_wait() {
+        let _slot = reap_test_lock();
+        reset_watchdog_dump_state();
+        assert!(
+            !watchdog_dump_pending(),
+            "no watchdog dump is in flight by default"
+        );
+        // The gated wait the handler performs: pending is false, so it is
+        // skipped entirely and is immediate.
+        let started = std::time::Instant::now();
+        if watchdog_dump_pending() {
+            wait_for_watchdog_dump(Duration::from_secs(5)).await;
+        }
+        assert!(
+            started.elapsed() < Duration::from_millis(250),
+            "a SIGTERM with no watchdog must not pay the dump wait, got {:?}",
+            started.elapsed()
+        );
+
+        // Once a dump is pending, the gate opens; once it is announced, it
+        // closes again.
+        begin_watchdog_dump();
+        assert!(watchdog_dump_pending());
+        notify_watchdog_dumped();
+        assert!(!watchdog_dump_pending());
+    }
+
+    /// Defect 4: when a runtime/idle expiry already claimed the exit, the SIGTERM
+    /// handler's stand-down path must still publish dump-done, so the reaper does
+    /// not wait the full timeout for a dump that was already written.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn expiry_then_sigterm_publishes_dump_done() {
+        let _slot = reap_test_lock();
+        reset_watchdog_dump_state();
+        // A budget already claimed the exit and wrote its dump (the timer thread
+        // publishes dump-done, then exits). Simulate the stand-down path the
+        // SIGTERM handler takes once the claim is lost.
+        crate::runtime_watchdog::publish_stand_down_dump_done_for_test();
+        let started = std::time::Instant::now();
+        wait_for_watchdog_dump(Duration::from_secs(5)).await;
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "the reaper must not wait after an expiry already dumped, got {:?}",
+            started.elapsed()
+        );
+    }
+
+    fn reset_watchdog_dump_state() {
+        WATCHDOG_DUMP_DONE_FLAG.store(false, std::sync::atomic::Ordering::Release);
+        WATCHDOG_DUMP_PENDING.store(false, std::sync::atomic::Ordering::Release);
     }
 }
 

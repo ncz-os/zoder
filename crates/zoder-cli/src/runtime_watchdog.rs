@@ -12,7 +12,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
@@ -173,8 +173,127 @@ impl WatchdogExit {
     }
 }
 
+/// The exit action a fired watchdog runs once it has claimed the process exit.
+///
+/// Production uses [`process_exit_action`], which tears the run down (bounded)
+/// and calls [`std::process::exit`]. A unit test injects a closure that records
+/// the code instead, so the expiry can be asserted without killing the test
+/// process. The action runs on the watchdog's dedicated timer thread, never on
+/// the command's async task.
+pub type ExitAction = Box<dyn Fn(i32) + Send + Sync>;
+
+/// Default exit action: bounded teardown of what the run spawned, then
+/// [`std::process::exit`] with the decided code.
+///
+/// The thread that runs this is a plain OS thread (see
+/// [`RuntimeWatchdog::spawn_timer`]), so a small current-thread Tokio runtime is
+/// built here for the async teardown. That runtime owns no command work: the
+/// command task lives on the main runtime and is abandoned when the process
+/// exits.
+pub fn process_exit_action(reap_plan: Option<ReapPlan>) -> ExitAction {
+    Box::new(move |code| {
+        if let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            runtime.block_on(async {
+                crate::reaper::watchdog_teardown(
+                    reap_plan.clone(),
+                    &crate::engine_socket_path(),
+                    WATCHDOG_TEARDOWN_BUDGET,
+                )
+                .await;
+            });
+        }
+        std::process::exit(code);
+    })
+}
+
+/// Stop flag shared with the timer thread. Setting `stopped` and notifying the
+/// condvar wakes the thread and lets it observe a finished command without a
+/// fixed sleep.
+#[derive(Default)]
+struct TimerControl {
+    stopped: std::sync::Mutex<bool>,
+    condvar: Condvar,
+}
+
+impl TimerControl {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            stopped: std::sync::Mutex::new(false),
+            condvar: Condvar::new(),
+        })
+    }
+
+    /// Ask the timer thread to stop. Idempotent.
+    fn stop(&self) {
+        let mut guard = self
+            .stopped
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        *guard = true;
+        self.condvar.notify_all();
+    }
+
+    /// Wait `timeout` (or until woken by [`Self::stop`]). Returns the `stopped`
+    /// flag read under the same lock, so a stop either shortens the wait or is
+    /// observed here. A std `MutexGuard` is never held across an `.await`; this
+    /// is a blocking thread wait, not async.
+    fn wait(&self, timeout: Duration) -> bool {
+        let guard = self
+            .stopped
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let (guard, _) = self
+            .condvar
+            .wait_timeout_while(guard, timeout, |stopped| !*stopped)
+            .unwrap_or_else(|error| error.into_inner());
+        *guard
+    }
+}
+
+/// One timer thread. Dropping it stops the thread and joins it, so a finished
+/// command never leaves the watchdog's own thread behind. `join` on an already
+/// exited thread returns immediately.
+struct TimerHandle {
+    control: Arc<TimerControl>,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+impl TimerHandle {
+    fn stop_and_join(&mut self) {
+        self.control.stop();
+        if let Some(join) = self.join.take() {
+            // A panic in the timer thread is contained here: it must not turn a
+            // finished command into a crash. The exit, if it happened, already
+            // called `process::exit`; this join only runs when it did not.
+            let _ = join.join();
+        }
+    }
+}
+
+impl Drop for TimerHandle {
+    fn drop(&mut self) {
+        self.stop_and_join();
+    }
+}
+
 /// A thread-safe view of the active command, updated at safe phase boundaries.
-pub struct RuntimeWatchdog {
+///
+/// The handle is a thin `Arc` over [`Shared`] so the dedicated timer thread can
+/// own a clone of the same state and decide an expiry off the command task.
+pub struct RuntimeWatchdog(Arc<Shared>);
+
+impl std::ops::Deref for RuntimeWatchdog {
+    type Target = Shared;
+    fn deref(&self) -> &Shared {
+        &self.0
+    }
+}
+
+/// The watchdog state shared by every caller and the timer thread.
+pub struct Shared {
     config: WatchdogConfig,
     started: Instant,
     started_at_ms: i64,
@@ -195,12 +314,28 @@ pub struct RuntimeWatchdog {
     /// Plan used to tear down children and sessions on a watchdog exit. `None`
     /// (an unarmed reap scope) leaves the teardown to the cancel/close step.
     reap_plan: Mutex<Option<ReapPlan>>,
+    /// Why the timer thread expired the run: 0 = none, 1 = runtime, 2 = idle.
+    /// Written after the claim, read by the awaiting command task to rebuild the
+    /// [`WatchdogExit`] handed back on the `run` (non-process-exit) path.
+    expired_reason: AtomicU64,
+    /// The process-exit action the timer thread runs when a budget fires. `None`
+    /// (the `run` API) returns the exit to the command task instead of exiting;
+    /// production installs [`process_exit_action`].
+    exit_action: Mutex<Option<Arc<ExitAction>>>,
+}
+
+fn reason_code(reason: WatchdogReason) -> u64 {
+    match reason {
+        WatchdogReason::MaxRuntime => 1,
+        WatchdogReason::MaxIdle => 2,
+        WatchdogReason::Signal => 0,
+    }
 }
 
 impl RuntimeWatchdog {
     pub fn new(config: WatchdogConfig, command: impl Into<String>) -> Arc<Self> {
         let now_ms = Utc::now().timestamp_millis();
-        let watchdog = Arc::new(Self {
+        let watchdog = Arc::new(Self(Arc::new(Shared {
             config,
             started: Instant::now(),
             started_at_ms: now_ms,
@@ -211,9 +346,31 @@ impl RuntimeWatchdog {
             exit_decision: Mutex::new(None),
             cancellation: Notify::new(),
             reap_plan: Mutex::new(None),
-        });
+            expired_reason: AtomicU64::new(0),
+            exit_action: Mutex::new(None),
+        })));
         watchdog.update_state(|state| state.phase = "starting".to_string());
         watchdog
+    }
+}
+
+impl Shared {
+    /// Install the action the timer thread runs on a fired budget. Production
+    /// sets [`process_exit_action`]; the `run` API leaves it unset so the exit
+    /// is returned to the command task.
+    pub fn set_exit_action(&self, action: ExitAction) {
+        let mut guard = self
+            .exit_action
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        *guard = Some(Arc::new(action));
+    }
+
+    fn exit_action(&self) -> Option<Arc<ExitAction>> {
+        self.exit_action
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
     }
 
     /// Attach the reap plan the exit path uses to tear down the run's children
@@ -310,9 +467,27 @@ impl RuntimeWatchdog {
         }
     }
 
+    fn update_state(&self, update: impl FnOnce(&mut WatchdogState)) {
+        update(&mut self.lock_state());
+    }
+
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, WatchdogState> {
+        self.state.lock().unwrap_or_else(|error| error.into_inner())
+    }
+}
+
+impl RuntimeWatchdog {
     /// Run a future under positive runtime/idle budgets. When both are unset,
     /// this awaits the future directly and cannot be cancelled by activity.
-    pub async fn run<F, T>(&self, command: F) -> Result<T, WatchdogExit>
+    ///
+    /// The budgets are decided on a dedicated OS thread, not on the command's
+    /// async task (see [`Self::spawn_timer`]), so a command that blocks its
+    /// thread — a std `Mutex` deadlock, a blocking syscall, a sync file call —
+    /// still reaches the budget. On this API the fired timer claims the exit,
+    /// emits its one dump and hands the claimed [`WatchdogExit`] back to the
+    /// awaiting command task; production uses
+    /// [`run_command_or_exit_with_reap`], which injects a process-exit action.
+    pub async fn run<F, T>(self: &Arc<Self>, command: F) -> Result<T, WatchdogExit>
     where
         F: std::future::Future<Output = T>,
     {
@@ -320,64 +495,111 @@ impl RuntimeWatchdog {
             return Ok(command.await);
         }
 
-        let runtime_deadline = self
-            .config
-            .max_runtime
-            .map(|limit| tokio::time::Instant::now() + limit);
         let mut future = Box::pin(command);
+        // The timer thread hands the claimed exit here. `notify_one` stores a
+        // permit, so a fire that lands before the command task registers its
+        // waiter is not lost.
+        let fired = Arc::new(tokio::sync::Notify::new());
+        let mut timer = self.spawn_timer(Arc::clone(&fired));
 
-        loop {
-            let runtime_armed = runtime_deadline;
-            let idle_armed = self.config.max_idle;
+        let result = loop {
             tokio::select! {
                 biased;
-                result = &mut future => return Ok(result),
-                _ = async {
-                    match runtime_armed {
-                        Some(deadline) => tokio::time::sleep_until(deadline).await,
-                        None => std::future::pending::<()>().await,
+                value = &mut future => break Ok(value),
+                _ = fired.notified() => {
+                    // A budget fired on the timer thread. If it claimed the
+                    // exit, it already emitted the one dump; surface that exit.
+                    // If a signal won the claim first, the timer stood down and
+                    // the signal task owns the process exit — keep waiting.
+                    if let Some(exit) = self.expired_exit() {
+                        break Err(exit);
                     }
-                } => {
-                    // Claim-and-dump atomically: a signal that races this arm
-                    // either loses the claim (and stands down) or wins it (and
-                    // this arm observes the decided code without emitting a
-                    // second diagnostic). A loser waits quietly rather than
-                    // returning a second exit.
-                    match self.try_expire(WatchdogReason::MaxRuntime, "max_runtime") {
-                        Some(exit) => return Err(exit),
-                        None => return std::future::pending().await,
-                    }
-                }
-                _ = async {
-                    match idle_armed {
-                        Some(limit) => {
-                            // Sleep in bounded slices and re-read the activity
-                            // clock after each slice. This keeps the timer exact
-                            // across activity resets without pinning one long
-                            // sleep or relying on an unsound future cast.
-                            let slice = limit.min(Duration::from_millis(25));
-                            loop {
-                                if self.idle_expired() {
-                                    break;
-                                }
-                                tokio::time::sleep(slice).await;
-                            }
-                        }
-                        None => std::future::pending::<()>().await,
-                    }
-                } => {
-                    if self.idle_expired() {
-                        match self.try_expire(WatchdogReason::MaxIdle, "max_idle") {
-                            Some(exit) => return Err(exit),
-                            None => return std::future::pending().await,
-                        }
-                    }
-                    // Activity landed while this select arm was pending. The
-                    // next loop iteration rebuilds the timer from the fresh
-                    // activity timestamp.
                 }
             }
-        }
+        };
+
+        timer.stop_and_join();
+        result
+    }
+
+    /// The expiry the timer thread recorded, if any. [`WatchdogExit`] holds the
+    /// heap state, so it is rebuilt from the claim + dump here rather than
+    /// moved across the thread boundary.
+    fn expired_exit(&self) -> Option<WatchdogExit> {
+        let code = self
+            .decided_exit_code()
+            .filter(|decided| *decided == WATCHDOG_EXIT_CODE)?;
+        let reason = self.expired_reason.load(Ordering::Acquire);
+        // 0 means "no reason recorded"; 1 = runtime, 2 = idle.
+        let reason = match reason {
+            1 => WatchdogReason::MaxRuntime,
+            2 => WatchdogReason::MaxIdle,
+            _ => return None,
+        };
+        let trigger = reason.as_str();
+        let dump = self.dump(reason, trigger);
+        Some(WatchdogExit { code, dump })
+    }
+
+    /// Spawn the dedicated timer thread and return its handle. The thread wakes
+    /// on a bounded slice, re-reads the monotonic activity clock, and claims the
+    /// exit the moment a budget elapses. It stops promptly when the handle is
+    /// dropped (`stop_and_join`) or when `fired`'s peer already exited.
+    fn spawn_timer(self: &Arc<Self>, fired: Arc<tokio::sync::Notify>) -> TimerHandle {
+        let control = TimerControl::new();
+        let thread_control = Arc::clone(&control);
+        let runtime_deadline = self.config.max_runtime.map(|limit| self.started + limit);
+        let idle_limit = self.config.max_idle;
+        // A clone of the shared state, so the thread owns what it reads and
+        // writes. The decision reads only the monotonic activity atomics; it
+        // takes the state mutex once, after the claim, for the dump — the same
+        // lock and the same short hold `dump` takes on any other path.
+        let watchdog = Arc::clone(self);
+        let join = std::thread::Builder::new()
+            .name("zoder-watchdog".to_string())
+            .spawn(move || {
+                loop {
+                    // Slice so activity resets and the stop flag are observed
+                    // without a long uninterruptible sleep.
+                    if thread_control.wait(Duration::from_millis(25)) {
+                        return;
+                    }
+                    let reason =
+                        if runtime_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                            Some(WatchdogReason::MaxRuntime)
+                        } else if idle_limit.is_some_and(|limit| {
+                            let last = watchdog.last_activity_ms.load(Ordering::Relaxed);
+                            let elapsed = watchdog.monotonic_ms().saturating_sub(last);
+                            Duration::from_millis(elapsed) >= limit
+                        }) {
+                            Some(WatchdogReason::MaxIdle)
+                        } else {
+                            None
+                        };
+                    if let Some(reason) = reason {
+                        if watchdog.try_expire(reason, reason.as_str()).is_some() {
+                            // The claim and the single dump happened on this
+                            // thread. Publish it to the reaper rendezvous, wake
+                            // the waiting command task, and — for the process
+                            // exit path — run the injected action (default:
+                            // bounded teardown, then process::exit).
+                            crate::reaper::notify_watchdog_dumped();
+                            watchdog
+                                .expired_reason
+                                .store(reason_code(reason), Ordering::Release);
+                            fired.notify_one();
+                            if let Some(action) = watchdog.exit_action() {
+                                action(WATCHDOG_EXIT_CODE);
+                            }
+                        }
+                        // Either way the timer is done: a losing expiry (a
+                        // signal claimed the exit) stands down.
+                        return;
+                    }
+                }
+            })
+            .ok();
+        TimerHandle { control, join }
     }
 
     /// Request cancellation after a signal has already been dumped. This is
@@ -397,6 +619,7 @@ impl RuntimeWatchdog {
     /// Return whether the idle budget has elapsed since the latest activity.
     /// The inclusive comparison matters because the bounded timer slices can
     /// wake exactly at the deadline.
+    #[allow(dead_code)]
     fn idle_expired(&self) -> bool {
         let Some(limit) = self.config.max_idle else {
             return false;
@@ -455,14 +678,6 @@ impl RuntimeWatchdog {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
     }
-
-    fn update_state(&self, update: impl FnOnce(&mut WatchdogState)) {
-        update(&mut self.lock_state());
-    }
-
-    fn lock_state(&self) -> std::sync::MutexGuard<'_, WatchdogState> {
-        self.state.lock().unwrap_or_else(|error| error.into_inner())
-    }
 }
 
 /// Emit the same JSON line used for stderr and the job ledger. The stderr
@@ -480,8 +695,12 @@ pub fn emit_dump(dump: &WatchdogDump, started_at_ms: i64) {
 /// watchdog in the same process) can write to its own file without racing
 /// another emitter on `ZODER_WATCHDOG_LEDGER`.
 pub fn emit_dump_to(dump: &WatchdogDump, ledger: Option<PathBuf>) {
+    use std::io::Write;
     let line = dump.to_json().to_string();
-    eprintln!("{line}");
+    // The exit is already claimed at this point. A closed or full stderr makes
+    // `eprintln!` panic, which would skip teardown and `process::exit`; write
+    // explicitly and ignore the error so a broken stderr cannot block the exit.
+    let _ = writeln!(std::io::stderr(), "{line}");
     if let Some(path) = ledger {
         append_watchdog_line_bounded(path, line);
     }
@@ -612,32 +831,61 @@ where
 {
     let watchdog = RuntimeWatchdog::new(config, command_name);
     watchdog.set_reap_plan(reap_plan);
+    // The timer thread runs this on a fired budget: bounded teardown of what the
+    // run spawned, then `process::exit` with the claimed code. The teardown runs
+    // on the timer thread, so it fires even while the command blocks its thread.
+    watchdog.set_exit_action(process_exit_action(watchdog.reap_plan()));
     let previous = replace_current(Arc::clone(&watchdog));
     install_signal_handlers();
     let result = watchdog.run(future).await;
     match result {
-        Ok(value) => {
-            restore_current(previous);
-            value
-        }
+        Ok(value) => finish_ok_path(&watchdog, previous, value).await,
         Err(exit) => {
-            // `run` claimed this exit inside `try_expire` (claim + dump are one
-            // step), so no signal or second expiry can emit another diagnostic
-            // or return another code while this teardown runs. A signal that
-            // raced it owns the exit and `run` never returns here (see the
-            // signal task). Tear down what the run spawned, then exit with the
-            // code the first decision made.
+            // `run` returns `Err` only when the timer thread's action did not
+            // exit the process itself (the tests). The claim and the one dump
+            // already happened on that thread; tear down the same way and exit
+            // with the code the first decision made.
             teardown_after_expiry(&watchdog).await;
-            // `run` only returns `Err(exit)` after `try_expire` claimed the
-            // exit, so the decided code is always present and equals the
-            // returned one; the expect documents that invariant.
-            let code = watchdog
-                .decided_exit_code()
-                .expect("run returns Err only after the exit was claimed");
-            debug_assert_eq!(code, exit.code());
+            let code = watchdog.decided_exit_code().unwrap_or(exit.code());
             std::process::exit(code);
         }
     }
+}
+
+/// The decision an `Ok`-returning command makes when a signal may have already
+/// claimed the process exit. Pure so it can be unit-tested without exiting the
+/// test process: `Some(code)` means "do not return to `main`; hand off and exit
+/// with `code`", `None` means "return the value normally".
+fn ok_path_exit_decision(decided: Option<i32>, reaper_code: Option<i32>) -> Option<i32> {
+    decided.map(|code| reaper_code.unwrap_or(code))
+}
+
+/// The `Ok` path of [`run_command_or_exit_with_reap`].
+///
+/// If a SIGTERM claimed an exit code (143) while the command future was
+/// finishing, the command task must not return to `main` and let the runtime
+/// drop exit 0 before the signal task reaches `process::exit`. When a code was
+/// decided, wait (bounded by [`SIGNAL_HANDOFF_TIMEOUT`]) for the signal task to
+/// finish its hand-off, then exit with the decided code.
+async fn finish_ok_path<T>(
+    watchdog: &RuntimeWatchdog,
+    previous: Option<Arc<RuntimeWatchdog>>,
+    value: T,
+) -> T {
+    let decision = ok_path_exit_decision(
+        watchdog.decided_exit_code(),
+        crate::reaper::signal_exit_code(),
+    );
+    if let Some(code) = decision {
+        // A signal owns the process exit. Restore the slot, give the signal task
+        // its bounded hand-off window, then exit with the decided code instead
+        // of returning to `main`.
+        restore_current(previous);
+        let _ = crate::reaper::wait_for_signal_teardown(SIGNAL_HANDOFF_TIMEOUT).await;
+        std::process::exit(code);
+    }
+    restore_current(previous);
+    value
 }
 
 /// The cleanup every watchdog/signal exit performs: cancel the run's sessions,
@@ -716,11 +964,19 @@ fn install_signal_handlers() {
 /// deterministic hand-off on the reaper's completion signal, not a fixed
 /// sleep: the bounded timeout only covers a reaper that never signals.
 async fn handle_sigterm(watchdog: &RuntimeWatchdog) {
-    // If a runtime/idle expiry already claimed the exit, it is tearing down
-    // and will exit itself; do not emit a second dump or a different code.
+    // If a runtime/idle expiry already claimed the exit, it is tearing down and
+    // will exit itself; do not emit a second dump or a different code. It has
+    // already written its dump (the timer thread publishes dump-done before its
+    // exit action runs), so publish the same state here too: the reaper's
+    // SIGTERM handler must not wait the full hand-off timeout for a dump that is
+    // already on disk.
     if !watchdog.claim_exit(SIGTERM_EXIT_CODE) {
+        publish_stand_down_dump_done();
         return;
     }
+    // Mark the dump in flight BEFORE writing it, so the reaper's handler (which
+    // may clean up and check the flag before this dump lands) knows to wait.
+    crate::reaper::begin_watchdog_dump();
     let dump = watchdog.dump(WatchdogReason::Signal, "SIGTERM");
     emit_dump(&dump, watchdog.started_at_ms);
     // Announce the dump so the reaper's handler can exit without truncating it.
@@ -737,6 +993,20 @@ async fn handle_sigterm(watchdog: &RuntimeWatchdog) {
         std::process::exit(code);
     }
     std::process::exit(SIGTERM_EXIT_CODE);
+}
+
+/// The SIGTERM handler's stand-down path: another path (a runtime/idle expiry)
+/// already claimed the exit and wrote its dump, so publish dump-done and let the
+/// waiting reaper proceed immediately instead of timing out (defect 4).
+fn publish_stand_down_dump_done() {
+    crate::reaper::notify_watchdog_dumped();
+}
+
+/// Test entry point for the stand-down path, so a reaper test can assert that
+/// the refusal-to-claim branch publishes dump-done.
+#[cfg(test)]
+pub(crate) fn publish_stand_down_dump_done_for_test() {
+    publish_stand_down_dump_done();
 }
 
 #[cfg(not(unix))]
@@ -808,6 +1078,69 @@ mod tests {
             .await
             .expect("a disabled watchdog must not cancel the command");
         assert_eq!(result, "completed");
+    }
+
+    #[test]
+    fn a_thread_blocking_command_still_hits_the_runtime_budget() {
+        // A command that blocks its OS thread (`std::thread::sleep` inside the
+        // future) must still reach the runtime budget. On the old design the
+        // timer lived in the same `tokio::select!` as the command, so a blocked
+        // thread never polled it and the watchdog could never fire. The timer
+        // now runs on its own OS thread and runs the injected exit action there.
+        let fired = Arc::new(std::sync::atomic::AtomicI32::new(0));
+        let recorded = Arc::clone(&fired);
+        let watchdog = RuntimeWatchdog::new(
+            WatchdogConfig::new(Some(Duration::from_millis(60)), None),
+            "test",
+        );
+        // Inject an exit action that records the claimed code instead of
+        // killing the test process.
+        watchdog.set_exit_action(Box::new(move |code| {
+            recorded.store(code, Ordering::Release);
+        }));
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let handle = {
+            let watchdog = Arc::clone(&watchdog);
+            runtime.spawn(async move {
+                // Blocks this worker thread past the budget. `run` cannot return
+                // while blocked; the timer thread fires the action instead.
+                watchdog
+                    .run(async {
+                        std::thread::sleep(Duration::from_secs(30));
+                    })
+                    .await
+            })
+        };
+
+        // The budget is 60 ms; the action must record the code well before the
+        // 30 s blocking sleep could finish.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while fired.load(Ordering::Acquire) == 0 {
+            assert!(
+                Instant::now() < deadline,
+                "the thread-blocking command never reached the runtime budget"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(fired.load(Ordering::Acquire), WATCHDOG_EXIT_CODE);
+        assert_eq!(watchdog.decided_exit_code(), Some(WATCHDOG_EXIT_CODE));
+        handle.abort();
+    }
+
+    #[test]
+    fn ok_path_decision_honours_a_claimed_exit_code() {
+        // Defect 5: the `Ok(value)` path must not return to `main` (and exit 0)
+        // when a signal already claimed a code. Factor is pure, so test it.
+        assert_eq!(ok_path_exit_decision(None, None), None);
+        assert_eq!(ok_path_exit_decision(Some(143), None), Some(143));
+        // The reaper's published code is preferred when present.
+        assert_eq!(ok_path_exit_decision(Some(143), Some(143)), Some(143));
+        assert_eq!(ok_path_exit_decision(Some(71), Some(143)), Some(143));
     }
 
     #[tokio::test]
@@ -1098,20 +1431,28 @@ mod tests {
         assert_eq!(value["trigger"], "SIGUSR1");
     }
 
+    #[cfg(unix)]
     #[test]
     fn ledger_append_is_bounded_and_does_not_block_the_caller() {
-        // A directory that does not exist cannot be created when its parent is
-        // a regular file. The append must give up within the timeout and the
-        // caller must return promptly.
+        // A FIFO opened for write with NO reader blocks `open()` until a reader
+        // appears; an inline write would hang forever. Prove the bounded append
+        // returns within LEDGER_WRITE_TIMEOUT plus slack even in that state,
+        // which a blocking inline write could not do. (A path under a regular
+        // file fails immediately and would pass even with an inline write.)
         let dir = tempfile::tempdir().unwrap();
-        let blocker = dir.path().join("blocker");
-        std::fs::write(&blocker, "x").unwrap();
-        let path = blocker.join("nested").join("watchdog.jsonl");
+        let path = dir.path().join("watchdog-fifo");
+        let c_path = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: `c_path` is a valid NUL-terminated path and `mkfifo` only reads
+        // it. A failure here (e.g. no FIFO support) fails the test loudly.
+        let rc = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
+        assert_eq!(rc, 0, "mkfifo failed: {}", std::io::Error::last_os_error());
+
         let started = Instant::now();
         append_watchdog_line_bounded(path, "{}".to_string());
+        let elapsed = started.elapsed();
         assert!(
-            started.elapsed() < LEDGER_WRITE_TIMEOUT + Duration::from_secs(1),
-            "a failed append must return within the ledger timeout"
+            elapsed < LEDGER_WRITE_TIMEOUT + Duration::from_secs(1),
+            "a blocked append must return within the ledger timeout, got {elapsed:?}"
         );
     }
 
