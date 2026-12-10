@@ -592,6 +592,11 @@ pub struct ScratchDir {
     /// merely because an attempt failed, so a retry can never return a
     /// false success for a transition that did not happen.
     settled: AtomicBool,
+    /// Set once `keep` has been called. A failed keep rolls `settled` back
+    /// so the caller can retry, but the caller asked for this directory to
+    /// be preserved (it may hold uncommitted work), so the drop guard must
+    /// never dispose it as an abnormal end.
+    keep_requested: bool,
     /// Set when the in-memory lease copy can no longer be trusted (a
     /// heartbeat RMW failed to confirm ownership). The sweeper and the
     /// terminal-write ownership checks are the authority afterwards.
@@ -721,6 +726,7 @@ impl ScratchDir {
             disposition: None,
             heartbeat_interval,
             settled: AtomicBool::new(false),
+            keep_requested: false,
             lease_heartbeat_unknown: false,
             heartbeat_signal: HeartbeatSignal::new(),
             heartbeat_task: None,
@@ -1107,6 +1113,7 @@ impl ScratchDir {
     /// error is returned, so a later call retries the filesystem step rather
     /// than reporting a keep that never happened.
     pub fn keep(&mut self, reason: &str) -> Result<()> {
+        self.keep_requested = true;
         if self
             .settled
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
@@ -1566,7 +1573,10 @@ impl Drop for ScratchDir {
         // only by a failed transition, so a still-`Running` lease with a
         // cleared claim is exactly the "no outcome was recorded" case.
         self.stop_heartbeat();
-        if !self.settled.load(Ordering::SeqCst) && self.lease.state == ScratchState::Running {
+        if !self.settled.load(Ordering::SeqCst)
+            && !self.keep_requested
+            && self.lease.state == ScratchState::Running
+        {
             // A handle that goes away without an explicit dispose/keep is an
             // abnormal end: record it as a failure, not a success.
             let _ = self.dispose(ScratchOutcome::Failure, "drop guard");
@@ -3023,6 +3033,49 @@ mod tests {
         run_with_timeout("ScratchDir keep", Duration::from_secs(10), move || {
             scratch.keep("dirty").unwrap();
         });
+    }
+
+    #[test]
+    fn test_failed_keep_is_never_disposed_by_the_drop_guard() {
+        // A keep that fails must leave the directory (and any uncommitted
+        // work in it) where it is: the failure rolls `settled` back for a
+        // retry, and the drop guard must not then treat the handle as an
+        // abnormal end and move the directory into `.trash`.
+        let mut env = EnvGuard::new();
+        let Some(temp_dir) = test_root(&mut env) else {
+            eprintln!("scratch test skipped: no non-tmpfs temp root available");
+            return;
+        };
+        let root = temp_dir.path().to_path_buf();
+
+        let mut scratch = ScratchDir::with_heartbeat(
+            root.clone(),
+            "keepfail".to_string(),
+            0,
+            Duration::from_millis(50),
+        )
+        .unwrap();
+        scratch.cancel_trash_removal();
+        let path = scratch.path().to_path_buf();
+        fs::write(path.join("uncommitted.txt"), b"work").unwrap();
+
+        // `.keep` exists as a plain file, so the keep step cannot create it.
+        fs::write(root.join(".keep"), b"not a directory").unwrap();
+        assert!(
+            scratch.keep("dirty").is_err(),
+            "keep must report the failure"
+        );
+
+        drop(scratch);
+        assert!(
+            path.join("uncommitted.txt").exists(),
+            "a failed keep must not let the drop guard dispose the directory"
+        );
+        assert!(
+            !root.join(".trash").exists()
+                || fs::read_dir(root.join(".trash")).unwrap().next().is_none(),
+            "nothing may have been moved into .trash"
+        );
     }
 
     #[test]
