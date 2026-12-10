@@ -3122,9 +3122,23 @@ async fn run() -> anyhow::Result<()> {
                 } else {
                     "loop"
                 };
-                runtime_watchdog::run_command_or_exit(
+                // Open the same reap scope the loop/review body uses, so a
+                // watchdog exit tears down the children and sessions the run
+                // spawned instead of leaving them behind. The scope is opened
+                // here (not armed a second signal task: the reaper's own
+                // SIGTERM handler remains the single owner of the signal path).
+                let reap_plan = match agentic_cwd(&cli) {
+                    Ok(cwd) => crate::reaper::watchdog_reap_plan(
+                        &cwd,
+                        &std::env::temp_dir(),
+                        crate::reaper::enabled_for_cli(&cli),
+                    ),
+                    Err(_) => None,
+                };
+                runtime_watchdog::run_command_or_exit_with_reap(
                     watchdog_config,
                     command_name,
+                    reap_plan,
                     dispatch_command(&cli),
                 )
                 .await
@@ -3191,8 +3205,8 @@ async fn dispatch_command(cli: &Cli) -> anyhow::Result<()> {
             )
             .await
         }
-        Some(Cmd::Route { prompt }) => cmd_route(&cli, prompt.clone()).await,
-        Some(Cmd::Consult { free_only, limit }) => cmd_consult(&cli, *free_only, *limit).await,
+        Some(Cmd::Route { prompt }) => cmd_route(cli, prompt.clone()).await,
+        Some(Cmd::Consult { free_only, limit }) => cmd_consult(cli, *free_only, *limit).await,
         Some(Cmd::Spend {
             period,
             since,
@@ -3234,7 +3248,7 @@ async fn dispatch_command(cli: &Cli) -> anyhow::Result<()> {
             uninstall_daily,
         }) => {
             cmd_health(
-                &cli,
+                cli,
                 HealthCmd {
                     probe: *probe,
                     all: *all,
@@ -3255,7 +3269,7 @@ async fn dispatch_command(cli: &Cli) -> anyhow::Result<()> {
         Some(Cmd::Scratch { cmd }) => crate::scratch_cli::run_scratch_command(cmd.clone()).await,
         Some(Cmd::Config { validate }) => cmd_config(*validate),
         Some(Cmd::Init { profile, force }) => cmd_init(*profile, *force),
-        Some(Cmd::Refresh { force }) => cmd_refresh(&cli, *force).await,
+        Some(Cmd::Refresh { force }) => cmd_refresh(cli, *force).await,
         Some(Cmd::Pricing { action }) => cmd_pricing(action, cli.json).await,
         Some(Cmd::Quota { provider, local }) => cmd_quota(provider, *local, cli.json).await,
         Some(Cmd::Reconcile { provider, days }) => cmd_reconcile(provider, *days, cli.json).await,
@@ -3272,7 +3286,7 @@ async fn dispatch_command(cli: &Cli) -> anyhow::Result<()> {
             dry_run,
         }) => {
             agentic::cmd_review(
-                &cli,
+                cli,
                 base.clone(),
                 *scope,
                 panel.clone(),
@@ -3302,7 +3316,7 @@ async fn dispatch_command(cli: &Cli) -> anyhow::Result<()> {
             focus,
         }) => {
             agentic::cmd_review(
-                &cli,
+                cli,
                 base.clone(),
                 *scope,
                 panel.clone(),
@@ -3319,13 +3333,11 @@ async fn dispatch_command(cli: &Cli) -> anyhow::Result<()> {
             )
             .await
         }
-        Some(Cmd::Rescue { task, background }) => {
-            agentic::cmd_rescue(&cli, task, *background).await
-        }
-        Some(Cmd::Status { job, all }) => agentic::cmd_status(&cli, job.clone(), *all),
-        Some(Cmd::Result { job }) => agentic::cmd_result(&cli, job.clone()),
-        Some(Cmd::Cancel { job }) => agentic::cmd_cancel(&cli, job.clone()),
-        Some(Cmd::Perf { json }) => jobs::cmd_perf(&cli, *json || cli.json),
+        Some(Cmd::Rescue { task, background }) => agentic::cmd_rescue(cli, task, *background).await,
+        Some(Cmd::Status { job, all }) => agentic::cmd_status(cli, job.clone(), *all),
+        Some(Cmd::Result { job }) => agentic::cmd_result(cli, job.clone()),
+        Some(Cmd::Cancel { job }) => agentic::cmd_cancel(cli, job.clone()),
+        Some(Cmd::Perf { json }) => jobs::cmd_perf(cli, *json || cli.json),
         Some(Cmd::Eval {
             suite,
             filter,
@@ -3333,7 +3345,7 @@ async fn dispatch_command(cli: &Cli) -> anyhow::Result<()> {
             repeat,
             dry_run,
         }) => evals::cmd_eval(
-            &cli,
+            cli,
             evals::EvalArgs {
                 suite: suite.clone(),
                 filter: filter.clone(),
@@ -3343,13 +3355,13 @@ async fn dispatch_command(cli: &Cli) -> anyhow::Result<()> {
             },
         ),
         Some(Cmd::Jobs { action }) => match action {
-            JobsCmd::List { all } => jobs::cmd_jobs_list(&cli, *all),
+            JobsCmd::List { all } => jobs::cmd_jobs_list(cli, *all),
             JobsCmd::Prune {
                 older_than,
                 keep,
                 dry_run,
             } => jobs::cmd_jobs_prune(
-                &cli,
+                cli,
                 jobs::JobsPruneArgs {
                     older_than: older_than.clone(),
                     keep: *keep,
@@ -3385,7 +3397,7 @@ async fn dispatch_command(cli: &Cli) -> anyhow::Result<()> {
                 Engine::load().ok().map(|engine| engine.cfg).as_ref(),
             );
             agentic::cmd_loop(
-                &cli,
+                cli,
                 task,
                 instructions.clone(),
                 *max_iters,
@@ -3403,7 +3415,7 @@ async fn dispatch_command(cli: &Cli) -> anyhow::Result<()> {
             )
             .await
         }
-        Some(Cmd::Transfer) => agentic::cmd_transfer(&cli).await,
+        Some(Cmd::Transfer) => agentic::cmd_transfer(cli).await,
         Some(Cmd::Session { args }) => cmd_tui(args),
         Some(Cmd::Run {
             text,
@@ -3413,7 +3425,7 @@ async fn dispatch_command(cli: &Cli) -> anyhow::Result<()> {
             events_file,
         }) => {
             goose::cmd_run(
-                &cli,
+                cli,
                 text.clone(),
                 instructions.clone(),
                 *background,
@@ -3422,10 +3434,10 @@ async fn dispatch_command(cli: &Cli) -> anyhow::Result<()> {
             )
             .await
         }
-        Some(Cmd::Recipe { action }) => goose::cmd_recipe(&cli, action).await,
-        Some(Cmd::Mcp { action }) => goose::cmd_mcp(&cli, action),
+        Some(Cmd::Recipe { action }) => goose::cmd_recipe(cli, action).await,
+        Some(Cmd::Mcp { action }) => goose::cmd_mcp(cli, action),
         Some(Cmd::McpServer) => run_server(McpRoutingContext::new()),
-        Some(Cmd::Sop { action }) => cmd_sop(&cli, action).await,
+        Some(Cmd::Sop { action }) => cmd_sop(cli, action).await,
         Some(Cmd::Configure { edit, validate }) => goose::cmd_configure(*edit, *validate),
         Some(Cmd::Gate {
             root,
@@ -3458,11 +3470,11 @@ async fn dispatch_command(cli: &Cli) -> anyhow::Result<()> {
                 Err(e) => Err(e.into()),
             }
         }
-        Some(Cmd::Exec { prompt }) => cmd_exec(&cli, prompt.clone()).await,
+        Some(Cmd::Exec { prompt }) => cmd_exec(cli, prompt.clone()).await,
         Some(Cmd::Tui { args }) => cmd_tui(args),
         None => {
             let p = cli.prompt.clone();
-            cmd_exec(&cli, p).await
+            cmd_exec(cli, p).await
         }
     }
 }
