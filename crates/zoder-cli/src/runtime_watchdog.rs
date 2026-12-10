@@ -256,12 +256,6 @@ impl RuntimeWatchdog {
         self.last_activity_wall_ms.store(millis, Ordering::Relaxed);
     }
 
-    /// Test-only: read the wall-clock stamp of the last activity.
-    #[cfg(test)]
-    fn last_activity_wall_ms(&self) -> i64 {
-        self.last_activity_wall_ms.load(Ordering::Relaxed)
-    }
-
     pub fn note_task(&self, task: impl Into<String>) {
         self.update_state(|state| state.task_states.push(task.into()));
         self.notify_activity();
@@ -755,9 +749,10 @@ pub(crate) fn current_watchdog() -> Option<Arc<RuntimeWatchdog>> {
 
 #[cfg(test)]
 mod tests {
-    // Several tests deliberately hold `slot_lock()` across awaits to
-    // serialize access to the process-global watchdog slot and ledger.
-    #![allow(clippy::await_holding_lock)]
+    // Tests that hold `slot_lock()` across awaits to serialize access to the
+    // process-global watchdog slot and ledger carry a per-function
+    // `#[allow(clippy::await_holding_lock)]`, so the lint still catches a test
+    // that holds a lock across an await by accident.
 
     use super::*;
 
@@ -797,6 +792,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn activity_never_cancels_a_disabled_watchdog() {
         let _slot = slot_lock();
         let watchdog = RuntimeWatchdog::new(WatchdogConfig::default(), "test");
@@ -815,6 +811,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn runtime_watchdog_fires_on_a_never_released_permit() {
         let _slot = slot_lock();
         let gate = Arc::new(tokio::sync::Mutex::new(()));
@@ -850,6 +847,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn idle_watchdog_resets_on_activity_and_then_fires() {
         let _slot = slot_lock();
         let watchdog = Arc::new(RuntimeWatchdog::new(
@@ -887,6 +885,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn idle_timer_restarts_on_activity_inside_every_window() {
         let _slot = slot_lock();
         // 80 ms idle budget. Activity lands at 30/60/90 ms, so no idle window
@@ -937,6 +936,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn idle_expiry_fires_when_no_activity_arrives() {
         let _slot = slot_lock();
         let watchdog = RuntimeWatchdog::new(
@@ -953,6 +953,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn idle_clock_is_monotonic_across_a_wall_clock_step() {
         let _slot = slot_lock();
         // The idle clock is taken from `Instant`, so the elapsed time cannot
@@ -982,19 +983,22 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn idle_expiry_ignores_a_backwards_wall_clock_step() {
         let _slot = slot_lock();
-        // A wall-clock step backwards must not suppress the idle expiry: the
+        // A backwards wall-clock step must not suppress the idle expiry: the
         // expiry is decided from the monotonic elapsed time, and the wall-clock
-        // stamp only feeds the diagnostic. Simulate the step by stamping the
-        // last-activity wall clock far in the FUTURE and confirm the idle
+        // stamp only feeds the diagnostic. Simulate the step by moving the
+        // last-activity wall clock one hour into the PAST (the clock stepped
+        // backwards after the activity was recorded) and confirm the idle
         // watchdog still fires at its monotonic budget.
         let watchdog = RuntimeWatchdog::new(
             WatchdogConfig::new(None, Some(Duration::from_millis(40))),
             "test",
         );
         watchdog.notify_activity();
-        watchdog.set_last_activity_wall_ms(Utc::now().timestamp_millis() + 3_600_000);
+        let stepped_back = Utc::now().timestamp_millis() - 3_600_000;
+        watchdog.set_last_activity_wall_ms(stepped_back);
         let error = tokio::time::timeout(
             Duration::from_secs(2),
             watchdog.run(std::future::pending::<()>()),
@@ -1003,14 +1007,12 @@ mod tests {
         .expect("a backwards wall-clock step must not suppress the idle expiry")
         .expect_err("the idle window must still expire");
         assert_eq!(error.dump.reason, WatchdogReason::MaxIdle);
-        // The diagnostic still carries the (future-stepped) wall-clock stamp.
-        assert_eq!(
-            error.dump.last_activity,
-            Some(watchdog.last_activity_wall_ms())
-        );
+        // The diagnostic still carries the (past-stepped) wall-clock stamp.
+        assert_eq!(error.dump.last_activity, Some(stepped_back));
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn signal_task_resolves_the_current_watchdog_after_reconfiguration() {
         let _slot = slot_lock();
         // The production process installs one watchdog. This test verifies the
@@ -1130,6 +1132,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn idle_expiry_after_a_signal_claim_neither_dumps_nor_returns() {
         let _slot = slot_lock();
         // A signal claimed the exit; the idle watchdog expires while the
@@ -1153,6 +1156,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn watchdog_exit_waits_for_a_spawned_child_to_be_reaped() {
         let _slot = slot_lock();
         // A fake child in the run's workspace directory. The teardown must
