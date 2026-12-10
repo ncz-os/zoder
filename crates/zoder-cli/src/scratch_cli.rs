@@ -456,6 +456,29 @@ fn execute_reap_command(
         ScratchStatus::new(root)?
     };
 
+    // Check for command idempotence: if command_id was already honored, skip
+    if let Some(cmd_id) = command_id {
+        if let Some(ref last_cmd) = status.last_command {
+            if last_cmd.id == cmd_id {
+                // Command already executed; report success without re-executing
+                eprintln!("Command {} already honored, skipping", cmd_id);
+                println!(
+                    "{}",
+                    serde_json::to_string(&serde_json::json!({
+                        "command_id": cmd_id,
+                        "level": level,
+                        "freed_bytes": last_cmd.freed_bytes,
+                        "status": last_cmd.status,
+                        "already_honored": true,
+                        "current_free_pct": 0,
+                        "target_free_pct": target_free_pct.unwrap_or(25),
+                    }))?
+                );
+                return Ok(0);
+            }
+        }
+    }
+
     // Refresh filesystem stats BEFORE making decisions about refuse-new
     status.compute_filesystem_stats(root)?;
     status.detect_filesystem(root)?;
@@ -520,7 +543,7 @@ fn execute_reap_command(
                         // Only dispose done/failed runs older than min_age
                         if (state == "done" || state == "failed") && age >= min_age {
                             // Measure size BEFORE deletion
-                            let size = zoder_core::scratch::ScratchDir::dir_size_public(&path)
+                            let size = ScratchManager::dir_size_public(&path)
                                 .unwrap_or(0);
 
                             // Delete the directory
