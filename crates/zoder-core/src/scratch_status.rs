@@ -354,15 +354,17 @@ impl ScratchStatus {
         let mut stack = vec![path.to_path_buf()];
 
         while let Some(current) = stack.pop() {
-            // Skip symlinks entirely
-            if current.is_symlink() {
-                continue;
-            }
-
+            // Get metadata once and use it for all checks
             let metadata = match fs::symlink_metadata(&current) {
                 Ok(m) => m,
                 Err(_) => continue,
             };
+
+            // Skip symlinks entirely - use metadata.is_symlink() instead of
+            // an extra syscall with current.is_symlink()
+            if metadata.is_symlink() {
+                continue;
+            }
 
             if metadata.is_file() {
                 size = size.saturating_add(metadata.len());
@@ -371,11 +373,15 @@ impl ScratchStatus {
                     Ok(entries) => {
                         for entry in entries.flatten() {
                             let entry_path = entry.path();
-                            // Only push directories and regular files, skip symlinks
+                            // Get metadata once and use it for all checks
                             if let Ok(meta) = fs::symlink_metadata(&entry_path) {
-                                if meta.is_dir() && !entry_path.is_symlink() {
+                                // Skip symlinks using metadata check
+                                if meta.is_symlink() {
+                                    continue;
+                                }
+                                if meta.is_dir() {
                                     stack.push(entry_path);
-                                } else if meta.is_file() && !entry_path.is_symlink() {
+                                } else if meta.is_file() {
                                     size = size.saturating_add(meta.len());
                                 }
                             }

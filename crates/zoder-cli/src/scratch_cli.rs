@@ -619,9 +619,18 @@ fn execute_reap_command(
     println!("{}", serde_json::to_string(&result)?);
 
     // Determine exit code: 0=done, 3=partial (target not reached), 4=refused
-    // For emergency mode with refuse-new: return 4 only if we're in emergency AND below target
+    //
+    // The exit code distinguishes between:
+    // - 0 (done): command completed successfully and met its target
+    // - 3 (partial): command ran but did not meet target_free_pct, or budget exhausted
+    // - 4 (refused): system is in emergency state AND free space is still below target
+    //
+    // For emergency mode: if we're below target AFTER the sweep, that's "refused" (4)
+    // because the system cannot accept new work. If we freed space but still below
+    // target, that's also "refused" (4) - we tried but the system is still in
+    // emergency state.
     let exit_code = if level == "emergency" && current_free_pct < target_pct {
-        4 // Refused because emergency mode and still below target
+        4 // Refused: emergency mode and free space still below target
     } else {
         match cmd_status {
             "done" => 0,
