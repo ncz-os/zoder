@@ -40,6 +40,7 @@ pub mod enterprise_cost;
 pub mod finops;
 pub mod gate;
 pub mod gate_bundle;
+pub mod hanzo;
 pub mod health_probe;
 pub mod host_cooldown;
 pub use health_probe::{
