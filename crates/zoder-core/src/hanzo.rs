@@ -654,6 +654,42 @@ pub async fn acquire_call_slot() -> tokio::sync::SemaphorePermit<'static> {
         .expect("call gate semaphore closed")
 }
 
+/// True when `id` or `base_url` contains "hanzo", ignoring case.
+pub fn is_hanzo_provider(id: &str, base_url: &str) -> bool {
+    let id = id.to_lowercase();
+    let url = base_url.to_lowercase();
+    id.contains("hanzo") || url.contains("hanzo")
+}
+
+/// Load the state at `path`, record a fresh rate limit at `now`, save it.
+pub fn observe_rate_limit(
+    path: &std::path::Path,
+    now: chrono::DateTime<chrono::Utc>,
+) -> anyhow::Result<()> {
+    let mut state = load_state(path);
+    state.record_rate_limit(now);
+    save_state(path, &state)
+}
+
+/// Best effort for the call path: `default_state_path()`, `observe_rate_limit(.., Utc::now())`;
+/// a failure is logged with `tracing::warn!` and swallowed.
+pub fn observe_rate_limit_default() {
+    if let Some(path) = default_state_path() {
+        if let Err(e) = observe_rate_limit(&path, Utc::now()) {
+            tracing::warn!(error = %e, "failed to record hanzo rate limit");
+        }
+    }
+}
+
+/// True when `p` is a Hanzo provider and `state.is_exhausted_at(now)`.
+pub fn provider_is_exhausted(
+    p: &crate::config::Provider,
+    state: &HanzoState,
+    now: chrono::DateTime<chrono::Utc>,
+) -> bool {
+    is_hanzo_provider(&p.id, &p.base_url) && state.is_exhausted_at(now)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
