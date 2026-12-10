@@ -1,18 +1,11 @@
 //! Scratch management CLI commands.
 
-use std::path::PathBuf;
-use std::time::Duration;
 use anyhow::{Context, Result};
-use clap::{Parser, Subcommand};
+use clap::Subcommand;
+use std::path::PathBuf;
 use zoder_core::scratch::ScratchManager;
 
-#[derive(Parser)]
-pub struct ScratchArgs {
-    #[command(subcommand)]
-    pub command: ScratchCommand,
-}
-
-#[derive(Subcommand)]
+#[derive(Subcommand, Clone)]
 pub enum ScratchCommand {
     /// List scratch directories
     Ls {
@@ -37,8 +30,8 @@ pub enum ScratchCommand {
 }
 
 /// Execute a scratch CLI command
-pub async fn run_scratch_command(args: ScratchArgs) -> Result<()> {
-    match args.command {
+pub async fn run_scratch_command(command: ScratchCommand) -> Result<()> {
+    match command {
         ScratchCommand::Ls { json } => {
             let root = get_scratch_root()?;
             list_scratch_dirs(&root, json)?;
@@ -52,18 +45,26 @@ pub async fn run_scratch_command(args: ScratchArgs) -> Result<()> {
             older_than,
             root,
         } => {
-            let root = match root {
-                Some(p) => p,
-                None => get_scratch_root().context("failed to resolve scratch root")?,
-            };
-
             // Parse older_than duration if provided
             let older_than_secs = match older_than {
                 Some(ref dur_str) => Some(parse_duration(dur_str)?),
                 None => None,
             };
 
-            let manager = ScratchManager::new(root);
+            // Every knob comes from the `[scratch]` config block when
+            // present; an unparseable config falls back to the built-in
+            // defaults rather than bricking the command. The explicit
+            // `--root` flag wins over the config root.
+            let scratch_cfg = match zoder_core::config::Config::load_unvalidated() {
+                Ok(cfg) => cfg.scratch,
+                Err(_) => zoder_core::config::ScratchConfig::default(),
+            };
+            let manager = match root {
+                Some(explicit) => {
+                    ScratchManager::from_scratch_config_with_root(&scratch_cfg, explicit)
+                }
+                None => ScratchManager::from_scratch_config(&scratch_cfg)?,
+            };
             let report = manager.sweep(dry_run, older_than_secs)?;
 
             println!("Sweep complete:");
@@ -79,26 +80,29 @@ pub async fn run_scratch_command(args: ScratchArgs) -> Result<()> {
 
 /// Get the scratch root directory
 fn get_scratch_root() -> Result<PathBuf> {
-    // Check environment variable first
+    // Environment override first (tests and operators point it at an
+    // on-disk workspace; `/tmp` is tmpfs on most hosts).
     if let Ok(root) = std::env::var("ZODER_SCRATCH_ROOT") {
         return Ok(PathBuf::from(root));
     }
 
-    // Try to load from config
-    if let Ok(config) = zoder_core::config::Config::load() {
-        // Check if config has scratch.root (this would require adding it to Config struct)
-        // For now, fall back to default
+    // The `[scratch]` config block: its `root` field (with `~` expanded)
+    // wins over the built-in default. An unparseable config falls through
+    // to the default rather than bricking the command.
+    if let Ok(config) = zoder_core::config::Config::load_unvalidated() {
+        if let Some(root) = config.scratch.root.as_deref() {
+            return zoder_core::scratch::expand_scratch_root(root);
+        }
     }
 
     // Default: ~/.zoder/scratch
-    let home = zoder_core::config::Config::home();
-    Ok(home.join("scratch"))
+    Ok(zoder_core::config::Config::home().join("scratch"))
 }
 
 /// Parse duration string (e.g., "24h", "7d", "30m")
 fn parse_duration(s: &str) -> Result<u64> {
     let s = s.trim();
-    
+
     if let Some(num_str) = s.strip_suffix('h') {
         let hours: u64 = num_str.parse().context("invalid hours in duration")?;
         Ok(hours * 3600)
@@ -113,7 +117,9 @@ fn parse_duration(s: &str) -> Result<u64> {
         Ok(secs)
     } else {
         // Try parsing as plain seconds
-        let secs: u64 = s.parse().context("invalid duration format (use Nh, Nd, Nm, Ns, or plain seconds)")?;
+        let secs: u64 = s
+            .parse()
+            .context("invalid duration format (use Nh, Nd, Nm, Ns, or plain seconds)")?;
         Ok(secs)
     }
 }
@@ -159,13 +165,9 @@ fn list_scratch_dirs(root: &PathBuf, json: bool) -> Result<()> {
                         .and_then(|v| v.as_str())
                         .unwrap_or("unknown");
                     let pid = lease.get("pid").and_then(|v| v.as_u64()).unwrap_or(0);
-                    
+
                     if let Some(file_name) = path.file_name() {
-                        println!("{}: {} (pid {})", 
-                            file_name.to_string_lossy(), 
-                            purpose, 
-                            pid
-                        );
+                        println!("{}: {} (pid {})", file_name.to_string_lossy(), purpose, pid);
                     }
                 }
             }

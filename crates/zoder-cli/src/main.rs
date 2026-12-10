@@ -1666,7 +1666,27 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// Manage the scratch directory space (create/dispose/keep/sweep).
+    ///
+    /// Scratch directories are bounded, leased, and swept: every run gets a
+    /// directory under the scratch root with a heartbeat lease, and the
+    /// sweeper reaps dead runs, finishes trash, and expires keeps. The
+    /// knobs (root, cap, keep TTL, stale window, sweep budget) come from the
+    /// `[scratch]` config block when present.
+    /// Manage the scratch directory space (list/usage/reap).
+    ///
+    /// Scratch directories are bounded, leased, and swept: every run gets a
+    /// directory under the scratch root with a heartbeat lease, and the
+    /// sweeper reaps dead runs, finishes trash, and expires keeps. The
+    /// knobs (root, cap, keep TTL, stale window, sweep budget) come from the
+    /// `[scratch]` config block when present.
+    Scratch {
+        #[command(subcommand)]
+        cmd: ScratchCommand,
+    },
 }
+
+use crate::scratch_cli::ScratchCommand;
 
 /// Subcommands for `zoder jobs …`. Each subcommand reuses the same
 /// state-dir resolution as `status`/`result`/`cancel` — the path is
@@ -3155,6 +3175,7 @@ async fn run() -> anyhow::Result<()> {
             json,
         }) => cmd_finops(sub, since.as_deref(), until.as_deref(), *window_days, *json).await,
         Some(Cmd::Providers) => cmd_providers(cli.json),
+        Some(Cmd::Scratch { cmd }) => crate::scratch_cli::run_scratch_command(cmd.clone()).await,
         Some(Cmd::Config { validate }) => cmd_config(*validate),
         Some(Cmd::Init { profile, force }) => cmd_init(*profile, *force),
         Some(Cmd::Refresh { force }) => cmd_refresh(&cli, *force).await,
