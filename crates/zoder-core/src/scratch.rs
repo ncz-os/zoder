@@ -34,6 +34,13 @@
 //! stale). There is no signal handler or panic hook in this module — the
 //! Drop guard plus the sweeper are the whole crash story, and the docs say
 //! exactly that.
+//!
+//! Hive job workspaces: when a process starts inside one (`HIVE_JOB_ID`
+//! set and cwd under `<home>/hive-workspaces/<job_id>`), the scratch root
+//! defaults to `<job workspace>/.scratch` so everything is removed with
+//! the job, and a [`JobWorkspaceLease`] is written at the workspace root
+//! (`.zoder-scratch.json`, updated `done`/`failed` at exit) so external
+//! reapers can recognize finished job dirs without a git scan.
 
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
@@ -1637,14 +1644,28 @@ impl ScratchManager {
     /// Build a manager from the operator's `[scratch]` config block.
     ///
     /// The root resolves from the config's `root` field (`~` expanded) when
-    /// set, otherwise the built-in default `~/.zoder/scratch`. Every other
-    /// knob maps 1:1 onto the `[scratch]` fields. A config that cannot be
-    /// resolved (no home directory) is an error — silently falling back to
-    /// a wrong root would sweep the wrong directory.
+    /// set, otherwise the hive job workspace default (`HIVE_JOB_ID` set and
+    /// the cwd inside `<home>/hive-workspaces/<job_id>` resolves to
+    /// `<job workspace>/.scratch`), otherwise the built-in default
+    /// `~/.zoder/scratch`. Every other knob maps 1:1 onto the `[scratch]`
+    /// fields. A config that cannot be resolved (no home directory) is an
+    /// error — silently falling back to a wrong root would sweep the wrong
+    /// directory.
+    ///
+    /// The env override `ZODER_SCRATCH_ROOT` wins over everything: a worker
+    /// that points it at the job workspace makes every scratch location
+    /// (CLI and run paths) agree without touching the config.
     pub fn from_scratch_config(cfg: &crate::config::ScratchConfig) -> Result<Self> {
-        let root = match cfg.root.as_deref() {
-            Some(r) => expand_tilde(r),
-            None => Self::default_root()?,
+        let root = if let Some(raw) = std::env::var("ZODER_SCRATCH_ROOT")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+        {
+            expand_scratch_root(raw.trim())?
+        } else {
+            match cfg.root.as_deref() {
+                Some(r) => expand_tilde(r),
+                None => Self::resolve_default_root()?,
+            }
         };
         Ok(Self {
             root,
@@ -1688,6 +1709,38 @@ impl ScratchManager {
         let home = crate::config::Config::resolve_home()
             .context("resolving the zoder home for the default scratch root")?;
         Ok(home.join("scratch"))
+    }
+
+    /// Resolve the default root: the hive job workspace scratch when the
+    /// process runs inside one, otherwise the built-in default.
+    fn resolve_default_root() -> Result<PathBuf> {
+        if let Some(job_root) = Self::hive_job_scratch_root() {
+            return Ok(job_root);
+        }
+        Self::default_root()
+    }
+
+    /// The job workspace scratch root when this process runs inside a hive
+    /// job workspace: `HIVE_JOB_ID` (or `ZODER_JOB_ID`) set AND the current
+    /// directory inside `<home>/hive-workspaces/<job_id>` (the workspace
+    /// itself or any directory below it). The root is
+    /// `<job workspace>/.scratch`, so every scratch directory is removed
+    /// with the job.
+    ///
+    /// Returns `None` when either condition is not met (a standalone run,
+    /// or a job id whose cwd is not that job's workspace).
+    pub fn hive_job_scratch_root() -> Option<PathBuf> {
+        let job_id = std::env::var("HIVE_JOB_ID")
+            .ok()
+            .or_else(|| std::env::var("ZODER_JOB_ID").ok())
+            .filter(|s| !s.is_empty())?;
+        let cwd = std::env::current_dir().ok()?;
+        let workspace = dirs::home_dir()?.join("hive-workspaces").join(&job_id);
+        if cwd.starts_with(&workspace) {
+            Some(workspace.join(".scratch"))
+        } else {
+            None
+        }
     }
 
     /// The root this manager sweeps.
@@ -2056,6 +2109,170 @@ fn size_recursive(path: &Path, depth: u32) -> Result<u64> {
     }
 
     Ok(size)
+}
+
+/// A lease file written at a hive job workspace root so an external reaper
+/// can recognize a finished job directory WITHOUT a git scan.
+///
+/// When a process starts inside a hive job workspace (`HIVE_JOB_ID` set and
+/// cwd under `~/hive-workspaces/<job_id>`), the run writes
+/// `<job workspace>/.zoder-scratch.json` with `state: "running"` at startup
+/// and updates it to `done` or `failed` at exit. The `pid` and `host`
+/// fields let a reaper confirm the run is gone (pid dead) or still live
+/// (pid alive) without inspecting the git tree.
+///
+/// The lease is written atomically (temp + rename) and carries the same
+/// fields as [`ScratchLease`] so a reaper can parse it with the same
+/// deserializer.
+///
+/// Unlike a per-run [`ScratchDir`] lease, this one sits at the job
+/// workspace ROOT and describes the JOB, not one scratch directory, so
+/// it keeps its heartbeat fresh on a thread (every
+/// [`RUN_HEARTBEAT_INTERVAL`] of the run) instead of dying with one
+/// handle: a reaper reading it mid-run must see a fresh heartbeat while
+/// the job lives.
+pub struct JobWorkspaceLease {
+    path: PathBuf,
+    /// Shared stop flag for the heartbeat thread. Set by `finalize` and by
+    /// `Drop`; the thread exits on the next tick boundary after it flips.
+    stop: Arc<AtomicBool>,
+    heartbeat: Option<std::thread::JoinHandle<()>>,
+    /// Set once `finalize` has written the terminal state, so `Drop` never
+    /// overwrites a terminal state with a `failed` one.
+    finalized: Arc<AtomicBool>,
+}
+
+impl JobWorkspaceLease {
+    /// Write the initial lease (`state: running`) at the job workspace
+    /// root and start the heartbeat thread. Returns `None` when the lease
+    /// file already exists (another run owns the workspace) or the write
+    /// fails.
+    ///
+    /// Best-effort by contract: the caller never fails a run over this,
+    /// but a None return means no lease exists to recognize.
+    pub fn create(job_id: &str, workspace: &Path) -> Option<Self> {
+        let path = workspace.join(".zoder-scratch.json");
+        // Never take over a lease another process wrote: a stale one is
+        // the reaper's to judge, and overwriting it would hide the
+        // previous run's pid.
+        if path.exists() {
+            return None;
+        }
+        let lease = ScratchLease {
+            version: 1,
+            pid: std::process::id(),
+            host: ScratchDir::local_hostname(),
+            start_unix: now_unix(),
+            heartbeat_unix: now_unix(),
+            kept_unix: None,
+            job_id: Some(job_id.to_string()),
+            repo: None,
+            branch: None,
+            purpose: "job-workspace".to_string(),
+            state: ScratchState::Running,
+            cap_bytes: 0,
+        };
+        Self::write_lease(&path, &lease)?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let finalized = Arc::new(AtomicBool::new(false));
+        let heartbeat = std::thread::Builder::new()
+            .name("zoder-job-lease-heartbeat".to_string())
+            .spawn({
+                let path = path.clone();
+                let stop = Arc::clone(&stop);
+                let pid = std::process::id();
+                let host = lease.host.clone();
+                move || Self::heartbeat_loop(path, stop, pid, host)
+            })
+            .ok()?;
+        Some(Self {
+            path,
+            stop,
+            heartbeat: Some(heartbeat),
+            finalized,
+        })
+    }
+
+    /// Write `lease` atomically (temp + rename in the same directory).
+    fn write_lease(path: &Path, lease: &ScratchLease) -> Option<()> {
+        let json = serde_json::to_string_pretty(lease).ok()?;
+        let tmp = unique_temp_path(path);
+        fs::write(&tmp, json).ok()?;
+        fs::rename(&tmp, path).ok()
+    }
+
+    /// The heartbeat thread: refresh `heartbeat_unix` of the job lease
+    /// while this process lives, and only while the on-disk lease is
+    /// still this process's (pid + host) and still `Running`.
+    fn heartbeat_loop(path: PathBuf, stop: Arc<AtomicBool>, pid: u32, host: String) {
+        while !stop.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_secs(30));
+            if stop.load(Ordering::SeqCst) {
+                break;
+            }
+            let Ok(content) = fs::read_to_string(&path) else {
+                return;
+            };
+            let Ok(mut lease) = serde_json::from_str::<ScratchLease>(&content) else {
+                return;
+            };
+            if lease.pid != pid || lease.host != host || lease.state != ScratchState::Running {
+                return;
+            }
+            lease.heartbeat_unix = now_unix();
+            let _ = Self::write_lease(&path, &lease);
+        }
+    }
+
+    /// Update the lease to a terminal state (`done` or `failed`) and stop
+    /// the heartbeat thread. Best-effort: a failed write is logged but
+    /// never fatal. The reason lands in a `.zoder-scratch.reason`
+    /// sidecar so a reaper can read why the job ended without parsing
+    /// the lease.
+    pub fn finalize(&mut self, outcome: ScratchOutcome, reason: &str) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(handle) = self.heartbeat.take() {
+            let _ = handle.join();
+        }
+        let Ok(content) = fs::read_to_string(&self.path) else {
+            return;
+        };
+        let Ok(mut lease) = serde_json::from_str::<ScratchLease>(&content) else {
+            return;
+        };
+        // Never overwrite a terminal state another process wrote.
+        if lease.state != ScratchState::Running {
+            return;
+        }
+        lease.state = match outcome {
+            ScratchOutcome::Success => ScratchState::Done,
+            ScratchOutcome::Failure => ScratchState::Failed,
+        };
+        lease.heartbeat_unix = now_unix();
+        let _ = Self::write_lease(&self.path, &lease);
+        let _ = fs::write(self.path.with_file_name(".zoder-scratch.reason"), reason);
+        self.finalized.store(true, Ordering::SeqCst);
+    }
+
+    /// The path of the lease file.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for JobWorkspaceLease {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(handle) = self.heartbeat.take() {
+            let _ = handle.join();
+        }
+        // A handle that goes away without `finalize` is an abnormal end:
+        // record it as `failed` so a reaper never sees a `running` lease
+        // whose process is gone.
+        if !self.finalized.load(Ordering::SeqCst) {
+            self.finalize(ScratchOutcome::Failure, "drop guard");
+        }
+    }
 }
 
 /// Sweep report
@@ -3257,5 +3474,109 @@ mod tests {
             Some(&serde_json::json!(Backend::Plain))
         );
         assert!(plain.path().exists());
+    }
+
+    // ------------------------------------------------------------------
+    // Hive job workspace scratch root
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn test_hive_job_scratch_root_detects_job_workspace() {
+        // When HIVE_JOB_ID is set and cwd is under ~/hive-workspaces/<id>,
+        // the scratch root defaults to <workspace>/.scratch.
+        let mut env = EnvGuard::new();
+        let Some(temp_dir) = test_root(&mut env) else {
+            eprintln!("scratch test skipped: no non-tmpfs temp root available");
+            return;
+        };
+        let job_id = "test-job-123";
+        let workspace = temp_dir.path().join("hive-workspaces").join(job_id);
+        fs::create_dir_all(&workspace).unwrap();
+
+        env.set("HIVE_JOB_ID", job_id);
+        // Change cwd to the workspace (best-effort; restore after).
+        let prev_cwd = std::env::current_dir().ok();
+        std::env::set_current_dir(&workspace).ok();
+
+        let root = ScratchManager::hive_job_scratch_root();
+        assert_eq!(root, Some(workspace.join(".scratch")));
+
+        // Restore cwd.
+        if let Some(prev) = prev_cwd {
+            std::env::set_current_dir(prev).ok();
+        }
+    }
+
+    #[test]
+    fn test_hive_job_scratch_root_returns_none_outside_workspace() {
+        // A standalone run (no HIVE_JOB_ID) or a cwd outside the workspace
+        // gets None.
+        let mut env = EnvGuard::new();
+        let Some(temp_dir) = test_root(&mut env) else {
+            eprintln!("scratch test skipped: no non-tmpfs temp root available");
+            return;
+        };
+        env.set("HIVE_JOB_ID", "job-456");
+        let prev_cwd = std::env::current_dir().ok();
+        // cwd is NOT under ~/hive-workspaces/job-456.
+        std::env::set_current_dir(temp_dir.path()).ok();
+
+        assert_eq!(ScratchManager::hive_job_scratch_root(), None);
+
+        if let Some(prev) = prev_cwd {
+            std::env::set_current_dir(prev).ok();
+        }
+    }
+
+    #[test]
+    fn test_job_workspace_lease_lifecycle() {
+        // A job workspace lease is written at startup (running), updated at
+        // exit (done or failed), and the heartbeat thread keeps it fresh.
+        let mut env = EnvGuard::new();
+        let Some(temp_dir) = test_root(&mut env) else {
+            eprintln!("scratch test skipped: no non-tmpfs temp root available");
+            return;
+        };
+        let workspace = temp_dir.path().to_path_buf();
+        let job_id = "lease-test";
+
+        let mut lease = JobWorkspaceLease::create(job_id, &workspace).expect("lease created");
+        let path = lease.path().to_path_buf();
+        assert!(path.exists());
+
+        let initial = lease_at(&workspace);
+        assert_eq!(initial.state, ScratchState::Running);
+        assert_eq!(initial.job_id, Some(job_id.to_string()));
+        assert_eq!(initial.purpose, "job-workspace");
+
+        // Finalize as success.
+        lease.finalize(ScratchOutcome::Success, "tests passed");
+        let final_lease = lease_at(&workspace);
+        assert_eq!(final_lease.state, ScratchState::Done);
+
+        // The reason sidecar exists.
+        let reason_path = workspace.join(".zoder-scratch.reason");
+        assert!(reason_path.exists());
+        let reason = fs::read_to_string(reason_path).unwrap();
+        assert_eq!(reason, "tests passed");
+    }
+
+    #[test]
+    fn test_job_workspace_lease_drop_records_failure() {
+        // A lease handle that drops without finalize records a failure.
+        let mut env = EnvGuard::new();
+        let Some(temp_dir) = test_root(&mut env) else {
+            eprintln!("scratch test skipped: no non-tmpfs temp root available");
+            return;
+        };
+        let workspace = temp_dir.path().to_path_buf();
+
+        {
+            let _lease = JobWorkspaceLease::create("drop-test", &workspace).unwrap();
+            // Drop here without calling finalize.
+        }
+
+        let lease = lease_at(&workspace);
+        assert_eq!(lease.state, ScratchState::Failed);
     }
 }
