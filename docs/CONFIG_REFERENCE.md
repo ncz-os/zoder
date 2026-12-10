@@ -213,3 +213,76 @@ no fleet addresses, no keys.
   members. A reviewer pool primary must not be an author route, and
   the secondary pool must contain neither the primary nor any author
   route (`agentic.rs` reviewer-pool setup).
+
+## Scratch Management
+
+Automatic scratch directory management prevents leaked work directories from completed runs.
+
+### Configuration
+
+```toml
+[scratch]
+# Root directory for scratch spaces (default: ~/.zoder/scratch)
+# Must not be on tmpfs or inside a git work tree
+root = "~/.zoder/scratch"
+
+# Maximum bytes per run before abort (0 = unlimited, default: 0)
+# Fleet deployments typically set 20 GiB (21474836480)
+cap_bytes = 0
+
+# Hours to keep failed runs with uncommitted work (default: 24)
+keep_failed_hours = 24
+
+# Seconds before a lease is considered stale (default: 600)
+stale_after_s = 600
+
+# Backend: "plain" or "btrfs" (default: auto-detect)
+backend = "plain"
+
+# Sweep time budget in seconds (default: 30)
+sweep_budget_s = 30
+```
+
+### Environment Variables
+
+- `ZODER_SCRATCH_ROOT`: Override scratch root directory
+- `HIVE_JOB_ID` or `ZODER_JOB_ID`: Job identifier for lease tracking
+
+### CLI Commands
+
+```bash
+# List active scratch directories
+zoder scratch ls [--json]
+
+# Show usage statistics
+zoder scratch usage
+
+# Reap old scratch directories
+zoder scratch reap [--dry-run] [--older-than DUR] [--root PATH]
+```
+
+### Behavior
+
+1. **Automatic Cleanup**: Scratch directories are disposed on run completion (success or failure)
+2. **Keep on Failure**: Failed runs with uncommitted changes are kept for `keep_failed_hours`
+3. **Lease Tracking**: Each scratch dir has a lease file with pid, heartbeat, and state
+4. **Dead Lease Sweeping**: Stale leases (pid gone AND heartbeat old) are automatically reaped
+5. **Crash Safety**: Atomic rename to trash ensures instant disposal even with large directories
+6. **tmpfs Rejection**: Scratch roots on tmpfs/ramfs are refused to prevent data loss
+
+### Ledger Integration
+
+Scratch metadata is included in run ledgers:
+
+```json
+{
+  "scratch": {
+    "dir": "/home/user/.zoder/scratch/abc123-build",
+    "backend": "plain",
+    "peak_bytes": 1073741824,
+    "disposed_ms": 125,
+    "disposition": "success"
+  }
+}
+```
+
