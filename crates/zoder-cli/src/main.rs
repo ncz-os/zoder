@@ -15,6 +15,7 @@ mod evals;
 mod exec_safety;
 mod failure;
 mod goose;
+mod hanzo_quota;
 mod jobs;
 mod master_prompt;
 mod mnemos;
@@ -1318,7 +1319,7 @@ enum Cmd {
     /// windows) via the provider's usage API, plus the last observed
     /// quota-wall state.
     Quota {
-        /// Provider to query (only `minimax` is supported today).
+        /// Provider to query: `minimax` or `hanzo`.
         #[arg(default_value = "minimax")]
         provider: String,
         /// Also print the locally estimated (ledger-based) window usage
@@ -19516,12 +19517,22 @@ fn billing_label(b: BillingMode) -> &'static str {
 /// endpoint the operator gets a configuration error that names the setting to
 /// fill in instead of a failed request.
 fn select_quota_provider(providers: &[Provider]) -> anyhow::Result<&Provider> {
+    select_provider_naming(providers, "minimax", "MiniMax")
+}
+
+/// Pick the configured provider whose id or base URL names `needle` (lower
+/// case). `label` is the display name used in the configuration errors.
+fn select_provider_naming<'a>(
+    providers: &'a [Provider],
+    needle: &str,
+    label: &str,
+) -> anyhow::Result<&'a Provider> {
     let candidates: Vec<&Provider> = providers
         .iter()
         .filter(|p| {
             let id = p.id.to_ascii_lowercase();
             let url = p.base_url.to_ascii_lowercase();
-            (id.contains("minimax") || url.contains("minimax"))
+            (id.contains(needle) || url.contains(needle))
                 && !p
                     .base_url
                     .contains(zoder_core::config::PLACEHOLDER_PROVIDER_HOST)
@@ -19532,7 +19543,7 @@ fn select_quota_provider(providers: &[Provider]) -> anyhow::Result<&Provider> {
     }
     if let Some(p) = candidates.first() {
         anyhow::bail!(
-            "MiniMax provider {:?} has no endpoint configured: set its `base_url` to the API base \
+            "{label} provider {:?} has no endpoint configured: set its `base_url` to the API base \
              your provider publishes (the shipped template leaves it as the host-free {:?} \
              sentinel until you do)",
             p.id,
@@ -19540,9 +19551,33 @@ fn select_quota_provider(providers: &[Provider]) -> anyhow::Result<&Provider> {
         );
     }
     anyhow::bail!(
-        "no MiniMax provider configured (looked for a provider id or base_url \
-         naming 'minimax'); configure one in ~/.zoder/config.toml"
+        "no {label} provider configured (looked for a provider id or base_url \
+         naming '{needle}'); configure one in ~/.zoder/config.toml"
     )
+}
+
+/// `zoder quota hanzo` — the Hanzo plan allowance, tier and credit balance
+/// from the provider's own endpoints. Only the provider's credential and base
+/// URL are read from config; the token is never printed.
+async fn cmd_quota_hanzo(json: bool) -> anyhow::Result<()> {
+    let eng = Engine::load_config_only(None)?;
+    let p = select_provider_naming(&eng.cfg.providers, "hanzo", "Hanzo")?;
+    let token = match p.auth.resolve() {
+        Some(t) if !t.is_empty() => t,
+        _ => anyhow::bail!(
+            "Hanzo provider `{}` has no usable credential (auth resolves empty)",
+            p.id
+        ),
+    };
+    let state_path = zoder_core::hanzo::default_state_path();
+    hanzo_quota::run(hanzo_quota::Options {
+        base_url: &p.base_url,
+        token: &token,
+        json,
+        state_path: state_path.as_deref(),
+        retry_unit_ms: 1000,
+    })
+    .await
 }
 
 /// `zoder quota minimax` — live M Plan (Token Plan) quota via the provider's
@@ -19554,10 +19589,16 @@ fn select_quota_provider(providers: &[Provider]) -> anyhow::Result<&Provider> {
 /// of 0 means the wall is up RIGHT NOW and routing skips the provider until
 /// the window resets (see `zoder health` / `zoder consult` for the skip).
 async fn cmd_quota(provider: &str, local: bool, json: bool) -> anyhow::Result<()> {
+    if provider.eq_ignore_ascii_case("hanzo") {
+        if local {
+            anyhow::bail!("`--local` is only available for `minimax`");
+        }
+        return cmd_quota_hanzo(json).await;
+    }
     if !provider.eq_ignore_ascii_case("minimax") {
         anyhow::bail!(
-            "zoder quota supports only `minimax` today (other providers publish \
-             no plan-usage API); got `{provider}`"
+            "zoder quota supports only `minimax` and `hanzo` today (other providers \
+             publish no plan-usage API); got `{provider}`"
         );
     }
     // Only the provider's credential and base URL are read: no routing, no
@@ -28940,5 +28981,108 @@ mod staleness_warning_tests {
             .staleness_warning(day("2026-10-26"), stale_threshold_days())
             .is_none());
         restore(saved);
+    }
+}
+
+#[cfg(test)]
+mod quota_provider_selection_tests {
+    use super::*;
+    use zoder_core::Provider;
+
+    fn mk(id: &str, base_url: &str) -> Provider {
+        Provider {
+            model_aliases: Vec::new(),
+            id: id.into(),
+            engine_provider_ref: None,
+            base_url: base_url.into(),
+            kind: "openai-chat".into(),
+            auth: zoder_core::Auth::None,
+            paid: false,
+            billing: BillingMode::Free,
+            subscription: None,
+            serves: Vec::new(),
+            azure_api_version: None,
+            max_context_tokens: None,
+            overload_backoff_min_s: None,
+            first_token_timeout_s: None,
+            stream: None,
+            rate_limit_group: None,
+            max_concurrent: None,
+            max_requests_per_minute: None,
+        }
+    }
+
+    #[test]
+    fn hanzo_is_found_by_id_or_by_base_url() {
+        let by_id = [
+            mk("other", "https://gw.example/v1"),
+            mk("Hanzo-free", "https://x.example/v1"),
+        ];
+        assert_eq!(
+            select_provider_naming(&by_id, "hanzo", "Hanzo").unwrap().id,
+            "Hanzo-free"
+        );
+        let by_url = [mk("zen", "https://api.hanzo.ai/v1")];
+        assert_eq!(
+            select_provider_naming(&by_url, "hanzo", "Hanzo")
+                .unwrap()
+                .id,
+            "zen"
+        );
+    }
+
+    #[test]
+    fn the_two_providers_are_never_confused() {
+        let both = [
+            mk("minimax", "https://api.minimax.io/v1"),
+            mk("hanzo", "https://api.hanzo.ai/v1"),
+        ];
+        assert_eq!(select_quota_provider(&both).unwrap().id, "minimax");
+        assert_eq!(
+            select_provider_naming(&both, "hanzo", "Hanzo").unwrap().id,
+            "hanzo"
+        );
+    }
+
+    #[test]
+    fn a_missing_provider_is_a_named_configuration_error() {
+        let only_minimax = [mk("minimax", "https://api.minimax.io/v1")];
+        let err = select_provider_naming(&only_minimax, "hanzo", "Hanzo")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("no Hanzo provider configured"), "{err}");
+        assert!(err.contains("'hanzo'"), "{err}");
+        let err = select_quota_provider(&[]).unwrap_err().to_string();
+        assert!(err.contains("no MiniMax provider configured"), "{err}");
+        assert!(err.contains("'minimax'"), "{err}");
+    }
+
+    #[test]
+    fn a_placeholder_host_provider_is_not_selected() {
+        let placeholder = [mk(
+            "hanzo",
+            &format!(
+                "https://{}/v1",
+                zoder_core::config::PLACEHOLDER_PROVIDER_HOST
+            ),
+        )];
+        let err = select_provider_naming(&placeholder, "hanzo", "Hanzo")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("no Hanzo provider configured"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn quota_rejects_local_for_hanzo_and_unknown_providers() {
+        let err = cmd_quota("hanzo", true, false)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("--local"), "{err}");
+        let err = cmd_quota("nonesuch", false, false)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("`minimax` and `hanzo`"), "{err}");
     }
 }
