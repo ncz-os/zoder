@@ -431,15 +431,19 @@ impl ProviderQuotaState {
             Some(limit) if limit.resets_at.is_none() => {
                 let mut bound = limit.observed_at
                     + chrono::TimeDelta::seconds(DEFAULT_EXHAUSTED_GRACE_SECS as i64);
-                if let (Some(remains), Some(refreshed_at)) = (&self.last_remains, self.refreshed_at)
-                {
+                // Bound the null-reset limit by the refresh evidence. Every
+                // arm below either extends or shortens `bound` and falls
+                // through to the single `now < bound` return at the end of
+                // this arm, so the match is exhaustive and no path escapes
+                // without a bool.
+                match (&self.last_remains, self.refreshed_at) {
                     // A refresh that strictly PREDATES the limit, or is
                     // contemporaneous with it (the live fault shape: the
                     // refresh froze at the same instant the limit was
                     // observed), still names the window the observation
                     // landed in: its verdict bounds the limit. Only a NEWER
                     // refresh decides above, never here.
-                    if refreshed_at <= limit.observed_at {
+                    (Some(remains), Some(refreshed_at)) if refreshed_at <= limit.observed_at => {
                         if remains.is_exhausted() {
                             // The refresh's own verdict: a full window holds
                             // the provider until the relief the API names —
@@ -467,6 +471,10 @@ impl ProviderQuotaState {
                             }
                         }
                     }
+                    // A refresh strictly NEWER than the limit (or no refresh
+                    // at all) cannot bound it here: the newer-evidence rules
+                    // above already decided, or the grace bound stands alone.
+                    _ => {}
                 }
                 now < bound
             }
@@ -1207,6 +1215,94 @@ mod tests {
                 observed + chrono::Duration::seconds(DEFAULT_EXHAUSTED_GRACE_SECS as i64)
             ),
             "and it expires at the grace bound"
+        );
+    }
+
+    /// A null-reset limit whose refresh is CONTEMPORANEOUS with the observation
+    /// (the 2026-12-07 live fault shape: the refresh froze at the same instant
+    /// the limit was observed) is bounded by that refresh's window evidence,
+    /// not by the grace period alone. This pins the `refreshed_at <=
+    /// limit.observed_at` branch of `is_exhausted_at`: a full 5-hour window
+    /// with a headroom weekly window shortens the bound to the interval end,
+    /// while a usable refresh leaves the grace bound intact (the limit is not
+    /// cleared because it is not postdated).
+    #[test]
+    fn null_reset_limit_with_contemporaneous_refresh_is_bounded_by_the_window() {
+        let observed = Utc.with_ymd_and_hms(2026, 12, 7, 4, 6, 19).unwrap();
+        let grace_end = observed + chrono::Duration::seconds(DEFAULT_EXHAUSTED_GRACE_SECS as i64);
+
+        // A window that CONTAINS the observation and ends well inside the
+        // grace bound.
+        let mut remains = parse_token_plan_remains(RECORDS_REMAINS_BODY)
+            .expect("recorded body parses")
+            .model_remains
+            .pop()
+            .unwrap();
+        let start = observed.timestamp_millis() - 60_000;
+        let end = observed.timestamp_millis() + 5 * 60 * 1000; // +5 min
+        remains.start_time = start;
+        remains.end_time = end;
+        remains.remains_time = 5 * 60 * 1000;
+        remains.weekly_end_time = end + 86_400_000;
+        remains.weekly_remains_time = 86_400_000;
+        let interval_end = remains.interval_window_end().expect("a positive end_time");
+        assert!(
+            interval_end < grace_end,
+            "the fixture window must end inside the grace bound for this test"
+        );
+
+        // EXHAUSTED 5-hour window + headroom weekly window, refresh frozen at
+        // the observation instant: the limit is shortened to the interval end,
+        // so it cannot outlive the window it landed in.
+        let mut full_interval = remains.clone();
+        full_interval.current_interval_remaining_percent = 0;
+        let mut state = QuotaState::default();
+        state.record_remains("minimax-flash", full_interval.clone(), observed);
+        state.record_limit(
+            "minimax-flash",
+            TokenPlanLimit::new("minimax-flash", observed),
+        );
+        // record_remains keeps the limit (it is not postdated), and the
+        // exhausted interval verdict extends the bound past the grace fallback
+        // only while the relief is ahead of the observation.
+        assert!(
+            state.provider("minimax-flash").unwrap().limit.is_some(),
+            "a contemporaneous refresh does not clear the limit"
+        );
+        assert!(
+            state
+                .provider("minimax-flash")
+                .unwrap()
+                .is_exhausted_at(interval_end - chrono::Duration::seconds(1)),
+            "held until the window end the refresh names"
+        );
+        assert!(
+            !state
+                .provider("minimax-flash")
+                .unwrap()
+                .is_exhausted_at(interval_end),
+            "the null-reset limit expires at the window end, not the grace bound"
+        );
+
+        // USABLE refresh frozen at the observation instant: the limit is not
+        // postdated so it survives, but the headroom verdict names no full
+        // window, so the bound is shortened to the interval end as well.
+        let mut state2 = QuotaState::default();
+        state2.record_remains("minimax-flash", remains.clone(), observed);
+        state2.record_limit(
+            "minimax-flash",
+            TokenPlanLimit::new("minimax-flash", observed),
+        );
+        assert!(
+            state2.provider("minimax-flash").unwrap().limit.is_some(),
+            "a contemporaneous usable refresh does not clear the limit (not postdated)"
+        );
+        assert!(
+            !state2
+                .provider("minimax-flash")
+                .unwrap()
+                .is_exhausted_at(interval_end),
+            "a usable contemporaneous refresh still shortens the bound to the window end"
         );
     }
 
