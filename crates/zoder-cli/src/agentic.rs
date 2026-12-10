@@ -27,6 +27,15 @@ use zoder_core::{
 
 use crate::{Engine, ReviewScope};
 
+/// The process-wide Hanzo concurrency gate: max concurrency 1, because the
+/// Hanzo account allows ONE concurrent request. Every Hanzo call in one
+/// process waits for the previous one to finish.
+static HANZO_GATE: std::sync::OnceLock<crate::hanzo_call::HanzoGate> = std::sync::OnceLock::new();
+
+fn hanzo_gate() -> &'static crate::hanzo_call::HanzoGate {
+    HANZO_GATE.get_or_init(crate::hanzo_call::HanzoGate::new)
+}
+
 /// Size/exclusion knobs for `zoder review` / `adversarial-review`, resolved
 /// from CLI flags, the `[review]` config block, and built-in defaults.
 #[derive(Debug, Clone)]
@@ -2468,6 +2477,26 @@ async fn dispatch_reviewer_for_model(
         return Err(ReviewerError::fatal(error.to_string()));
     }
 
+    // Hanzo call-path gating: a spent allowance, an exhausted pool or a 429
+    // marks the provider unavailable until the allowance resets, and routing
+    // falls through to the next route. The marker lives in the persisted
+    // quota store, which the routing context reads before it picks a
+    // provider; here we re-check it at dispatch time so a marker written by
+    // a concurrent call is honoured immediately.
+    if crate::hanzo_call::is_hanzo(provider_cfg) {
+        let store_path = zoder_core::hanzo::default_state_path();
+        if let Some(path) = store_path {
+            if !crate::hanzo_call::provider_available(&path, &provider_cfg.id) {
+                return Err(ReviewerError::Skipped {
+                    message: format!(
+                        "hanzo provider '{}' is unavailable (allowance spent, pool exhausted, or 429); falling through to the next route",
+                        provider_cfg.id
+                    ),
+                });
+            }
+        }
+    }
+
     // Gate the reviewer/panel model. Reviewers run non-interactively (panel +
     // fix loop), so a PAID reviewer is REJECTED rather than prompted — pass
     // --allow-paid to use one. Closes the bypass where -m / --reviewer / --panel
@@ -2536,7 +2565,7 @@ async fn dispatch_reviewer_for_model(
     let reasoning_effort = reasoning_override
         .map(str::to_string)
         .or(direct.reasoning_effort);
-    let req = ChatRequest {
+    let mut req = ChatRequest {
         model: model.to_string(),
         messages,
         max_tokens,
@@ -2737,6 +2766,14 @@ async fn dispatch_reviewer_for_model(
         // Each attempt gets a fresh idle watchdog; prior stream activity must
         // not satisfy the next attempt's no-progress budget.
         let no_progress_timeout = no_progress_timeout_from_env();
+        // Hanzo calls are serialized per process (max concurrency 1): the
+        // account allows ONE concurrent request. The in-process semaphore
+        // makes the second caller wait for the first.
+        let _hanzo_permit = if crate::hanzo_call::is_hanzo(provider_cfg) {
+            Some(hanzo_gate().acquire().await)
+        } else {
+            None
+        };
         let provider_future = Box::pin(provider.stream_chat(&req, None));
         let provider_result: Result<zoder_core::ChatResult, zoder_core::ProviderError> =
             match Box::pin(reviewer_attempt_with_idle_watchdog(
@@ -2762,7 +2799,51 @@ async fn dispatch_reviewer_for_model(
                 }),
             };
         match provider_result {
-            Ok(r) => break (r, ledger_reservation),
+            Ok(r) => {
+                // Hanzo empty-completion guard: a 2xx whose content is
+                // empty/whitespace is failure class `empty_completion`
+                // (reasoning exhausted the budget). The provider normally
+                // surfaces this as a Decode error, but a provider that
+                // returns a 200 with an empty body must still be caught
+                // here and retried once at a lower reasoning effort or a
+                // larger max_tokens, then failed.
+                //
+                // Retry contract: the whole guard is gated on
+                // `attempt < cli.retries`, so at most `cli.retries` retries
+                // ever run and the loop cannot spin forever. `req` is owned
+                // by this function (not shared), and the provider call is
+                // rebuilt from `req` at the top of every iteration, so the
+                // mutated effort/tokens are what the next attempt sends.
+                // When the retry budget is exhausted the guard no longer
+                // matches and the loop `break`s with the (empty) result —
+                // an empty completion is never silently treated as an
+                // approval downstream.
+                if crate::hanzo_call::is_hanzo(provider_cfg)
+                    && crate::hanzo_call::classify_hanzo_completion(200, "", &r.content)
+                        == crate::hanzo_call::HanzoCallOutcome::EmptyCompletion
+                    && attempt < cli.retries
+                {
+                    let retry = crate::hanzo_call::empty_completion_retry(
+                        req.reasoning_effort.as_deref(),
+                        req.max_tokens,
+                    );
+                    if !cli.quiet {
+                        crate::oplog!(
+                            "zoder",
+                            "[zoder] reviewer {model}: empty_completion (retry {}/{} at effort {:?} max_tokens {})",
+                            attempt + 1,
+                            cli.retries,
+                            retry.reasoning_effort,
+                            retry.max_tokens
+                        );
+                    }
+                    req.reasoning_effort = retry.reasoning_effort;
+                    req.max_tokens = retry.max_tokens;
+                    attempt += 1;
+                    continue;
+                }
+                break (r, ledger_reservation);
+            }
             Err(mut e) => {
                 mark_stream_stall_as_no_progress(&mut e);
                 // Capture a budget exhaustion BEFORE dropping the error:
@@ -2794,6 +2875,8 @@ async fn dispatch_reviewer_for_model(
                                 .to_string(),
                         ),
                         estimated_cost_usd: None,
+                        served_model_claimed: None,
+                        provider_identity_verified: false,
                     };
                     let mut health = HealthStore::load(&eng.cfg.health_path);
                     let reconciled = tokio::task::spawn_blocking(move || {
@@ -2831,6 +2914,66 @@ async fn dispatch_reviewer_for_model(
                     })?;
                 if e.kind == zoder_core::ErrKind::Server {
                     server_failures = server_failures.saturating_add(1);
+                }
+                // Hanzo call-path classification: a 429 / spent allowance /
+                // exhausted pool marks the provider unavailable until the
+                // allowance resets, and routing falls through to the next
+                // route. 502 / 524 / 503 audit_unavailable are transient:
+                // one retry after a short backoff. An empty 200 completion
+                // (Decode from `has_meaningful_message`) is failure class
+                // `empty_completion`: one retry at a lower reasoning effort
+                // or a larger max_tokens, then failure.
+                if crate::hanzo_call::is_hanzo(provider_cfg) {
+                    if let Some(status) = e.status {
+                        let body = e.message.clone();
+                        match crate::hanzo_call::classify_hanzo_response(status, &body) {
+                            crate::hanzo_call::HanzoCallOutcome::QuotaExhausted => {
+                                if let Some(path) = zoder_core::hanzo::default_state_path() {
+                                    crate::hanzo_call::mark_provider_unavailable(
+                                        &path,
+                                        &provider_cfg.id,
+                                        None,
+                                    );
+                                }
+                                return Err(ReviewerError::fallback_worthy_from(e));
+                            }
+                            crate::hanzo_call::HanzoCallOutcome::Transient => {
+                                // One retry after a short backoff.
+                                if attempt < cli.retries {
+                                    tokio::time::sleep(crate::hanzo_call::TRANSIENT_BACKOFF).await;
+                                    attempt += 1;
+                                    continue;
+                                }
+                                return Err(ReviewerError::fallback_worthy_from(e));
+                            }
+                            _ => {}
+                        }
+                    }
+                    // An empty 200 completion: the provider answered 2xx but
+                    // the content was empty/whitespace (reasoning exhausted
+                    // the budget). Retry once at a lower reasoning effort or
+                    // a larger max_tokens, then fail.
+                    if e.kind == zoder_core::ErrKind::Decode && attempt < cli.retries {
+                        let retry = crate::hanzo_call::empty_completion_retry(
+                            req.reasoning_effort.as_deref(),
+                            req.max_tokens,
+                        );
+                        if !cli.quiet {
+                            crate::oplog!(
+                                "zoder",
+                                "[zoder] reviewer {model}: empty_completion (retry {}/{} at effort {:?} max_tokens {})",
+                                attempt + 1,
+                                cli.retries,
+                                retry.reasoning_effort,
+                                retry.max_tokens
+                            );
+                        }
+                        // Rebuild the request with the retry's effort/tokens.
+                        req.reasoning_effort = retry.reasoning_effort;
+                        req.max_tokens = retry.max_tokens;
+                        attempt += 1;
+                        continue;
+                    }
                 }
                 if e.emitted {
                     return Err(ReviewerError::Fatal {
@@ -3014,6 +3157,8 @@ async fn dispatch_reviewer_for_model(
         tags: crate::finops_tags(cli, tokens_in, res.cached_prompt_tokens),
         billing: Some(posture.as_str().to_string()),
         estimated_cost_usd: None,
+        served_model_claimed: None,
+        provider_identity_verified: false,
     };
     if zoder_core::hanzo::is_hanzo_provider(&provider_cfg.id, &provider_cfg.base_url) {
         // Hanzo may serve a different model than the one requested. Record
@@ -3204,6 +3349,8 @@ mod reviewer_policy_tests {
             tags: Default::default(),
             billing: None,
             estimated_cost_usd: None,
+            served_model_claimed: None,
+            provider_identity_verified: false,
         };
         let reservation = Ledger::new(&ledger_path).reserve_billable().unwrap();
         let mut health = HealthStore::load(&health_path);
