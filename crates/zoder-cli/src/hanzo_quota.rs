@@ -68,6 +68,8 @@ async fn fetch(
 ) -> Result<String, FetchError> {
     let mut attempt = 1u32;
     loop {
+        // The call slot is held for the request only: it is released when this
+        // block ends, before any backoff sleep below.
         let result = {
             let _permit = acquire_call_slot().await;
             match client.get(url).bearer_auth(token).send().await {
@@ -101,6 +103,8 @@ async fn fetch(
             Ok(body) => return Ok(body),
             Err(err) => {
                 if should_retry(attempt, err.class) && attempt < MAX_ATTEMPTS {
+                    // retry_delay_secs is in seconds; retry_unit_ms is the number of
+                    // milliseconds one such second lasts (1000 in production, 1 in tests).
                     let delay = retry_delay_secs(attempt) * retry_unit_ms;
                     if delay > 0 {
                         tokio::time::sleep(std::time::Duration::from_millis(delay)).await;

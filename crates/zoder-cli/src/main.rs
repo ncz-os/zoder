@@ -19552,7 +19552,8 @@ fn select_provider_naming<'a>(
     }
     anyhow::bail!(
         "no {label} provider configured (looked for a provider id or base_url \
-         naming '{needle}'); configure one in ~/.zoder/config.toml"
+         naming '{needle}'; a provider whose base_url is still the unset placeholder is \
+         ignored); configure one in ~/.zoder/config.toml"
     )
 }
 
