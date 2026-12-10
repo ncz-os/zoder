@@ -2781,6 +2781,16 @@ impl OpenAiProvider {
             let kind = match code {
                 429 => ErrKind::RateLimit,
                 500..=599 => ErrKind::Server,
+                // Hanzo's gateway returns intermittent 401s (and the odd 408)
+                // with a valid key. `hanzo::classify_http` calls those
+                // transient, so retry them like a 5xx instead of failing the
+                // call or tripping the breaker as a caller error.
+                _ if crate::hanzo::is_hanzo_provider(&self.provider_id, &self.base_url)
+                    && crate::hanzo::classify_http(code, "")
+                        == crate::hanzo::CallClass::Transient =>
+                {
+                    ErrKind::Server
+                }
                 _ => ErrKind::Http,
             };
             let body = self
