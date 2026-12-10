@@ -19644,16 +19644,19 @@ fn select_provider_naming<'a>(
 /// unrelated usable one, so it is excluded — when no shared identity is
 /// known, only the queried provider is updated.
 fn quota_refresh_sibling_ids(providers: &[Provider], queried: &Provider) -> Vec<String> {
+    // Resolve BOTH sides' credentials, never pattern-match the raw variant:
+    // `Auth::Env`/`Auth::ApiKeyHeader` resolve to the same bearer string a
+    // `Auth::Bearer` carries, so a sibling on the same subscription must match
+    // whichever variant it uses. Comparing resolved values keeps the match
+    // symmetric across all `Auth` variants. `None` (no resolvable credential)
+    // stays distinct from a present one, so two credential-less providers on
+    // the same base_url still share identity by base_url alone.
     let token = queried.auth.resolve();
     let shares_identity = |other: &Provider| -> bool {
         other.id != queried.id
             && zoder_core::minimax::is_minimax_provider_id(&other.id)
             && other.base_url == queried.base_url
-            && match (&other.auth, token.as_deref()) {
-                (zoder_core::config::Auth::None, None) => true,
-                (zoder_core::config::Auth::Bearer { token }, Some(t)) => token == t,
-                _ => false,
-            }
+            && other.auth.resolve() == token
     };
     std::iter::once(queried.id.clone())
         .chain(
