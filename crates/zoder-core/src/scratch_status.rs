@@ -202,7 +202,14 @@ impl ScratchStatus {
         Ok(())
     }
 
-    /// Collect run information from scratch directories
+    /// Collect run information from scratch directories.
+    ///
+    /// A single unreadable or unparseable sibling lease must never abort the
+    /// whole refresh: the caller (`update` / `save`) runs after a sweep may
+    /// already have removed real runs, and failing here would drop the
+    /// refreshed statistics and, worse, stop the caller from recording the
+    /// command it just honored (leaving a retry to run it again). Such
+    /// directories are skipped; the rest of the scan proceeds.
     pub fn collect_runs(&mut self, root: &Path) -> Result<()> {
         let mut runs = Vec::new();
         let now = now_unix();
@@ -210,7 +217,7 @@ impl ScratchStatus {
         // Scan root for live directories
         if root.exists() {
             for entry in fs::read_dir(root)? {
-                let entry = entry?;
+                let Ok(entry) = entry else { continue };
                 let path = entry.path();
 
                 // Skip symlinks and non-directories
@@ -229,8 +236,15 @@ impl ScratchStatus {
                     continue;
                 }
 
-                let content = fs::read_to_string(&lease_path)?;
-                let lease: ScratchLease = serde_json::from_str(&content)?;
+                // Skip a lease that cannot be read or parsed rather than
+                // failing the entire scan on one bad sibling.
+                let lease: ScratchLease = match fs::read_to_string(&lease_path) {
+                    Ok(content) => match serde_json::from_str(&content) {
+                        Ok(lease) => lease,
+                        Err(_) => continue,
+                    },
+                    Err(_) => continue,
+                };
 
                 let bytes = Self::dir_size(&path)?;
                 let age_s = now.saturating_sub(lease.start_unix);
@@ -1129,18 +1143,48 @@ mod tests {
     }
 
     #[test]
-    fn test_preemptive_default_age_threshold() {
-        // When older_than_secs is None for preemptive/emergency levels,
-        // the code should use a default threshold of 7200 seconds (2 hours).
-        // This test documents the expected behavior; the actual age calculation
-        // happens in execute_reap_command which is in the CLI crate.
+    fn test_collect_runs_skips_unreadable_sibling_lease() {
+        // One corrupt lease must not abort collection: the healthy run is
+        // still recorded and `update` completes (so a command that already
+        // swept can still record its id and last_command).
+        let temp_dir = test_root();
+        let root = temp_dir.path();
 
-        // Expected behavior:
-        // - preemptive with older_than=None uses min_age=7200
-        // - preemptive with older_than=Some(3600) uses min_age=3600
-        // - normal level never disposes finished runs regardless of older_than
+        fs::create_dir_all(root.join("good-run")).unwrap();
+        fs::write(
+            root.join("good-run/.zoder-scratch.json"),
+            serde_json::to_string(&ScratchLease {
+                version: 1,
+                pid: 4321,
+                host: "test".to_string(),
+                start_unix: 1000,
+                heartbeat_unix: 2000,
+                kept_unix: None,
+                job_id: Some("job-good".to_string()),
+                repo: None,
+                branch: None,
+                purpose: "build".to_string(),
+                state: ScratchState::Running,
+                cap_bytes: 0,
+            })
+            .unwrap(),
+        )
+        .unwrap();
 
-        // The actual implementation is verified by code review and integration
-        // testing through the CLI command path.
+        fs::create_dir_all(root.join("bad-run")).unwrap();
+        fs::write(root.join("bad-run/.zoder-scratch.json"), "{ not json").unwrap();
+
+        let mut status = ScratchStatus::new(root).unwrap();
+        status
+            .collect_runs(root)
+            .expect("a single corrupt sibling lease must not fail the scan");
+
+        assert_eq!(status.runs.len(), 1, "the healthy run must be collected");
+        assert_eq!(status.runs[0].job_id.as_deref(), Some("job-good"));
+
+        // A full update (used after a sweep) also completes.
+        status
+            .update(root)
+            .expect("update must tolerate an unreadable sibling lease");
     }
 }
