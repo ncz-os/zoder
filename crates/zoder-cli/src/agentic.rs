@@ -2073,7 +2073,6 @@ pub(crate) fn build_reviewer_plan(
             anyhow::bail!("--reviewer-pool-routes requires --reviewer-allowed-routes");
         }
         let pool = crate::parse_route_list(raw_pool, "--reviewer-pool-routes")?;
-        let routing = crate::RoutingContext::load(&eng.cfg)?;
         let health = crate::config_cache::health_store(&eng.cfg.health_path);
         let author_routes = crate::resolve_chain(cli, eng, &health)?;
         let primary = out.first().cloned().ok_or_else(|| {
@@ -6607,7 +6606,11 @@ pub(crate) async fn cmd_review(
     }
 
     if let Some(watchdog) = crate::runtime_watchdog::current_watchdog() {
-        watchdog.note_task(if adversarial { "adversarial-review" } else { "review" });
+        watchdog.note_task(if adversarial {
+            "adversarial-review"
+        } else {
+            "review"
+        });
         watchdog.set_phase("review", 0);
     }
     let (label, diff) = build_diff(&cwd, scope, base.as_deref())?;
