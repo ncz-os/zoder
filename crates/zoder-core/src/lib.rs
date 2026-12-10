@@ -72,6 +72,7 @@ pub mod reconcile;
 pub mod report;
 pub mod router;
 pub mod scenarios;
+pub mod scratch;
 pub mod session;
 pub mod sop_graph;
 pub mod subscription_tiers;
