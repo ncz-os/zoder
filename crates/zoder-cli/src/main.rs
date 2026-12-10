@@ -19652,6 +19652,44 @@ fn select_provider_naming<'a>(
     )
 }
 
+/// The provider ids the `zoder quota minimax` refresh may update: the
+/// queried provider plus every OTHER configured MiniMax provider that
+/// shares its subscription identity — the same base_url AND the same
+/// resolved credential (or both credential-less).
+///
+/// The M Plan quota is per SUBSCRIPTION, not per provider entry: a refresh
+/// proves headroom (or a full window) for the subscription the queried
+/// provider belongs to, so a sibling on the SAME subscription sees the same
+/// numbers and may be updated from it. A separate MiniMax account (different
+/// endpoint or key) is a DIFFERENT subscription: updating it from this
+/// refresh would clear a genuinely exhausted account's limit or block an
+/// unrelated usable one, so it is excluded — when no shared identity is
+/// known, only the queried provider is updated.
+fn quota_refresh_sibling_ids(providers: &[Provider], queried: &Provider) -> Vec<String> {
+    // Resolve BOTH sides' credentials, never pattern-match the raw variant:
+    // `Auth::Env`/`Auth::ApiKeyHeader` resolve to the same bearer string a
+    // `Auth::Bearer` carries, so a sibling on the same subscription must match
+    // whichever variant it uses. Comparing resolved values keeps the match
+    // symmetric across all `Auth` variants. `None` (no resolvable credential)
+    // stays distinct from a present one, so two credential-less providers on
+    // the same base_url still share identity by base_url alone.
+    let token = queried.auth.resolve();
+    let shares_identity = |other: &Provider| -> bool {
+        other.id != queried.id
+            && zoder_core::minimax::is_minimax_provider_id(&other.id)
+            && other.base_url == queried.base_url
+            && other.auth.resolve() == token
+    };
+    std::iter::once(queried.id.clone())
+        .chain(
+            providers
+                .iter()
+                .filter(|provider| shares_identity(provider))
+                .map(|provider| provider.id.clone()),
+        )
+        .collect()
+}
+
 /// `zoder quota hanzo` — the Hanzo plan allowance, tier and credit balance
 /// from the provider's own endpoints. Only the provider's credential and base
 /// URL are read from config; the token is never printed.
@@ -19735,9 +19773,20 @@ async fn cmd_quota(provider: &str, local: bool, json: bool) -> anyhow::Result<()
     // Persist the live refresh so routing can use it even without a fresh
     // 429 in flight.
     if let Some(path) = zoder_core::minimax::default_state_path() {
-        let mut state = zoder_core::minimax::load_state(&path);
-        state.record_remains(&p.id, r.clone(), chrono::Utc::now());
-        if let Err(e) = zoder_core::minimax::save_state(&path, &state) {
+        let now = chrono::Utc::now();
+        let siblings = quota_refresh_sibling_ids(&eng.cfg.providers, p);
+        // The fetch above happened OUTSIDE the lock; the reload-merge-save
+        // below is one cross-process transaction (advisory lock on
+        // `<state file>.lock`), so a concurrent 429 or refresh recorded
+        // while the request was in flight is merged onto, never
+        // overwritten by, this snapshot. `record_remains` only accepts a
+        // refresh newer than the stored one, so a delayed response cannot
+        // clobber newer evidence.
+        if let Err(e) = zoder_core::minimax::mutate_state_locked(&path, |state| {
+            for id in &siblings {
+                state.record_remains(id, r.clone(), now);
+            }
+        }) {
             crate::oplog!(
                 "zoder",
                 "zoder: warning: could not persist the quota refresh: {e}"
@@ -29289,5 +29338,240 @@ mod hanzo_fallthrough_tests {
             now
         )
         .is_none());
+    }
+}
+
+#[cfg(test)]
+mod quota_refresh_sibling_tests {
+    use super::*;
+    use zoder_core::config::{Auth, Provider};
+
+    fn provider(id: &str, base_url: &str, auth: Auth) -> Provider {
+        Provider {
+            id: id.into(),
+            base_url: base_url.into(),
+            auth,
+            kind: "openai-chat".into(),
+            paid: false,
+            billing: zoder_core::config::BillingMode::Subscription,
+            subscription: None,
+            serves: vec![format!("{id}/")],
+            model_aliases: Vec::new(),
+            engine_provider_ref: None,
+            azure_api_version: None,
+            max_context_tokens: None,
+            overload_backoff_min_s: None,
+            first_token_timeout_s: None,
+            stream: None,
+            rate_limit_group: None,
+            max_concurrent: None,
+            max_requests_per_minute: None,
+        }
+    }
+
+    /// A refresh updates the queried provider and its SAME-PLAN siblings
+    /// (same base_url + same credential), and leaves a separate MiniMax
+    /// account (different endpoint or key) untouched: the M Plan quota is
+    /// per subscription, and a separate account is a different one.
+    #[test]
+    fn refresh_propagates_only_to_same_subscription_providers() {
+        let base = "https://api.minimax.io";
+        let queried = provider(
+            "minimax-flash",
+            base,
+            Auth::Bearer {
+                token: "key-a".into(),
+            },
+        );
+        let same_plan = provider(
+            "minimax-m3",
+            base,
+            Auth::Bearer {
+                token: "key-a".into(),
+            },
+        );
+        let other_account = provider(
+            "minimax-cn",
+            "https://api.minimax.chat",
+            Auth::Bearer {
+                token: "key-b".into(),
+            },
+        );
+        let same_base_other_key = provider(
+            "minimax-alt",
+            base,
+            Auth::Bearer {
+                token: "key-c".into(),
+            },
+        );
+        let non_minimax = provider("enterprise-gateway", base, Auth::None);
+
+        let siblings = quota_refresh_sibling_ids(
+            &[
+                queried.clone(),
+                same_plan,
+                other_account,
+                same_base_other_key,
+                non_minimax,
+            ],
+            &queried,
+        );
+        assert!(
+            siblings.contains(&"minimax-flash".to_string()),
+            "the queried provider is always updated: {siblings:?}"
+        );
+        assert!(
+            siblings.contains(&"minimax-m3".to_string()),
+            "a same-endpoint same-key sibling shares the subscription: {siblings:?}"
+        );
+        assert!(
+            !siblings.contains(&"minimax-cn".to_string()),
+            "a separate MiniMax account is a different subscription: {siblings:?}"
+        );
+        assert!(
+            !siblings.contains(&"minimax-alt".to_string()),
+            "a different key on the same endpoint is a different subscription: {siblings:?}"
+        );
+        assert!(
+            !siblings.contains(&"enterprise-gateway".to_string()),
+            "a non-MiniMax provider is not on the MiniMax plan: {siblings:?}"
+        );
+    }
+
+    /// Credential-less MiniMax providers share identity by base_url alone
+    /// (both resolve no credential, so the endpoint is the whole identity).
+    #[test]
+    fn credential_less_providers_share_identity_by_base_url() {
+        let base = "https://api.minimax.io";
+        let queried = provider("minimax-flash", base, Auth::None);
+        let sibling = provider("minimax-m3", base, Auth::None);
+        let other_base = provider("minimax-cn", "https://api.minimax.chat", Auth::None);
+
+        let siblings = quota_refresh_sibling_ids(&[queried.clone(), sibling, other_base], &queried);
+        assert!(siblings.contains(&"minimax-m3".to_string()), "{siblings:?}");
+        assert!(
+            !siblings.contains(&"minimax-cn".to_string()),
+            "{siblings:?}"
+        );
+    }
+
+    /// Finding 3 (the review's medium-severity bug): a sibling whose credential
+    /// is environment-backed (`Auth::Env` / `Auth::ApiKeyHeader`) resolves to
+    /// the SAME bearer string a `Auth::Bearer` carries, so it must still match
+    /// and receive propagation. The old code pattern-matched only `Auth::None`
+    /// and `Auth::Bearer` and fell through to `_ => false` for every other
+    /// variant, silently excluding same-subscription env-backed siblings.
+    #[test]
+    fn env_backed_credentials_share_identity_with_inline_bearer() {
+        let base = "https://api.minimax.io";
+        // One guard holds the shared env lock for its whole lifetime and
+        // restores every variable on drop. Unique var names avoid colliding
+        // with the operator's live environment.
+        let mut env = zoder_test_support::EnvGuard::new();
+        env.set("ZODER_TEST_MINIMAX_SIBLING_KEY", "key-a")
+            .set("ZODER_TEST_MINIMAX_OTHER_KEY", "key-c");
+
+        // Queried uses an inline bearer; the sibling uses an env-backed
+        // credential resolving to the SAME value, so they share the plan.
+        let queried = provider(
+            "minimax-flash",
+            base,
+            Auth::Bearer {
+                token: "key-a".into(),
+            },
+        );
+        let env_sibling = provider(
+            "minimax-m3",
+            base,
+            Auth::Env {
+                var: "ZODER_TEST_MINIMAX_SIBLING_KEY".into(),
+            },
+        );
+        let header_sibling = provider(
+            "minimax-h",
+            base,
+            Auth::ApiKeyHeader {
+                header: "authorization".into(),
+                var: "ZODER_TEST_MINIMAX_SIBLING_KEY".into(),
+            },
+        );
+        // A different resolved credential is a different subscription.
+        let other_subscription = provider(
+            "minimax-alt",
+            base,
+            Auth::Env {
+                var: "ZODER_TEST_MINIMAX_OTHER_KEY".into(),
+            },
+        );
+
+        let siblings = quota_refresh_sibling_ids(
+            &[
+                queried.clone(),
+                env_sibling,
+                header_sibling,
+                other_subscription,
+            ],
+            &queried,
+        );
+        assert!(
+            siblings.contains(&"minimax-flash".to_string()),
+            "the queried provider is always updated: {siblings:?}"
+        );
+        assert!(
+            siblings.contains(&"minimax-m3".to_string()),
+            "an env-backed sibling resolving to the same key shares the subscription: {siblings:?}"
+        );
+        assert!(
+            siblings.contains(&"minimax-h".to_string()),
+            "an ApiKeyHeader sibling resolving to the same key shares the subscription: {siblings:?}"
+        );
+        assert!(
+            !siblings.contains(&"minimax-alt".to_string()),
+            "a different resolved credential is a different subscription: {siblings:?}"
+        );
+    }
+
+    /// Finding 3 (the asymmetric-`None` half): a `queried` whose auth is an
+    /// env-backed variant that resolves to NO credential (the env var is unset)
+    /// must NOT be treated as `Auth::None`. Before the fix, `token` resolved to
+    /// `None` and a sibling carrying a real inline `Auth::Bearer` would match
+    /// the `(Auth::None, None)` arm and be wrongly propagated to. Resolving
+    /// both sides keeps an unresolved credential distinct from `Auth::None`.
+    #[test]
+    fn unresolved_env_credential_is_not_treated_as_auth_none() {
+        let base = "https://api.minimax.io";
+        // Point at a var that is definitely unset (the guard restores it).
+        let mut env = zoder_test_support::EnvGuard::new();
+        env.unset("ZODER_TEST_MINIMAX_UNSET_KEY");
+        let queried = provider(
+            "minimax-flash",
+            base,
+            Auth::Env {
+                var: "ZODER_TEST_MINIMAX_UNSET_KEY".into(),
+            },
+        );
+        // A sibling with a real inline credential: it must NOT match the
+        // queried provider's unresolved (None) credential.
+        let bearer_sibling = provider(
+            "minimax-m3",
+            base,
+            Auth::Bearer {
+                token: "key-a".into(),
+            },
+        );
+        // A sibling that ALSO resolves to no credential (a genuinely
+        // credential-less provider) shares identity by base_url alone.
+        let none_sibling = provider("minimax-free", base, Auth::None);
+
+        let siblings =
+            quota_refresh_sibling_ids(&[queried.clone(), bearer_sibling, none_sibling], &queried);
+        assert!(
+            siblings.contains(&"minimax-free".to_string()),
+            "a genuinely credential-less sibling shares identity by base_url: {siblings:?}"
+        );
+        assert!(
+            !siblings.contains(&"minimax-m3".to_string()),
+            "an unresolved credential must not match a real bearer sibling: {siblings:?}"
+        );
     }
 }

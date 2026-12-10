@@ -2855,18 +2855,30 @@ impl OpenAiProvider {
             // until the window resets instead of retrying into the wall.
             token_plan_limit = code == 429 && crate::minimax::is_token_plan_limit_error(&body);
             if token_plan_limit {
-                if let Some(limit) = crate::minimax::observe_token_plan_limit(
+                match crate::minimax::observe_token_plan_limit(
                     &self.provider_id,
                     &self.base_url,
                     &self.auth,
                 )
                 .await
                 {
-                    tracing::info!(
-                        provider = %self.provider_id,
-                        resets_at = ?limit.resets_at,
-                        "Token Plan limit (2056) hit; provider skipped until window reset"
-                    );
+                    Ok(Some(limit)) => {
+                        tracing::info!(
+                            provider = %self.provider_id,
+                            resets_at = ?limit.resets_at,
+                            "Token Plan limit (2056) hit; provider skipped until window reset"
+                        );
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        // Persistence failed: the state on disk is unchanged
+                        // and a later observation can retry. Never block the
+                        // chat call's fallback on it.
+                        tracing::warn!(
+                            provider = %self.provider_id,
+                            "could not persist the Token Plan limit (2056): {e}"
+                        );
+                    }
                 }
             }
             if code == 429 && crate::hanzo::is_hanzo_provider(&self.provider_id, &self.base_url) {
@@ -4444,12 +4456,20 @@ the model spent the whole {}-token budget before producing any content",
                         let mut token_plan_limit = token_plan_limit;
                         if !token_plan_limit && crate::minimax::is_token_plan_limit_error(payload) {
                             token_plan_limit = true;
-                            crate::minimax::observe_token_plan_limit(
+                            if let Err(e) = crate::minimax::observe_token_plan_limit(
                                 &self.provider_id,
                                 &self.base_url,
                                 &self.auth,
                             )
-                            .await;
+                            .await
+                            {
+                                // Persistence failed; the state on disk is
+                                // unchanged and a later observation can retry.
+                                tracing::warn!(
+                                    provider = %self.provider_id,
+                                    "could not persist the Token Plan limit (2056): {e}"
+                                );
+                            }
                         }
                         if token_plan_limit {
                             let mut e = fail(
