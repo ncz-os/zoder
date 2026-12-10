@@ -110,14 +110,19 @@ async fn a_429_from_a_hanzo_provider_marks_the_allowance_exhausted() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/v1/chat/completions"))
-        .respond_with(ResponseTemplate::new(429).set_body_string("{\"error\":{\"message\":\"quota\"}}"))
+        .respond_with(
+            ResponseTemplate::new(429).set_body_string("{\"error\":{\"message\":\"quota\"}}"),
+        )
         .mount(&server)
         .await;
     let p = OpenAiProvider::new(&cfg("hanzo", &format!("{}/v1", server.uri()))).unwrap();
     let err = p.stream_chat(&req(), None).await.unwrap_err();
     assert_eq!(err.status, Some(429));
     let state_path = default_state_path().expect("home is set");
-    assert!(state_path.starts_with(home.home()), "state must live in the isolated home");
+    assert!(
+        state_path.starts_with(home.home()),
+        "state must live in the isolated home"
+    );
     assert!(
         load_state(&state_path).is_exhausted_at(Utc::now() + ChronoDuration::seconds(1)),
         "the 429 must be persisted so routing skips Hanzo"
@@ -137,7 +142,10 @@ async fn a_429_from_another_provider_leaves_hanzo_state_alone() {
     let err = p.stream_chat(&req(), None).await.unwrap_err();
     assert_eq!(err.status, Some(429));
     let state_path = default_state_path().expect("home is set");
-    assert!(!state_path.exists(), "a non-Hanzo 429 must not write Hanzo state");
+    assert!(
+        !state_path.exists(),
+        "a non-Hanzo 429 must not write Hanzo state"
+    );
 }
 
 #[tokio::test]
@@ -162,8 +170,12 @@ async fn hanzo_calls_wait_for_the_single_call_slot_and_other_providers_do_not() 
 
     // A Hanzo provider waits while the slot is held ...
     let hanzo = OpenAiProvider::new(&cfg("hanzo", &base)).unwrap();
-    let blocked = tokio::time::timeout(Duration::from_millis(400), hanzo.stream_chat(&req(), None)).await;
-    assert!(blocked.is_err(), "Hanzo call must wait while the slot is held");
+    let blocked =
+        tokio::time::timeout(Duration::from_millis(400), hanzo.stream_chat(&req(), None)).await;
+    assert!(
+        blocked.is_err(),
+        "Hanzo call must wait while the slot is held"
+    );
     assert_eq!(
         server.received_requests().await.unwrap().len(),
         before,
