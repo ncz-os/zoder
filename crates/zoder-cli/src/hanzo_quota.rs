@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, NaiveDate, Utc};
 use zoder_core::hanzo::{
@@ -70,8 +71,26 @@ async fn fetch(
     loop {
         // The call slot is held for the request only: it is released when this
         // block ends, before any backoff sleep below.
+        let permit = match tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            acquire_call_slot(),
+        )
+        .await
+        {
+            Ok(permit) => permit,
+            Err(_) => {
+                // Return a typed transient failure so the existing quota
+                // retry/classification path remains responsible for the final
+                // report. This bounded acquisition prevents an unavailable
+                // single-call permit from hanging the command indefinitely.
+                return Err(FetchError {
+                    class: CallClass::Transient,
+                    desc: "timed out acquiring Hanzo single-call permit after 60 seconds".to_string(),
+                });
+            }
+        };
         let result = {
-            let _permit = acquire_call_slot().await;
+            let _permit = permit;
             match client.get(url).bearer_auth(token).send().await {
                 Ok(resp) => {
                     let status = resp.status().as_u16();
@@ -654,5 +673,32 @@ mod tests {
             r.warnings
         );
         assert!(!render_text(&r).contains(TOKEN));
+    }
+
+    #[tokio::test]
+    async fn single_call_permit_wait_is_bounded() {
+        // Hold the process-wide Hanzo single-call permit, then verify that a
+        // quota fetch returns the typed timeout instead of waiting forever.
+        let _held = zoder_core::hanzo::acquire_call_slot().await;
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(2))
+            .build()
+            .unwrap();
+        let started = Instant::now();
+        let error = tokio::time::timeout(
+            Duration::from_secs(61),
+            fetch(
+                &client,
+                "http://127.0.0.1:1/v1/allowance",
+                "test-token",
+                1,
+            ),
+        )
+        .await
+        .expect("the permit timeout must return before the test guard")
+        .expect_err("an unavailable permit must produce a typed error");
+        assert_eq!(error.class, CallClass::Transient);
+        assert!(error.desc.contains("Hanzo single-call permit"));
+        assert!(started.elapsed() < Duration::from_secs(61));
     }
 }

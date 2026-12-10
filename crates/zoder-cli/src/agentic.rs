@@ -6596,6 +6596,10 @@ pub(crate) async fn cmd_review(
         return Ok(());
     }
 
+    if let Some(watchdog) = crate::runtime_watchdog::current_watchdog() {
+        watchdog.note_task(if adversarial { "adversarial-review" } else { "review" });
+        watchdog.set_phase("review", 0);
+    }
     let (label, diff) = build_diff(&cwd, scope, base.as_deref())?;
     let label = empty_branch_label(&cwd, scope, base.as_deref(), &label, &diff);
     // D4.4: `zoder review` refused nothing about a truncated diff — only the
@@ -11149,6 +11153,9 @@ impl RunHeartbeat {
     pub(crate) fn set_phase(&mut self, phase: &str, iteration: usize) {
         self.phase = phase.to_string();
         self.iteration = iteration;
+        if let Some(watchdog) = crate::runtime_watchdog::current_watchdog() {
+            watchdog.set_phase(phase, iteration);
+        }
     }
 
     /// Record a session id and its state. Re-recording an id updates it in
@@ -11159,6 +11166,9 @@ impl RunHeartbeat {
         } else {
             self.session_states
                 .push((id.to_string(), state.to_string()));
+        }
+        if let Some(watchdog) = crate::runtime_watchdog::current_watchdog() {
+            watchdog.note_session(id, state);
         }
     }
 
@@ -11603,6 +11613,10 @@ async fn cmd_loop_run(
     )));
     if heartbeat_enabled {
         run_state.lock().unwrap_or_else(|e| e.into_inner()).write();
+    }
+    if let Some(watchdog) = crate::runtime_watchdog::current_watchdog() {
+        watchdog.note_task("loop");
+        watchdog.set_phase(LOOP_PHASE_STARTING, 0);
     }
     // Final `run.json` and ticker shutdown are guaranteed on EVERY exit path
     // from here on, including the `?`/`bail!` ones inside the iteration body.

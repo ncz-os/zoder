@@ -28,6 +28,7 @@ mod review_context;
 mod review_diff;
 mod review_filter;
 mod reviewer_pool;
+mod runtime_watchdog;
 mod sop;
 mod telemetry;
 mod utilization;
@@ -734,6 +735,37 @@ struct Cli {
         value_parser = clap::value_parser!(u64).range(1..)
     )]
     request_timeout: Option<u64>,
+    /// Job-level wall-clock watchdog for `loop` and `review`, in seconds.
+    ///
+    /// Unlike `--loop-timeout` (one author/check/review phase) or
+    /// `--deadline` (the loop's cooperative whole-run deadline), this watchdog
+    /// bounds the entire process. When it expires, zoder writes one structured
+    /// JSON diagnostic line to stderr and the watchdog ledger, then exits 71.
+    /// Unset (and `0`) keeps the watchdog disabled. Fleet workers should set
+    /// `ZODER_MAX_RUNTIME_S=6900` for a 7,200-second job budget.
+    #[arg(
+        long = "max-runtime-s",
+        global = true,
+        value_name = "SECS",
+        env = "ZODER_MAX_RUNTIME_S",
+        value_parser = clap::value_parser!(u64)
+    )]
+    max_runtime_s: Option<u64>,
+    /// Job-level idle watchdog for `loop` and `review`, in seconds.
+    ///
+    /// Activity means provider I/O, a tool call/result, or a file write observed
+    /// by the command. If none occurs within this window, zoder writes the same
+    /// structured diagnostic as `--max-runtime-s` and exits 71. Unset (and `0`)
+    /// keeps this watchdog disabled. A fleet value such as `ZODER_MAX_IDLE_S=600` is
+    /// recommended together with a positive runtime budget.
+    #[arg(
+        long = "max-idle-s",
+        global = true,
+        value_name = "SECS",
+        env = "ZODER_MAX_IDLE_S",
+        value_parser = clap::value_parser!(u64)
+    )]
+    max_idle_s: Option<u64>,
 
     // ---- agentic loop (codex-style; drives the zeroclaw engine) ----
     /// Working directory for the agentic run (codex `-C`). Default: current dir.
@@ -3045,26 +3077,71 @@ async fn run() -> anyhow::Result<()> {
     if telemetry::format() == telemetry::LogFormat::Json {
         telemetry::set_command(&command_label());
     }
-    // A fresh per-run contract state: nothing a previous run in this
-    // process recorded (an emitted result, the contract scope) leaks in.
     failure::begin_contract_run(matches!(
         cli.cmd,
         Some(Cmd::Review { .. }) | Some(Cmd::Loop { .. })
     ));
 
-    // `--list-schemas` is a read-only diagnostic that prints the
-    // per-engine write-tool schema matrix the kernel uses to decide
-    // containment, then exits 0. Handle it BEFORE any subcommand dispatch
-    // so it works without a subcommand (`zoder --list-schemas`) and is
-    // unaffected by routing / engine availability. The matrix is exposed
-    // by `acp-client` as the single source of truth — the CLI must not
-    // duplicate the table, otherwise it drifts from the kernel.
     if cli.list_schemas {
         print!("{}", zoder_core::write_tool_matrix_human());
         return Ok(());
     }
 
     let result = match &cli.cmd {
+        Some(Cmd::Review { .. }) | Some(Cmd::Loop { .. }) => {
+            let watchdog_config = runtime_watchdog::config_from_sources(
+                cli.max_runtime_s,
+                cli.max_idle_s,
+                std::env::var("ZODER_MAX_RUNTIME_S").ok().as_deref(),
+                std::env::var("ZODER_MAX_IDLE_S").ok().as_deref(),
+            );
+            if watchdog_config.is_enabled() {
+                let command_name = if matches!(cli.cmd, Some(Cmd::Review { .. })) {
+                    "review"
+                } else {
+                    "loop"
+                };
+                runtime_watchdog::run_command_or_exit(
+                    watchdog_config,
+                    command_name,
+                    dispatch_command(&cli),
+                )
+                .await
+            } else {
+                dispatch_command(&cli).await
+            }
+        }
+        _ => dispatch_command(&cli).await,
+    };
+    // Best-effort, throttled "a new release is available" hint (stderr). Never fatal.
+    maybe_notify_update(&cli).await;
+    // The machine-readable failure contract (see `docs/EXIT_CODES.md`).
+    //
+    // In `--json` mode the failure class, the retryable flag and the human
+    // message must reach the consumer as JSON. TWO shapes, because the
+    // command may or may not have produced a result object first:
+    //
+    // * the command produced a result -> the failure information is
+    //   attached to THAT object, and nothing more is printed (stdout stays
+    //   exactly one JSON document, which every existing consumer parses);
+    // * the command produced no result -> the failure is printed as its own
+    //   `{"error": {...}}` object.
+    //
+    // A non-JSON run keeps the historical behaviour: the message goes to
+    // stderr (the dispatcher in `main` prints it) and stdout stays empty.
+    //
+    // Only `zoder review` / `zoder loop` are in the contract's scope; every
+    // other command keeps the `--json` failure output it always had.
+    if let Err(e) = &result {
+        if cli.json && failure::in_contract_scope() {
+            emit_json_failure(e);
+        }
+    }
+    result
+}
+
+async fn dispatch_command(cli: &Cli) -> anyhow::Result<()> {
+    match &cli.cmd {
         Some(Cmd::Mnemos { search, record }) => {
             mnemos::command(search.as_deref(), record.as_deref()).await
         }
@@ -3365,32 +3442,7 @@ async fn run() -> anyhow::Result<()> {
             let p = cli.prompt.clone();
             cmd_exec(&cli, p).await
         }
-    };
-    // Best-effort, throttled "a new release is available" hint (stderr). Never fatal.
-    maybe_notify_update(&cli).await;
-    // The machine-readable failure contract (see `docs/EXIT_CODES.md`).
-    //
-    // In `--json` mode the failure class, the retryable flag and the human
-    // message must reach the consumer as JSON. TWO shapes, because the
-    // command may or may not have produced a result object first:
-    //
-    // * the command produced a result -> the failure information is
-    //   attached to THAT object, and nothing more is printed (stdout stays
-    //   exactly one JSON document, which every existing consumer parses);
-    // * the command produced no result -> the failure is printed as its own
-    //   `{"error": {...}}` object.
-    //
-    // A non-JSON run keeps the historical behaviour: the message goes to
-    // stderr (the dispatcher in `main` prints it) and stdout stays empty.
-    //
-    // Only `zoder review` / `zoder loop` are in the contract's scope; every
-    // other command keeps the `--json` failure output it always had.
-    if let Err(e) = &result {
-        if cli.json && failure::in_contract_scope() {
-            emit_json_failure(e);
-        }
     }
-    result
 }
 
 /// Emit the machine-readable failure for a `--json` run.
@@ -14748,6 +14800,9 @@ pub(crate) async fn agentic_turn(
                     &mut pending_by_name.lock().expect("pending tool map lock"),
                 ) {
                     activity.notify_one();
+                    if let Some(watchdog) = runtime_watchdog::current_watchdog() {
+                        watchdog.notify_activity();
+                    }
                 }
             } else {
                 update_tool_pending_for_event(
