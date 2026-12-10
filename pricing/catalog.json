@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "generated": "2026-12-09",
+  "generated": "2026-12-10",
   "source": "litellm+openrouter (public) + ncz peak-pricing overlay",
   "models": {
     "abliteration/abliterated-model": {
@@ -8184,6 +8184,11 @@
       "output_usd_per_mtok": 0.5000100000000001,
       "cache_read_usd_per_mtok": 0.030029999999999998
     },
+    "databricks/databricks-glm-5-4": {
+      "input_usd_per_mtok": 1.4,
+      "output_usd_per_mtok": 4.399990000000001,
+      "cache_read_usd_per_mtok": 0.25998
+    },
     "databricks/databricks-gpt-5": {
       "input_usd_per_mtok": 1.24999,
       "output_usd_per_mtok": 9.99999,
@@ -9345,11 +9350,11 @@
       }
     },
     "deepseek/deepseek-v4-flash-0731": {
-      "input_usd_per_mtok": 0.0458,
-      "output_usd_per_mtok": 0.27,
+      "input_usd_per_mtok": 0.06,
+      "output_usd_per_mtok": 0.18,
       "off_peak": {
-        "input_usd_per_mtok": 0.0229,
-        "output_usd_per_mtok": 0.135,
+        "input_usd_per_mtok": 0.03,
+        "output_usd_per_mtok": 0.09,
         "window_start_utc_min": 990,
         "window_end_utc_min": 30
       }
@@ -9389,10 +9394,10 @@
       }
     },
     "deepseek/deepseek-v4-pro-0813": {
-      "input_usd_per_mtok": 0.28859999999999997,
+      "input_usd_per_mtok": 0.2985,
       "output_usd_per_mtok": 4.4,
       "off_peak": {
-        "input_usd_per_mtok": 0.1443,
+        "input_usd_per_mtok": 0.14925,
         "output_usd_per_mtok": 2.2,
         "window_start_utc_min": 990,
         "window_end_utc_min": 30
@@ -9409,11 +9414,11 @@
       }
     },
     "deepseek/deepseek-v4.1-flash-1017": {
-      "input_usd_per_mtok": 0.02,
-      "output_usd_per_mtok": 0.19999999999999998,
+      "input_usd_per_mtok": 0.045,
+      "output_usd_per_mtok": 0.25,
       "off_peak": {
-        "input_usd_per_mtok": 0.01,
-        "output_usd_per_mtok": 0.1,
+        "input_usd_per_mtok": 0.0225,
+        "output_usd_per_mtok": 0.125,
         "window_start_utc_min": 990,
         "window_end_utc_min": 30
       }
@@ -11383,6 +11388,18 @@
         "cache_read_usd_per_mtok": 0.0015
       }
     },
+    "fireworks_ai/accounts/fireworks/routers/deepseek-v4p1-flash-1017-flex-spot": {
+      "input_usd_per_mtok": 0.075,
+      "output_usd_per_mtok": 0.3,
+      "cache_read_usd_per_mtok": 0.0015,
+      "off_peak": {
+        "input_usd_per_mtok": 0.0375,
+        "output_usd_per_mtok": 0.15,
+        "window_start_utc_min": 990,
+        "window_end_utc_min": 30,
+        "cache_read_usd_per_mtok": 0.00075
+      }
+    },
     "fireworks_ai/accounts/fireworks/routers/deepseek-v4p1-flash-1017-spot": {
       "input_usd_per_mtok": 0.15,
       "output_usd_per_mtok": 0.6,
@@ -11419,6 +11436,18 @@
         "cache_read_usd_per_mtok": 0.0045
       }
     },
+    "fireworks_ai/accounts/fireworks/routers/deepseek-v4p1-flash-1017-us-spot": {
+      "input_usd_per_mtok": 0.22499999999999998,
+      "output_usd_per_mtok": 0.8999999999999999,
+      "cache_read_usd_per_mtok": 0.0045,
+      "off_peak": {
+        "input_usd_per_mtok": 0.1125,
+        "output_usd_per_mtok": 0.45,
+        "window_start_utc_min": 990,
+        "window_end_utc_min": 30,
+        "cache_read_usd_per_mtok": 0.00225
+      }
+    },
     "fireworks_ai/accounts/fireworks/routers/deepseek-v4p1-flash-spot": {
       "input_usd_per_mtok": 0.15,
       "output_usd_per_mtok": 0.6,
@@ -11442,6 +11471,23 @@
         "window_end_utc_min": 30,
         "cache_read_usd_per_mtok": 0.0045
       }
+    },
+    "fireworks_ai/accounts/fireworks/routers/deepseek-v4p1-flash-us-spot": {
+      "input_usd_per_mtok": 0.22499999999999998,
+      "output_usd_per_mtok": 0.8999999999999999,
+      "cache_read_usd_per_mtok": 0.0045,
+      "off_peak": {
+        "input_usd_per_mtok": 0.1125,
+        "output_usd_per_mtok": 0.45,
+        "window_start_utc_min": 990,
+        "window_end_utc_min": 30,
+        "cache_read_usd_per_mtok": 0.00225
+      }
+    },
+    "fireworks_ai/accounts/fireworks/routers/ember-1-spot": {
+      "input_usd_per_mtok": 1.5,
+      "output_usd_per_mtok": 7.5,
+      "cache_read_usd_per_mtok": 0.15
     },
     "fireworks_ai/accounts/fireworks/routers/glm-5p1-fast": {
       "input_usd_per_mtok": 2.8,
@@ -11468,15 +11514,35 @@
       "output_usd_per_mtok": 0.25,
       "cache_read_usd_per_mtok": 0.015
     },
+    "fireworks_ai/accounts/fireworks/routers/glm-5p3-flash-flex-spot": {
+      "input_usd_per_mtok": 0.0375,
+      "output_usd_per_mtok": 0.125,
+      "cache_read_usd_per_mtok": 0.0075
+    },
+    "fireworks_ai/accounts/fireworks/routers/glm-5p3-flash-spot": {
+      "input_usd_per_mtok": 0.075,
+      "output_usd_per_mtok": 0.25,
+      "cache_read_usd_per_mtok": 0.015
+    },
     "fireworks_ai/accounts/fireworks/routers/glm-5p3-flash-us": {
       "input_usd_per_mtok": 0.22499999999999998,
       "output_usd_per_mtok": 0.75,
       "cache_read_usd_per_mtok": 0.045
     },
+    "fireworks_ai/accounts/fireworks/routers/glm-5p3-flash-us-spot": {
+      "input_usd_per_mtok": 0.11249999999999999,
+      "output_usd_per_mtok": 0.375,
+      "cache_read_usd_per_mtok": 0.0225
+    },
     "fireworks_ai/accounts/fireworks/routers/glm-5p3-flex": {
       "input_usd_per_mtok": 0.7,
       "output_usd_per_mtok": 2.2,
       "cache_read_usd_per_mtok": 0.13
+    },
+    "fireworks_ai/accounts/fireworks/routers/glm-5p3-flex-spot": {
+      "input_usd_per_mtok": 0.35,
+      "output_usd_per_mtok": 1.1,
+      "cache_read_usd_per_mtok": 0.065
     },
     "fireworks_ai/accounts/fireworks/routers/glm-5p3-spot": {
       "input_usd_per_mtok": 0.7,
@@ -11487,6 +11553,11 @@
       "input_usd_per_mtok": 2.0999999999999996,
       "output_usd_per_mtok": 6.6000000000000005,
       "cache_read_usd_per_mtok": 0.39
+    },
+    "fireworks_ai/accounts/fireworks/routers/glm-5p3-us-spot": {
+      "input_usd_per_mtok": 1.0499999999999998,
+      "output_usd_per_mtok": 3.3000000000000003,
+      "cache_read_usd_per_mtok": 0.195
     },
     "fireworks_ai/accounts/fireworks/routers/glm-fast-latest": {
       "input_usd_per_mtok": 2.0999999999999996,
@@ -11502,6 +11573,16 @@
       "input_usd_per_mtok": 1.4,
       "output_usd_per_mtok": 4.4,
       "cache_read_usd_per_mtok": 0.26
+    },
+    "fireworks_ai/accounts/fireworks/routers/hy4-flash-spot": {
+      "input_usd_per_mtok": 0.035,
+      "output_usd_per_mtok": 0.14049999999999999,
+      "cache_read_usd_per_mtok": 0.0015
+    },
+    "fireworks_ai/accounts/fireworks/routers/inkling-2-mini-spot": {
+      "input_usd_per_mtok": 0.075,
+      "output_usd_per_mtok": 0.25,
+      "cache_read_usd_per_mtok": 0.0075
     },
     "fireworks_ai/accounts/fireworks/routers/kimi-fast-latest": {
       "input_usd_per_mtok": 4.5,
@@ -11533,6 +11614,16 @@
       "output_usd_per_mtok": 22.5,
       "cache_read_usd_per_mtok": 0.44999999999999996
     },
+    "fireworks_ai/accounts/fireworks/routers/kimi-k3-us-spot": {
+      "input_usd_per_mtok": 2.25,
+      "output_usd_per_mtok": 11.25,
+      "cache_read_usd_per_mtok": 0.22499999999999998
+    },
+    "fireworks_ai/accounts/fireworks/routers/kimi-k3p1-pro-spot": {
+      "input_usd_per_mtok": 1.0,
+      "output_usd_per_mtok": 5.0,
+      "cache_read_usd_per_mtok": 0.09999999999999999
+    },
     "fireworks_ai/accounts/fireworks/routers/kimi-k3p1-pro-ultrafast": {
       "input_usd_per_mtok": 5.0,
       "output_usd_per_mtok": 25.0,
@@ -11542,6 +11633,11 @@
       "input_usd_per_mtok": 2.5,
       "output_usd_per_mtok": 12.5,
       "cache_read_usd_per_mtok": 0.25
+    },
+    "fireworks_ai/accounts/fireworks/routers/kimi-k3p1-pro-us-spot": {
+      "input_usd_per_mtok": 1.25,
+      "output_usd_per_mtok": 6.25,
+      "cache_read_usd_per_mtok": 0.125
     },
     "fireworks_ai/accounts/fireworks/routers/kimi-latest": {
       "input_usd_per_mtok": 2.0,
@@ -11553,10 +11649,30 @@
       "output_usd_per_mtok": 1.2,
       "cache_read_usd_per_mtok": 0.06
     },
+    "fireworks_ai/accounts/fireworks/routers/muse-spark-open-spot": {
+      "input_usd_per_mtok": 0.625,
+      "output_usd_per_mtok": 2.125,
+      "cache_read_usd_per_mtok": 0.075
+    },
+    "fireworks_ai/accounts/fireworks/routers/nemotron-3-ultra-nvfp4-spot": {
+      "input_usd_per_mtok": 0.3,
+      "output_usd_per_mtok": 1.2,
+      "cache_read_usd_per_mtok": 0.06
+    },
+    "fireworks_ai/accounts/fireworks/routers/nemotron-lightning-3p5-30b-a3b-spot": {
+      "input_usd_per_mtok": 0.024999999999999998,
+      "output_usd_per_mtok": 0.09999999999999999,
+      "cache_read_usd_per_mtok": 0.005
+    },
     "fireworks_ai/accounts/fireworks/routers/qwen-max-latest": {
       "input_usd_per_mtok": 2.0,
       "output_usd_per_mtok": 6.0,
       "cache_read_usd_per_mtok": 0.25
+    },
+    "fireworks_ai/accounts/fireworks/routers/qwen4-max-spot": {
+      "input_usd_per_mtok": 0.75,
+      "output_usd_per_mtok": 2.25,
+      "cache_read_usd_per_mtok": 0.0375
     },
     "fireworks_ai/accounts/fireworks/routers/spot-deepseek-v4-flash": {
       "input_usd_per_mtok": 0.07,
@@ -17285,16 +17401,16 @@
       "output_usd_per_mtok": 0.39999999999999997
     },
     "nvidia/nemotron-3-ultra-550b-a55b": {
-      "input_usd_per_mtok": 0.6,
-      "output_usd_per_mtok": 2.4
+      "input_usd_per_mtok": 0.3,
+      "output_usd_per_mtok": 1.2
     },
     "nvidia/nemotron-3-ultra-550b-a55b:free": {
       "input_usd_per_mtok": 0.0,
       "output_usd_per_mtok": 0.0
     },
     "nvidia/nemotron-3.5-lightning": {
-      "input_usd_per_mtok": 0.06,
-      "output_usd_per_mtok": 0.16
+      "input_usd_per_mtok": 0.024999999999999998,
+      "output_usd_per_mtok": 0.09999999999999999
     },
     "nvidia/nemotron-3.5-lightning:free": {
       "input_usd_per_mtok": 0.0,
@@ -18327,10 +18443,6 @@
       "input_usd_per_mtok": 0.07,
       "output_usd_per_mtok": 0.5
     },
-    "particle-ai/particle-1:free": {
-      "input_usd_per_mtok": 0.0,
-      "output_usd_per_mtok": 0.0
-    },
     "perceptron/perceptron-mk1": {
       "input_usd_per_mtok": 0.15,
       "output_usd_per_mtok": 1.5
@@ -18923,7 +19035,7 @@
       "output_usd_per_mtok": 2.43
     },
     "qwen/qwen3.6-35b-a3b": {
-      "input_usd_per_mtok": 0.09999999999999999,
+      "input_usd_per_mtok": 0.12,
       "output_usd_per_mtok": 0.8999999999999999
     },
     "qwen/qwen3.6-flash": {
@@ -20857,8 +20969,8 @@
       "output_usd_per_mtok": 0.39999999999999997
     },
     "thinkingmachines/inkling": {
-      "input_usd_per_mtok": 1.0,
-      "output_usd_per_mtok": 4.05
+      "input_usd_per_mtok": 1.25,
+      "output_usd_per_mtok": 5.0625
     },
     "thinkingmachines/inkling-2-mini": {
       "input_usd_per_mtok": 0.06,
@@ -21298,9 +21410,9 @@
       "cache_read_usd_per_mtok": 0.26
     },
     "together_ai/zai-org/GLM-5.3": {
-      "input_usd_per_mtok": 1.4,
-      "output_usd_per_mtok": 4.4,
-      "cache_read_usd_per_mtok": 0.26
+      "input_usd_per_mtok": 1.26,
+      "output_usd_per_mtok": 3.9600000000000004,
+      "cache_read_usd_per_mtok": 0.234
     },
     "together_ai/zai-org/GLM-5.3-Flash": {
       "input_usd_per_mtok": 0.15,
@@ -23593,8 +23705,8 @@
       "output_usd_per_mtok": 1.4
     },
     "z-ai/glm-5.3-flash": {
-      "input_usd_per_mtok": 0.041999999999999996,
-      "output_usd_per_mtok": 0.184
+      "input_usd_per_mtok": 0.105,
+      "output_usd_per_mtok": 0.33999999999999997
     },
     "z-ai/glm-5.3-flash:batch": {
       "input_usd_per_mtok": 0.023,
@@ -23844,7 +23956,7 @@
       }
     },
     "~deepseek/deepseek-pro-latest": {
-      "input_usd_per_mtok": 0.28859999999999997,
+      "input_usd_per_mtok": 0.2985,
       "output_usd_per_mtok": 4.4
     },
     "~deepseek/deepseek-v4-flash-latest": {
@@ -23918,7 +24030,7 @@
       "output_usd_per_mtok": 6.0
     },
     "~z-ai/glm-flash-latest": {
-      "input_usd_per_mtok": 0.0399,
+      "input_usd_per_mtok": 0.0356,
       "output_usd_per_mtok": 0.0784
     },
     "~z-ai/glm-flash-latest:tee": {
