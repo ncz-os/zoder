@@ -266,9 +266,22 @@ zoder scratch reap [--dry-run] [--older-than DUR] [--root PATH]
 1. **Automatic Cleanup**: Scratch directories are disposed on run completion (success or failure)
 2. **Keep on Failure**: Failed runs with uncommitted changes are kept for `keep_failed_hours`
 3. **Lease Tracking**: Each scratch dir has a lease file with pid, heartbeat, and state
-4. **Dead Lease Sweeping**: Stale leases (pid gone AND heartbeat old) are automatically reaped
-5. **Crash Safety**: Atomic rename to trash ensures instant disposal even with large directories
-6. **tmpfs Rejection**: Scratch roots on tmpfs/ramfs are refused to prevent data loss
+4. **Dead Lease Sweeping**: Stale leases (pid gone AND heartbeat old) are automatically reaped.
+   Foreign-host leases (a root shared between machines) are NEVER reaped by local pid liveness;
+   they are only reaped when their heartbeat is stale far beyond the window (3x the stale
+   window), the one signal a shared root can safely act on.
+5. **Crash Safety**: Atomic rename to trash ensures instant disposal even with large directories.
+   Lease read-modify-write cycles run under an exclusive `flock` on a `.lock` companion file, so
+   the heartbeat thread, manual heartbeats, and state transitions can never interleave.
+6. **tmpfs Rejection**: Scratch roots on tmpfs/ramfs are refused to prevent data loss. The root
+   is validated BEFORE any directory is created (a not-yet-created root is checked against its
+   nearest existing ancestor), so a refused root never leaves a partial directory behind.
+7. **Heartbeat Lifecycle**: The heartbeat thread waits on a condvar (no polling), wakes
+   immediately when the handle settles, and its final read-modify-write completes under the
+   lease flock before the terminal state is recorded. A dropped handle records a FAILURE, never
+   a success.
+8. **Keep TTL**: Keeps age from the moment they were KEPT (`kept_unix` in the lease), not from
+   when the run started; a long run kept at the end is not reaped immediately.
 
 ### Ledger Integration
 
