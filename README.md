@@ -308,6 +308,11 @@ The M Plan subscription has a rolling 5-hour usage limit and a weekly limit. Whe
 
 **Hanzo AI**
 
+```bash
+zoder quota hanzo            # Live allowance + billing tier from api.hanzo.ai
+zoder quota hanzo --json     # JSON output for scripting
+```
+
 Hanzo AI provides an OpenAI-compatible API with free-tier models, queryable allowance (`GET /v1/allowance`), and billing views (`GET /v1/billing/tier`, `/v1/billing/ledger`, `/v1/billing/credit-balance/breakdown`). The `zoder quota hanzo` command:
 
 - Reads the current allowance (plan, limit, used, spent, pooled, pool standing, reset time)
