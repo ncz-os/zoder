@@ -696,7 +696,7 @@ pub(crate) struct Reaped {
 /// to work. Resolved once at `ReapGuard::begin` so the boundary cannot drift
 /// while the loop runs.
 #[derive(Debug, Clone)]
-struct ReapPlan {
+pub(crate) struct ReapPlan {
     roots: Vec<PathBuf>,
     /// The subset of `roots` zoder created, so it can be removed on the way
     /// out. `remove_dir` (not `remove_dir_all`) only ever succeeds on an
@@ -925,6 +925,77 @@ impl ReapGuard {
         };
         teardown_rounds(&plan, REAP_GRACE, &crate::engine_socket_path());
     }
+}
+
+/// Grace the reap gives each SIGTERM before escalating to SIGKILL on the
+/// watchdog exit path. Tighter than [`REAP_GRACE`] because a watchdog exit is
+/// already late and must not add seconds of its own.
+pub(crate) const WATCHDOG_REAP_GRACE: Duration = Duration::from_millis(750);
+
+/// How long the watchdog exit may spend on the whole teardown. A hung engine
+/// or an uninterruptible child must not turn a diagnostic exit into a second
+/// hang, so the signal path bounds [`teardown_rounds`] with this.
+pub(crate) const WATCHDOG_TEARDOWN_BUDGET: Duration = Duration::from_secs(3);
+
+/// Tear down a run whose watchdog fired, exactly as the SIGTERM path does.
+///
+/// The loop/review command body never returns when the watchdog expires, so
+/// `ReapGuard::cancel_then_reap` (the normal and panic paths) never runs.
+/// Without this the agent sessions the run drove stay live and whatever they
+/// spawned in the workspace outlives the process — the leak
+/// `install_signal_handler` exists to prevent. Cancel the recorded sessions,
+/// reap what they left behind, close the sessions; the same order, the same
+/// plan, a bounded wait.
+pub(crate) async fn watchdog_teardown(plan: Option<ReapPlan>, socket: &Path, budget: Duration) {
+    cancel_recorded_sessions(socket, cancel_budget_for(deployment_for_reap())).await;
+    if let Some(plan) = plan {
+        let socket = socket.to_path_buf();
+        // Reaping scans /proc and signals with blocking syscalls; run it off
+        // the async worker and join it with the budget so the exit path
+        // cannot stall behind a slow scan or an uninterruptible child.
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        std::thread::spawn(move || {
+            teardown_rounds(&plan, WATCHDOG_REAP_GRACE, &socket);
+            let _ = sender.send(());
+        });
+        if tokio::time::timeout(budget, receiver).await.is_err() {
+            crate::oplog!(
+                "zoder",
+                "[zoder] watchdog teardown did not finish within {} ms; exiting anyway",
+                budget.as_millis()
+            );
+        }
+    }
+    close_recorded_sessions(socket, WATCHDOG_REAP_GRACE).await;
+}
+
+/// Open a reap scope for the watchdog command body without arming a second
+/// signal task. The reaper's own SIGTERM handler is the single owner of the
+/// signal path; the watchdog only needs the same plan to tear down a run it
+/// terminated itself.
+pub(crate) fn watchdog_reap_plan(
+    cwd: &Path,
+    tmp: &Path,
+    enabled: bool,
+) -> Option<ReapPlan> {
+    enabled
+        .then(|| {
+            ReapPlan::new(
+                cwd,
+                tmp,
+                crate::daemon_pid_file_path(),
+                crate::daemon_binary_path(),
+            )
+        })
+        .flatten()
+}
+
+/// Deployment profile for the watchdog's cancel budget. A config-load failure
+/// falls back to standalone, whose longer settle window is the safe choice.
+fn deployment_for_reap() -> zoder_core::config::DeploymentMode {
+    zoder_core::config::Config::load()
+        .map(|cfg| cfg.deployment_profile())
+        .unwrap_or_default()
 }
 
 /// Log every process we killed, by exact pid and command name, so an operator

@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
+#[cfg(test)]
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, NaiveDate, Utc};
