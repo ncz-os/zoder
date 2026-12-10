@@ -2711,6 +2711,12 @@ pub struct Config {
     /// [`crate::prompt`].
     #[serde(default, skip_serializing_if = "PromptConfig::is_empty")]
     pub prompt: PromptConfig,
+    /// `[scratch]` block: the scratch directory management knobs (root, size
+    /// cap, keep TTL, stale window, backend, sweep budget). An absent block
+    /// changes nothing — every field keeps its built-in default. See
+    /// [`ScratchConfig`] and [`crate::scratch`].
+    #[serde(default, skip_serializing_if = "ScratchConfig::is_empty")]
+    pub scratch: ScratchConfig,
     /// Config files that exist on disk but were ignored while loading: an
     /// overlay `config.<vendor>.toml` that failed to parse, or a `review.toml`
     /// that could not be read or parsed. Loading still prints a warning and
@@ -2991,6 +2997,85 @@ impl ContextConfig {
             || !self.profiles.is_empty()
             || self.profile.is_some()
             || self.enabled.is_some()
+    }
+}
+
+/// `[scratch]` block from `config.json` / an overlay TOML: the scratch
+/// directory management knobs (root, size cap, keep TTL, stale window,
+/// backend, sweep budget). An absent block changes nothing — every field
+/// falls back to its built-in default, exactly as before the block existed.
+/// See [`crate::scratch`].
+///
+/// ```toml
+/// [scratch]
+/// root = "~/.zoder/scratch"   # scratch root (default: ~/.zoder/scratch)
+/// cap_bytes = 0               # max bytes per run (0 = unlimited)
+/// keep_failed_hours = 24      # keep failed runs this long
+/// stale_after_s = 600         # lease stale window
+/// backend = "plain"           # "plain" or "btrfs" (default: auto-detect)
+/// sweep_budget_s = 30         # sweep time budget
+/// ```
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ScratchConfig {
+    /// Scratch root directory. `None` means the built-in default
+    /// (`~/.zoder/scratch`). `~` is expanded by the resolver, not stored
+    /// expanded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root: Option<String>,
+    /// Maximum bytes per run before the cap aborts (0 = unlimited, the
+    /// default).
+    #[serde(default)]
+    pub cap_bytes: u64,
+    /// Hours to keep failed runs with uncommitted work (default 24).
+    #[serde(default = "default_scratch_keep_failed_hours")]
+    pub keep_failed_hours: u64,
+    /// Seconds before a lease is considered stale (default 600).
+    #[serde(default = "default_scratch_stale_after_s")]
+    pub stale_after_s: u64,
+    /// Backend override: `"plain"` or `"btrfs"`. Absent means auto-detect.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend: Option<String>,
+    /// Sweep time budget in seconds (default 30).
+    #[serde(default = "default_scratch_sweep_budget_s")]
+    pub sweep_budget_s: u64,
+}
+
+fn default_scratch_keep_failed_hours() -> u64 {
+    24
+}
+
+fn default_scratch_stale_after_s() -> u64 {
+    600
+}
+
+fn default_scratch_sweep_budget_s() -> u64 {
+    30
+}
+
+impl Default for ScratchConfig {
+    fn default() -> Self {
+        Self {
+            root: None,
+            cap_bytes: 0,
+            keep_failed_hours: default_scratch_keep_failed_hours(),
+            stale_after_s: default_scratch_stale_after_s(),
+            backend: None,
+            sweep_budget_s: default_scratch_sweep_budget_s(),
+        }
+    }
+}
+
+impl ScratchConfig {
+    /// Whether the block carries no operator choice (every field at its
+    /// built-in default), so serializing can skip it.
+    pub fn is_empty(&self) -> bool {
+        self.root.is_none()
+            && self.cap_bytes == 0
+            && self.keep_failed_hours == default_scratch_keep_failed_hours()
+            && self.stale_after_s == default_scratch_stale_after_s()
+            && self.backend.is_none()
+            && self.sweep_budget_s == default_scratch_sweep_budget_s()
     }
 }
 
@@ -4320,6 +4405,7 @@ impl Config {
             model_families: BTreeMap::new(),
             context: ContextConfig::default(),
             prompt: PromptConfig::default(),
+            scratch: ScratchConfig::default(),
             ignored_config_files: Vec::new(),
         }
     }
@@ -5150,6 +5236,10 @@ pub struct VendorOverlay {
     /// meaningful on a host that has no `config.json`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub model_families: BTreeMap<String, String>,
+    /// Scratch management block contributed by this overlay. Replaces the
+    /// base block when present (same shape as `[context]`/`[budget]`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scratch: Option<ScratchConfig>,
     /// Providers contributed by this overlay that opt in to the pre-query
     /// health gate. The ids are unioned onto the base config, so an overlay
     /// can enable gating for a provider it also contributes.
@@ -5429,6 +5519,9 @@ fn apply_overlays_filtered(
         if let Some(budget) = &overlay.budget {
             cfg.budget = budget.clone();
         }
+        if let Some(scratch) = &overlay.scratch {
+            cfg.scratch = scratch.clone();
+        }
         if let Some(review) = &overlay.review {
             merge_review_config(&mut cfg.review, review);
         }
@@ -5656,6 +5749,7 @@ fn collect_overlays(home: &Path, only_vendor: Option<&str>) -> anyhow::Result<Co
             || overlay.context.is_some()
             || overlay.budget.is_some()
             || overlay.review.is_some()
+            || overlay.scratch.is_some()
             || overlay.theme.is_some()
             || !overlay.health.is_empty()
             || !overlay.model_families.is_empty();
@@ -6973,6 +7067,82 @@ header = "1;38;2;10;20;30"
         assert_eq!(cfg.theme.warn, Theme::default().warn);
         // And the default-claiming overlay also set the active default provider.
         assert_eq!(cfg.default_provider, "acme-gw");
+    }
+
+    #[test]
+    fn overlay_scratch_block_replaces_the_base_block() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("config.fleet.toml"),
+            r#"
+[[providers]]
+id = "provider-a"
+base_url = "https://api.example.invalid/v1"
+kind = "openai-chat"
+auth = { type = "env", var = "K" }
+
+[scratch]
+root = "/srv/zoder-scratch"
+cap_bytes = 21474836480
+keep_failed_hours = 48
+stale_after_s = 900
+backend = "btrfs"
+sweep_budget_s = 60
+"#,
+        )
+        .unwrap();
+        let mut cfg = Config::default_provider(dir.path());
+        apply_overlays(&mut cfg, dir.path()).unwrap();
+        assert_eq!(cfg.scratch.root.as_deref(), Some("/srv/zoder-scratch"));
+        assert_eq!(cfg.scratch.cap_bytes, 21474836480);
+        assert_eq!(cfg.scratch.keep_failed_hours, 48);
+        assert_eq!(cfg.scratch.stale_after_s, 900);
+        assert_eq!(cfg.scratch.backend.as_deref(), Some("btrfs"));
+        assert_eq!(cfg.scratch.sweep_budget_s, 60);
+    }
+
+    #[test]
+    fn scratch_block_defaults_when_absent() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = Config::default_provider(dir.path());
+        assert!(cfg.scratch.is_empty(), "an absent block is all-default");
+        assert_eq!(cfg.scratch.root, None);
+        assert_eq!(cfg.scratch.cap_bytes, 0);
+        assert_eq!(cfg.scratch.keep_failed_hours, 24);
+        assert_eq!(cfg.scratch.stale_after_s, 600);
+        assert_eq!(cfg.scratch.backend, None);
+        assert_eq!(cfg.scratch.sweep_budget_s, 30);
+    }
+
+    #[test]
+    fn scratch_block_parses_from_config_json() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("config.json"),
+            r#"{
+  "providers": [],
+  "default_provider": "",
+  "corpus_path": "corpus.json",
+  "ledger_path": "ledger.jsonl",
+  "health_path": "health.json",
+  "scratch": {
+    "root": "~/scratch",
+    "cap_bytes": 1024,
+    "keep_failed_hours": 12,
+    "stale_after_s": 300,
+    "backend": "plain",
+    "sweep_budget_s": 15
+  }
+}"#,
+        )
+        .unwrap();
+        let cfg = Config::load_unvalidated_from(dir.path()).unwrap();
+        assert_eq!(cfg.scratch.root.as_deref(), Some("~/scratch"));
+        assert_eq!(cfg.scratch.cap_bytes, 1024);
+        assert_eq!(cfg.scratch.keep_failed_hours, 12);
+        assert_eq!(cfg.scratch.stale_after_s, 300);
+        assert_eq!(cfg.scratch.backend.as_deref(), Some("plain"));
+        assert_eq!(cfg.scratch.sweep_budget_s, 15);
     }
 
     #[test]
