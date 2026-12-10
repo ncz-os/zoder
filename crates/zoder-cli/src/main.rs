@@ -19644,16 +19644,19 @@ fn select_provider_naming<'a>(
 /// unrelated usable one, so it is excluded — when no shared identity is
 /// known, only the queried provider is updated.
 fn quota_refresh_sibling_ids(providers: &[Provider], queried: &Provider) -> Vec<String> {
+    // Resolve BOTH sides' credentials, never pattern-match the raw variant:
+    // `Auth::Env`/`Auth::ApiKeyHeader` resolve to the same bearer string a
+    // `Auth::Bearer` carries, so a sibling on the same subscription must match
+    // whichever variant it uses. Comparing resolved values keeps the match
+    // symmetric across all `Auth` variants. `None` (no resolvable credential)
+    // stays distinct from a present one, so two credential-less providers on
+    // the same base_url still share identity by base_url alone.
     let token = queried.auth.resolve();
     let shares_identity = |other: &Provider| -> bool {
         other.id != queried.id
             && zoder_core::minimax::is_minimax_provider_id(&other.id)
             && other.base_url == queried.base_url
-            && match (&other.auth, token.as_deref()) {
-                (zoder_core::config::Auth::None, None) => true,
-                (zoder_core::config::Auth::Bearer { token }, Some(t)) => token == t,
-                _ => false,
-            }
+            && other.auth.resolve() == token
     };
     std::iter::once(queried.id.clone())
         .chain(
@@ -29427,6 +29430,126 @@ mod quota_refresh_sibling_tests {
         assert!(
             !siblings.contains(&"minimax-cn".to_string()),
             "{siblings:?}"
+        );
+    }
+
+    /// Finding 3 (the review's medium-severity bug): a sibling whose credential
+    /// is environment-backed (`Auth::Env` / `Auth::ApiKeyHeader`) resolves to
+    /// the SAME bearer string a `Auth::Bearer` carries, so it must still match
+    /// and receive propagation. The old code pattern-matched only `Auth::None`
+    /// and `Auth::Bearer` and fell through to `_ => false` for every other
+    /// variant, silently excluding same-subscription env-backed siblings.
+    #[test]
+    fn env_backed_credentials_share_identity_with_inline_bearer() {
+        let base = "https://api.minimax.io";
+        // One guard holds the shared env lock for its whole lifetime and
+        // restores every variable on drop. Unique var names avoid colliding
+        // with the operator's live environment.
+        let mut env = zoder_test_support::EnvGuard::new();
+        env.set("ZODER_TEST_MINIMAX_SIBLING_KEY", "key-a")
+            .set("ZODER_TEST_MINIMAX_OTHER_KEY", "key-c");
+
+        // Queried uses an inline bearer; the sibling uses an env-backed
+        // credential resolving to the SAME value, so they share the plan.
+        let queried = provider(
+            "minimax-flash",
+            base,
+            Auth::Bearer {
+                token: "key-a".into(),
+            },
+        );
+        let env_sibling = provider(
+            "minimax-m3",
+            base,
+            Auth::Env {
+                var: "ZODER_TEST_MINIMAX_SIBLING_KEY".into(),
+            },
+        );
+        let header_sibling = provider(
+            "minimax-h",
+            base,
+            Auth::ApiKeyHeader {
+                header: "authorization".into(),
+                var: "ZODER_TEST_MINIMAX_SIBLING_KEY".into(),
+            },
+        );
+        // A different resolved credential is a different subscription.
+        let other_subscription = provider(
+            "minimax-alt",
+            base,
+            Auth::Env {
+                var: "ZODER_TEST_MINIMAX_OTHER_KEY".into(),
+            },
+        );
+
+        let siblings = quota_refresh_sibling_ids(
+            &[
+                queried.clone(),
+                env_sibling,
+                header_sibling,
+                other_subscription,
+            ],
+            &queried,
+        );
+        assert!(
+            siblings.contains(&"minimax-flash".to_string()),
+            "the queried provider is always updated: {siblings:?}"
+        );
+        assert!(
+            siblings.contains(&"minimax-m3".to_string()),
+            "an env-backed sibling resolving to the same key shares the subscription: {siblings:?}"
+        );
+        assert!(
+            siblings.contains(&"minimax-h".to_string()),
+            "an ApiKeyHeader sibling resolving to the same key shares the subscription: {siblings:?}"
+        );
+        assert!(
+            !siblings.contains(&"minimax-alt".to_string()),
+            "a different resolved credential is a different subscription: {siblings:?}"
+        );
+    }
+
+    /// Finding 3 (the asymmetric-`None` half): a `queried` whose auth is an
+    /// env-backed variant that resolves to NO credential (the env var is unset)
+    /// must NOT be treated as `Auth::None`. Before the fix, `token` resolved to
+    /// `None` and a sibling carrying a real inline `Auth::Bearer` would match
+    /// the `(Auth::None, None)` arm and be wrongly propagated to. Resolving
+    /// both sides keeps an unresolved credential distinct from `Auth::None`.
+    #[test]
+    fn unresolved_env_credential_is_not_treated_as_auth_none() {
+        let base = "https://api.minimax.io";
+        // Point at a var that is definitely unset (the guard restores it).
+        let mut env = zoder_test_support::EnvGuard::new();
+        env.unset("ZODER_TEST_MINIMAX_UNSET_KEY");
+        let queried = provider(
+            "minimax-flash",
+            base,
+            Auth::Env {
+                var: "ZODER_TEST_MINIMAX_UNSET_KEY".into(),
+            },
+        );
+        // A sibling with a real inline credential: it must NOT match the
+        // queried provider's unresolved (None) credential.
+        let bearer_sibling = provider(
+            "minimax-m3",
+            base,
+            Auth::Bearer {
+                token: "key-a".into(),
+            },
+        );
+        // A sibling that ALSO resolves to no credential (a genuinely
+        // credential-less provider) shares identity by base_url alone.
+        let none_sibling = provider("minimax-free", base, Auth::None);
+
+        let siblings =
+            quota_refresh_sibling_ids(&[queried.clone(), bearer_sibling, none_sibling], &queried);
+        assert!(
+            siblings.contains(&"minimax-free".to_string()),
+            "a genuinely credential-less sibling shares identity by base_url: {siblings:?}"
+        );
+        assert!(
+            !siblings.contains(&"minimax-m3".to_string()),
+            "an unresolved credential must not match a real bearer sibling: {siblings:?}"
         );
     }
 }
