@@ -2,6 +2,7 @@
 
 use anyhow::{Context, Result};
 use clap::Subcommand;
+use std::fs;
 use std::path::PathBuf;
 use zoder_core::scratch::ScratchManager;
 
@@ -462,28 +463,7 @@ fn execute_reap_command(
     let refuse_new_path = root.join(".refuse-new");
     let target_pct = target_free_pct.unwrap_or(25);
 
-    // For emergency mode: check if we should refuse based on CURRENT free space
-    if level == "emergency" {
-        let current_free_pct = if status.total_bytes > 0 {
-            ((status.free_bytes as f64 / status.total_bytes as f64) * 100.0) as u32
-        } else {
-            0
-        };
-
-        // If already below target, create refuse-new and exit with code 4
-        if current_free_pct < target_pct {
-            if !refuse_new_path.exists() {
-                fs::write(&refuse_new_path, format!("Created at {}\n", now))?;
-            }
-            eprintln!(
-                "Emergency mode: free space {:.1}% below target {}%, refusing new scratch dirs",
-                current_free_pct as f64, target_pct
-            );
-            return Ok(4);
-        }
-    }
-
-    // Execute sweep based on level
+    // Execute sweep based on level (always sweep, even in emergency mode)
     let scratch_cfg = match zoder_core::config::Config::load_unvalidated() {
         Ok(cfg) => cfg.scratch,
         Err(_) => zoder_core::config::ScratchConfig::default(),
@@ -564,6 +544,8 @@ fn execute_reap_command(
     };
 
     // Manage refuse-new based on emergency state and current free space
+    // Emergency mode: create refuse-new if below target, remove if recovered
+    // Non-emergency: remove refuse-new if it exists and space has recovered
     if level == "emergency" {
         if current_free_pct < target_pct {
             if !refuse_new_path.exists() {
@@ -637,10 +619,15 @@ fn execute_reap_command(
     println!("{}", serde_json::to_string(&result)?);
 
     // Determine exit code: 0=done, 3=partial (target not reached), 4=refused
-    let exit_code = match cmd_status {
-        "done" => 0,
-        "partial" => 3,
-        _ => 4,
+    // For emergency mode with refuse-new: return 4 only if we're in emergency AND below target
+    let exit_code = if level == "emergency" && current_free_pct < target_pct {
+        4 // Refused because emergency mode and still below target
+    } else {
+        match cmd_status {
+            "done" => 0,
+            "partial" => 3,
+            _ => 4,
+        }
     };
 
     Ok(exit_code)

@@ -500,7 +500,14 @@ impl CommandWatcher {
         Ok(commands)
     }
 
-    /// Mark command as done (move to done/) with strict validation
+    /// Mark command as done (move to done/).
+    ///
+    /// The rename is attempted directly instead of behind an `exists()`
+    /// check: a check-then-rename pair is a TOCTOU race (another process can
+    /// move or delete the file between the two calls). A missing source file
+    /// is treated as "already acknowledged" and is NOT an error, so a
+    /// duplicate acknowledgment can never crash the watcher; any other
+    /// rename failure is returned to the caller.
     pub fn mark_done(&self, id: &str) -> Result<()> {
         // Strictly validate the ID before any file operation
         validate_command_id(id)?;
@@ -508,44 +515,66 @@ impl CommandWatcher {
         let src = self.commands_dir.join(format!("{}.json", id));
         let dst = self.done_dir.join(format!("{}.json", id));
 
-        if src.exists() {
-            fs::rename(&src, &dst)?;
-
-            // Cleanup old done files: keep only last 50 by mtime
-            self.cleanup_done_dir()?;
+        match fs::rename(&src, &dst) {
+            Ok(()) => {
+                // Cleanup old done files: keep only the 50 most recent
+                self.cleanup_done_dir()?;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // Already acknowledged (or never queued): idempotent no-op.
+            }
+            Err(e) => {
+                return Err(e).with_context(|| format!("failed to move command {} into done/", id));
+            }
         }
 
         Ok(())
     }
 
     /// Clean up the done directory, keeping only the 50 most recent files.
-    /// Uses atomic rename-then-delete to avoid race conditions.
+    ///
+    /// Files are ranked by modification time with a deterministic tie-break
+    /// on the file name, so the "keep 50" choice is stable even when several
+    /// files share the same mtime. Only files are considered; subdirectories
+    /// (there are none by design) are ignored rather than deleted.
     fn cleanup_done_dir(&self) -> Result<()> {
-        let mut done_files: Vec<_> = fs::read_dir(&self.done_dir)?
-            .filter_map(|e| e.ok())
-            .filter(|e| {
-                let path = e.path();
-                path.is_file() && path.extension().and_then(|s| s.to_str()) == Some("json")
-            })
-            .collect();
+        const KEEP: usize = 50;
 
-        // Only cleanup if we have more than 50
-        if done_files.len() <= 50 {
+        let mut done_files: Vec<(std::time::SystemTime, std::string::String, PathBuf)> =
+            fs::read_dir(&self.done_dir)?
+                .filter_map(|e| e.ok())
+                .filter_map(|e| {
+                    let path = e.path();
+                    let meta = e.metadata().ok()?;
+                    if !meta.is_file() {
+                        return None;
+                    }
+                    if path.extension().and_then(|s| s.to_str()) != Some("json") {
+                        return None;
+                    }
+                    let modified = meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+                    let name = path.file_name()?.to_string_lossy().to_string();
+                    Some((modified, name, path))
+                })
+                .collect();
+
+        // Only clean up when over the cap
+        if done_files.len() <= KEEP {
             return Ok(());
         }
 
-        // Sort by mtime ascending (oldest first)
-        done_files.sort_by_key(|e| {
-            e.metadata()
-                .ok()
-                .and_then(|m| m.modified().ok())
-                .unwrap_or(SystemTime::UNIX_EPOCH)
-        });
+        // Ascending by (mtime, name): the tie-break on name makes the
+        // selection deterministic when mtimes collide.
+        done_files.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
 
-        // Remove oldest files beyond the 50 limit
-        let to_remove = done_files.len() - 50;
-        for old in done_files.iter().take(to_remove) {
-            let _ = fs::remove_file(old.path());
+        // Remove the oldest entries beyond the cap; a file that vanished
+        // between listing and removal is not an error.
+        for (_, _, path) in done_files.iter().take(done_files.len() - KEEP) {
+            match fs::remove_file(path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e).context("failed to prune an old done command"),
+            }
         }
 
         Ok(())
@@ -558,8 +587,15 @@ impl CommandWatcher {
 
         self.ensure_dirs()?;
 
-        // Write to temp file first, then rename for atomicity
-        let temp_path = self.commands_dir.join(format!("{}.json.tmp", cmd.id));
+        // Write to a unique temp file first, then rename for atomicity. The
+        // temp name carries the pid and the current second so two writers
+        // never clobber each other's temp file mid-rename.
+        let temp_path = self.commands_dir.join(format!(
+            "{}.json.tmp{}-{}",
+            cmd.id,
+            std::process::id(),
+            now_unix()
+        ));
         let final_path = self.commands_dir.join(format!("{}.json", cmd.id));
 
         let json = serde_json::to_string_pretty(cmd)?;
@@ -956,5 +992,129 @@ mod tests {
             .count();
 
         assert_eq!(remaining, 50, "should keep exactly 50 files after cleanup");
+    }
+
+    #[test]
+    fn test_mark_done_idempotent_when_source_missing() {
+        // Marking a command done when its file is not queued (already moved
+        // by another process, or never written) must be a successful no-op,
+        // not an error: a duplicate acknowledgment can never crash the
+        // watcher or cause the command to be re-executed.
+        let temp_dir = test_root();
+        let root = temp_dir.path();
+
+        let watcher = CommandWatcher::new(root.to_path_buf());
+        watcher.ensure_dirs().unwrap();
+
+        // No file was ever written for this id
+        watcher
+            .mark_done("never-queued-cmd")
+            .expect("mark_done on a missing source must be a no-op, not an error");
+
+        // Nothing was created in done/ either
+        let done_count = fs::read_dir(root.join(".commands/done"))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .count();
+        assert_eq!(done_count, 0);
+    }
+
+    #[test]
+    fn test_mark_done_moves_file_and_prunes() {
+        // The normal path: a queued command is moved to done/ and the done
+        // directory stays capped at 50 files.
+        let temp_dir = test_root();
+        let root = temp_dir.path();
+
+        let watcher = CommandWatcher::new(root.to_path_buf());
+        watcher.ensure_dirs().unwrap();
+
+        // Pre-populate done/ with 50 old files
+        for i in 0..50 {
+            let path = root
+                .join(".commands/done")
+                .join(format!("old-{:03}.json", i));
+            fs::write(&path, "{}").unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        // Queue and mark one new command
+        let cmd = ScratchReapCommand {
+            id: "fresh-cmd".to_string(),
+            requested_at: 1000,
+            level: "normal".to_string(),
+            target_free_pct: 25,
+            older_than_s: 7200,
+        };
+        watcher.write_command(&cmd).unwrap();
+        watcher.mark_done("fresh-cmd").unwrap();
+
+        // The new command is in done/, and the cap held at 50
+        assert!(root.join(".commands/done/fresh-cmd.json").exists());
+        let remaining = fs::read_dir(root.join(".commands/done"))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().is_file())
+            .count();
+        assert_eq!(remaining, 50, "done/ must stay capped at 50 files");
+    }
+
+    #[test]
+    fn test_cleanup_done_dir_deterministic_with_equal_mtimes() {
+        // When many files share the same mtime, the tie-break on file name
+        // keeps the "keep 50" choice deterministic: the newest NAMES survive,
+        // the oldest names are pruned, every run.
+        let temp_dir = test_root();
+        let root = temp_dir.path();
+
+        let watcher = CommandWatcher::new(root.to_path_buf());
+        watcher.ensure_dirs().unwrap();
+
+        // Create 60 files all with the SAME mtime by writing them, then
+        // setting an identical timestamp on all of them.
+        let done_dir = root.join(".commands/done");
+        for i in 0..60 {
+            let path = done_dir.join(format!("cmd-{:03}.json", i));
+            fs::write(&path, "{}").unwrap();
+        }
+        let fixed =
+            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        #[cfg(unix)]
+        {
+            for entry in fs::read_dir(&done_dir).unwrap() {
+                let entry = entry.unwrap();
+                let file = fs::OpenOptions::new()
+                    .write(true)
+                    .open(entry.path())
+                    .unwrap();
+                let times = std::fs::FileTimes::new().set_modified(fixed);
+                file.set_times(times).unwrap();
+            }
+        }
+
+        // Run cleanup twice: both runs must keep the same 50 files
+        // (names cmd-010..cmd-059 survive the ascending-name tie-break).
+        watcher.cleanup_done_dir().unwrap();
+        let mut first_run: Vec<String> = fs::read_dir(&done_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        first_run.sort();
+        assert_eq!(first_run.len(), 50);
+
+        watcher.cleanup_done_dir().unwrap();
+        let mut second_run: Vec<String> = fs::read_dir(&done_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        second_run.sort();
+
+        assert_eq!(first_run, second_run, "cleanup must be deterministic");
+        // The 50 lexicographically largest names survive (ascending sort,
+        // oldest-by-name pruned first).
+        assert!(first_run.contains(&"cmd-059.json".to_string()));
+        assert!(!first_run.contains(&"cmd-000.json".to_string()));
     }
 }
