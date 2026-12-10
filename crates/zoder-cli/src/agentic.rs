@@ -26920,6 +26920,8 @@ uri = "{uri}/m3/v1"
                 tags: zoder_core::ledger::FinOpsTags::default(),
                 billing: Some("subscription".into()),
                 estimated_cost_usd: None,
+                served_model_claimed: None,
+                provider_identity_verified: true,
             })
             .unwrap();
 

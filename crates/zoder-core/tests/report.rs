@@ -27,6 +27,8 @@ fn entry(t: &str, provider: &str, model: &str, cost: f64, tin: u64, tout: u64) -
         tags: FinOpsTags::default(),
         billing: None,
         estimated_cost_usd: None,
+        served_model_claimed: None,
+        provider_identity_verified: false,
     }
 }
 

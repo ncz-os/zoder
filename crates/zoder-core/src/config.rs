@@ -6795,6 +6795,8 @@ model_provider = "custom.primary"
                 tags: crate::ledger::FinOpsTags::default(),
                 billing: None,
                 estimated_cost_usd: None,
+                served_model_claimed: None,
+                provider_identity_verified: false,
             })
             .collect()
     }

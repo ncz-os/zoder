@@ -285,6 +285,34 @@ pub fn should_retry(attempt: u32, class: CallClass) -> bool {
     class == CallClass::Transient && attempt < MAX_ATTEMPTS
 }
 
+/// Outcome of classifying one Hanzo HTTP response, for the call path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HanzoOutcome {
+    /// HTTP 2xx: the call succeeded (the body may still be an empty
+    /// completion, which [`is_empty_completion`] classifies separately).
+    Success,
+    /// HTTP 429: the plan window or the concurrency limit refused the call.
+    /// The provider is unavailable until the allowance resets.
+    RateLimited,
+    /// A transient gateway error ([`CallClass::Transient`]): retry once
+    /// after a backoff.
+    Transient,
+    /// Any other non-2xx: a real failure, not retried.
+    Failed,
+}
+
+/// Classify a Hanzo HTTP status + body into a [`HanzoOutcome`], built on
+/// [`classify_http`]: a transient 5xx/401 stays transient, 429 is the quota
+/// wall, and everything else is a real failure.
+pub fn classify_response(status: u16, body: &str) -> HanzoOutcome {
+    match classify_http(status, body) {
+        CallClass::Ok => HanzoOutcome::Success,
+        CallClass::RateLimited => HanzoOutcome::RateLimited,
+        CallClass::Transient => HanzoOutcome::Transient,
+        CallClass::Permanent => HanzoOutcome::Failed,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Persisted state
 // ---------------------------------------------------------------------------
@@ -516,6 +544,82 @@ pub fn served_model(requested: &str, header_value: Option<&str>, body: &str) -> 
 }
 
 // ---------------------------------------------------------------------------
+// Served-model claim (ledger)
+// ---------------------------------------------------------------------------
+
+/// The ledger field name the served-model claim is recorded under. It is
+/// `served_model_claimed` exactly — never `served_model`, which the ledger
+/// already uses for a different (verified) purpose.
+pub const SERVED_MODEL_CLAIMED_FIELD: &str = "served_model_claimed";
+
+/// Served model claim from a Hanzo API response.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ServedModelClaim {
+    /// The x-hanzo-served header value (if present).
+    pub header_served: Option<String>,
+    /// The body model field.
+    pub body_model: String,
+    /// Whether the provider identity is verified (always false for Hanzo).
+    pub provider_identity_verified: bool,
+}
+
+impl ServedModelClaim {
+    /// Extract from response headers and body.
+    pub fn from_response(headers: &reqwest::header::HeaderMap, body: &serde_json::Value) -> Self {
+        let header_served = headers
+            .get("x-hanzo-served")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.to_string());
+        let body_model = body
+            .get("model")
+            .and_then(|m| m.as_str())
+            .unwrap_or("unknown")
+            .to_string();
+
+        Self {
+            header_served,
+            body_model,
+            // Hanzo echoes the requested id, so the serving model is NOT verifiable.
+            provider_identity_verified: false,
+        }
+    }
+
+    /// The claim as a JSON object for the ledger row: the header value and
+    /// the body model, plus `provider_identity_verified: false`. Hanzo's
+    /// header and body only echo the requested id, so this is a CLAIM, never
+    /// a verification.
+    pub fn to_ledger_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "header_served": self.header_served,
+            "body_model": self.body_model,
+            "provider_identity_verified": self.provider_identity_verified,
+        })
+    }
+
+    /// A one-line rendering for reports: `header=<x> body=<y> verified=false`.
+    pub fn as_line(&self) -> String {
+        format!(
+            "header={} body={} verified={}",
+            self.header_served.as_deref().unwrap_or("-"),
+            self.body_model,
+            self.provider_identity_verified
+        )
+    }
+}
+
+/// Record the served-model claim of one Hanzo call into a ledger row's
+/// `tags`-adjacent JSON: returns the value to store under
+/// [`SERVED_MODEL_CLAIMED_FIELD`]. Hanzo calls ALWAYS carry
+/// `provider_identity_verified: false` — the header and the body only echo
+/// the requested id, so the serving model cannot be verified.
+pub fn served_model_claim_for_ledger(
+    headers: &reqwest::header::HeaderMap,
+    body: &serde_json::Value,
+) -> serde_json::Value {
+    ServedModelClaim::from_response(headers, body).to_ledger_json()
+}
+
+// ---------------------------------------------------------------------------
 // Spend ledger
 // ---------------------------------------------------------------------------
 
@@ -636,6 +740,99 @@ pub fn empty_retry_plan(attempt: u32) -> EmptyRetry {
         1 => EmptyRetry::LowerReasoning,
         2 => EmptyRetry::RaiseMaxTokens,
         _ => EmptyRetry::Fail,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Spend tracking
+// ---------------------------------------------------------------------------
+
+/// Per-day spend derived from `GET /v1/billing/ledger`, plus the credit
+/// balance when one could be read.
+///
+/// A failed read is UNKNOWN, never zero: [`SpendReport::known`] is false and
+/// [`SpendReport::spend_unknown`] carries why. Callers must not render an
+/// unknown as `$0`.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct SpendReport {
+    /// Whether the spend figure is known. False when the ledger read failed.
+    pub known: bool,
+    /// Per-day spend in USD, keyed by UTC `YYYY-MM-DD`. Empty when unknown.
+    pub per_day: BTreeMap<String, f64>,
+    /// Total across [`Self::per_day`], in USD. `None` when unknown.
+    pub total: Option<f64>,
+    /// Credit balance in USD when the breakdown read succeeded.
+    pub credit_balance: Option<f64>,
+    /// Why the spend is unknown (`None` when [`Self::known`] is true).
+    pub spend_unknown: Option<String>,
+}
+
+impl SpendReport {
+    /// An unknown-spend report carrying the reason.
+    pub fn unknown(reason: impl Into<String>) -> Self {
+        Self {
+            known: false,
+            per_day: BTreeMap::new(),
+            total: None,
+            credit_balance: None,
+            spend_unknown: Some(reason.into()),
+        }
+    }
+
+    /// Build a known report from parsed ledger rows (negative `cents` are
+    /// debits and count as spend; credits and zero rows do not), optionally
+    /// with the credit balance in USD when the breakdown read succeeded.
+    pub fn from_ledger(rows: &[LedgerRow], credit_balance_cents: Option<i64>) -> Self {
+        let mut per_day: BTreeMap<String, f64> = BTreeMap::new();
+        let mut total = 0.0f64;
+        for (day, cents) in daily_spend(rows) {
+            let usd = cents as f64 / 100.0;
+            *per_day
+                .entry(day.format("%Y-%m-%d").to_string())
+                .or_insert(0.0) += usd;
+            total += usd;
+        }
+        Self {
+            known: true,
+            per_day,
+            total: Some(total),
+            credit_balance: credit_balance_cents.map(|cents| cents as f64 / 100.0),
+            spend_unknown: None,
+        }
+    }
+}
+
+/// Whether a read-only billing/allowance HTTP read should be treated as
+/// UNKNOWN spend rather than zero spend. A 503, a 401 and a
+/// transport/timeout failure all mean "we could not see the balance", which
+/// is never `$0`.
+pub fn is_unreadable_balance(status: Option<u16>, transport_error: bool) -> bool {
+    transport_error || matches!(status, Some(401) | Some(503))
+}
+
+/// Classify a billing read outcome into a known [`SpendReport`] on success
+/// and [`SpendReport::unknown`] on any failure. The credit balance is
+/// best-effort: a failed balance read leaves the ledger-derived spend known
+/// and only `credit_balance` `None`.
+pub fn spend_from_reads(
+    ledger_status: Option<u16>,
+    ledger_body: Option<&str>,
+    ledger_transport_error: bool,
+    credit_balance_cents: Option<i64>,
+) -> SpendReport {
+    if is_unreadable_balance(ledger_status, ledger_transport_error) || ledger_body.is_none() {
+        let reason = match ledger_status {
+            Some(401) => "billing/ledger read refused (HTTP 401)".to_string(),
+            Some(503) => "billing/ledger read unavailable (HTTP 503)".to_string(),
+            Some(other) => format!("billing/ledger read failed (HTTP {other})"),
+            None if ledger_transport_error => "billing/ledger read timed out".to_string(),
+            None => "billing/ledger read returned no body".to_string(),
+        };
+        return SpendReport::unknown(reason);
+    }
+    match ledger_body.and_then(|body| parse_ledger(body).ok()) {
+        Some(rows) => SpendReport::from_ledger(&rows, credit_balance_cents),
+        None => SpendReport::unknown("billing/ledger body was malformed".to_string()),
     }
 }
 
@@ -1032,5 +1229,76 @@ mod tests {
                 .await
                 .expect("second acquire succeeds after drop");
         drop(second);
+    }
+
+    #[test]
+    fn classifies_response_outcomes() {
+        assert_eq!(classify_response(200, "{}"), HanzoOutcome::Success);
+        assert_eq!(classify_response(429, "{}"), HanzoOutcome::RateLimited);
+        assert_eq!(
+            classify_response(503, r#"{"error":{"code":"audit_unavailable"}}"#),
+            HanzoOutcome::Transient
+        );
+        assert_eq!(classify_response(502, "{}"), HanzoOutcome::Transient);
+        assert_eq!(classify_response(524, "{}"), HanzoOutcome::Transient);
+        assert_eq!(classify_response(400, "{}"), HanzoOutcome::Failed);
+        assert_eq!(classify_response(500, "{}"), HanzoOutcome::Transient);
+    }
+
+    #[test]
+    fn served_model_claim_is_never_verified() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(
+            "x-hanzo-served",
+            "mistralai/mistral-large-4-1t-a52b".parse().unwrap(),
+        );
+        let body = serde_json::json!({"model": "mistralai/mistral-large-4-1t-a52b"});
+        let claim = ServedModelClaim::from_response(&headers, &body);
+        assert!(!claim.provider_identity_verified);
+        let ledger = served_model_claim_for_ledger(&headers, &body);
+        assert_eq!(
+            ledger["provider_identity_verified"],
+            serde_json::Value::Bool(false)
+        );
+        assert_eq!(ledger["body_model"], "mistralai/mistral-large-4-1t-a52b");
+        assert_eq!(
+            ledger["header_served"],
+            serde_json::Value::String("mistralai/mistral-large-4-1t-a52b".into())
+        );
+    }
+
+    #[test]
+    fn spend_report_treats_failed_read_as_unknown() {
+        // A 503 balance read is unknown, never zero.
+        let report = spend_from_reads(Some(503), None, false, None);
+        assert!(!report.known);
+        assert!(report.total.is_none());
+        assert!(report.spend_unknown.is_some());
+        // A 401 is unknown too.
+        let report = spend_from_reads(Some(401), None, false, None);
+        assert!(!report.known);
+        // A transport/timeout failure is unknown.
+        let report = spend_from_reads(None, None, true, None);
+        assert!(!report.known);
+        // A good ledger read is known.
+        let body =
+            r#"[{"id":"a","date":"2026-01-02T03:04:05Z","description":"call","cents":-150}]"#;
+        let report = spend_from_reads(Some(200), Some(body), false, None);
+        assert!(report.known);
+        assert_eq!(report.total, Some(1.5));
+    }
+
+    #[test]
+    fn spend_per_day_buckets_by_utc_date() {
+        let body = r#"[
+            {"id":"a","date":"2026-01-02T03:04:05Z","description":"call","cents":-150},
+            {"id":"b","date":"2026-01-02T10:00:00Z","description":"call","cents":-100},
+            {"id":"c","date":"2026-01-03T00:00:00Z","description":"call","cents":-250}
+        ]"#;
+        let rows = parse_ledger(body).unwrap();
+        let report = SpendReport::from_ledger(&rows, None);
+        assert!(report.known);
+        assert_eq!(report.total, Some(5.0));
+        assert_eq!(report.per_day.len(), 2);
     }
 }

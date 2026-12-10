@@ -196,6 +196,20 @@ pub struct Entry {
     /// listing shows its estimate without billing the host for it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub estimated_cost_usd: Option<f64>,
+    /// The served-model CLAIM recorded on every call routed to a provider
+    /// whose identity cannot be verified (Hanzo: its `x-hanzo-served` header
+    /// and body `model` only echo the requested id). Stored as the JSON
+    /// object `{header_served, body_model, provider_identity_verified}`.
+    /// `None` for providers whose served model IS verifiable, and for rows
+    /// written before this field existed (`#[serde(default)]` keeps those
+    /// entries deserializable).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub served_model_claimed: Option<serde_json::Value>,
+    /// `false` on every row whose served model is a CLAIM rather than a
+    /// verification (Hanzo). `true` only when the provider's identity was
+    /// actually verified. `#[serde(default)]` keeps legacy rows parsing.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub provider_identity_verified: bool,
 }
 
 fn one_call() -> u64 {
@@ -945,6 +959,8 @@ impl BillableReservation {
             tags: FinOpsTags::default(),
             billing: None,
             estimated_cost_usd: None,
+            served_model_claimed: None,
+            provider_identity_verified: false,
         }
     }
 
@@ -1580,6 +1596,8 @@ impl Ledger {
             tags: FinOpsTags::default(),
             billing: None,
             estimated_cost_usd: None,
+            served_model_claimed: None,
+            provider_identity_verified: false,
         };
         let json = serde_json::to_vec(&pending)?;
         debug_assert!(json.len() < BILLABLE_RESERVATION_BYTES);
@@ -1791,6 +1809,8 @@ impl Ledger {
                 tags: FinOpsTags::default(),
                 billing: None,
                 estimated_cost_usd: None,
+                served_model_claimed: None,
+                provider_identity_verified: false,
             };
             let json = fit_entry_json(&entry, bytes)?;
             if json.len() + 1 > bytes {
@@ -2630,6 +2650,8 @@ mod tests {
             tags: FinOpsTags::default(),
             billing: None,
             estimated_cost_usd: None,
+            served_model_claimed: None,
+            provider_identity_verified: false,
         }
     }
 
@@ -2852,6 +2874,8 @@ mod tests {
             tags: FinOpsTags::default(),
             billing: None,
             estimated_cost_usd: None,
+            served_model_claimed: None,
+            provider_identity_verified: false,
         };
         led.record(&unknown).unwrap();
         assert!(led.month_to_date_usd_at(now).is_err());
@@ -3287,6 +3311,8 @@ mod tests {
                 tags: FinOpsTags::default(),
                 billing: None,
                 estimated_cost_usd: None,
+                served_model_claimed: None,
+                provider_identity_verified: false,
             };
             let json = serde_json::to_vec(&row).unwrap();
             let mut line = vec![b' '; LEGACY_RESERVATION_BYTES];
@@ -3359,6 +3385,8 @@ mod tests {
                 tags: FinOpsTags::default(),
                 billing: None,
                 estimated_cost_usd: None,
+                served_model_claimed: None,
+                provider_identity_verified: false,
             };
             let json = serde_json::to_vec(&row).unwrap();
             let mut line = vec![b' '; slot];
@@ -3447,6 +3475,8 @@ mod tests {
             tags: FinOpsTags::default(),
             billing: None,
             estimated_cost_usd: None,
+            served_model_claimed: None,
+            provider_identity_verified: false,
         };
         let json = serde_json::to_vec(&pending).unwrap();
         let mut line = vec![b' '; LEGACY_RESERVATION_BYTES];
@@ -3527,6 +3557,8 @@ mod tests {
             tags: FinOpsTags::default(),
             billing: None,
             estimated_cost_usd: None,
+            served_model_claimed: None,
+            provider_identity_verified: false,
         }
     }
 
@@ -4688,6 +4720,8 @@ mod lock_deadline_tests {
             tags: FinOpsTags::default(),
             billing: None,
             estimated_cost_usd: None,
+            served_model_claimed: None,
+            provider_identity_verified: false,
         }
     }
 
