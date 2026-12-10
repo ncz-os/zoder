@@ -709,12 +709,12 @@ fn execute_reap_command(
             freed_bytes: total_freed,
             status: cmd_status.to_string(),
             detail: format!(
-                "Sweep: {} trash, {} dead leases, {} keeps expired, {} finished runs disposed. Free: {:.1}% (target {}%)",
+                "Sweep: {} trash, {} dead leases, {} keeps expired, {} finished runs disposed. Free: {} (target {}%)",
                 report.trash_completed,
                 report.dead_leases_disposed,
                 report.keeps_expired,
                 finished_runs_disposed,
-                current_free_pct as f64,
+                free_pct_label(free_pct_known),
                 target_pct
             ),
         });
@@ -734,7 +734,7 @@ fn execute_reap_command(
         "dead_leases_disposed": report.dead_leases_disposed,
         "keeps_expired": report.keeps_expired,
         "finished_runs_disposed": finished_runs_disposed,
-        "current_free_pct": current_free_pct,
+        "current_free_pct": free_pct_known,
         "target_free_pct": target_pct,
     });
     println!("{}", serde_json::to_string(&result)?);
@@ -753,6 +753,12 @@ fn execute_reap_command(
     let exit_code = exit_code_for_status(cmd_status);
 
     Ok(exit_code)
+}
+
+/// Render a free-space percentage for the recorded detail line; unknown
+/// space reads "unknown", never 0% (which reads as a full disk).
+fn free_pct_label(free_pct: Option<u32>) -> String {
+    free_pct.map_or_else(|| "unknown".to_string(), |pct| format!("{pct}%"))
 }
 
 /// What a reap command does to the `.refuse-new` marker.
@@ -1193,6 +1199,13 @@ mod tests {
             !root.join(".refuse-new").exists(),
             "a replay never re-runs the refuse-new lifecycle"
         );
+    }
+
+    #[test]
+    fn unknown_free_space_is_labelled_unknown_not_zero() {
+        assert_eq!(free_pct_label(None), "unknown");
+        assert_eq!(free_pct_label(Some(0)), "0%");
+        assert_eq!(free_pct_label(Some(37)), "37%");
     }
 
     #[test]
