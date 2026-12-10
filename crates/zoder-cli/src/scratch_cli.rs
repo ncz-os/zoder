@@ -387,14 +387,28 @@ fn render_status(root: &Path, json: bool, out: &mut String) -> Result<()> {
     // carried over so the reported last operation is not lost. A refresh
     // failure falls back to whatever was on disk rather than erroring the
     // read-only status command.
+    //
+    // The refreshed file is written only while no reap command holds the
+    // root lock: a command records its id in the same file, and a status
+    // read that loaded the file before the command finished and saved it
+    // after would erase that id (a retry would then sweep again). While a
+    // command runs the status is still computed and reported, just not
+    // persisted.
+    let reap_lock = zoder_core::scratch_status::try_lock_reap_command(root)?;
     let mut status = if root.join(".status.json").exists() {
         ScratchStatus::load(root)?
     } else {
         ScratchStatus::new(root)?
     };
-    if let Err(e) = status.update(root) {
+    let refreshed = if reap_lock.is_some() {
+        status.update(root)
+    } else {
+        status.refresh(root)
+    };
+    if let Err(e) = refreshed {
         eprintln!("warning: failed to refresh scratch status: {}", e);
     }
+    drop(reap_lock);
 
     if json {
         out.push_str(&serde_json::to_string_pretty(&status)?);
@@ -512,7 +526,7 @@ fn execute_reap_command(
                     "{}",
                     serde_json::to_string(&serde_json::json!({
                         "command_id": cmd_id,
-                        "level": level,
+                        "level": last_cmd.level,
                         "freed_bytes": last_cmd.freed_bytes,
                         "status": last_cmd.status,
                         "already_honored": true,
@@ -1082,6 +1096,72 @@ mod tests {
         assert!(
             status.total_bytes > 0,
             "stats are persisted even with no command id"
+        );
+    }
+
+    #[test]
+    fn status_while_a_reap_command_runs_reports_but_never_rewrites_the_file() {
+        use zoder_core::scratch_status::{lock_reap_command, LastCommand, ScratchStatus};
+
+        let guard = temp_root();
+        let root = guard.path().to_path_buf();
+        let mut status = ScratchStatus::new(&root).unwrap();
+        status.last_command = Some(LastCommand {
+            id: "cmd-recorded".to_string(),
+            at: 1000,
+            level: "emergency".to_string(),
+            freed_bytes: 7,
+            status: "done".to_string(),
+            detail: "seeded".to_string(),
+        });
+        status.save(&root).unwrap();
+        let before = std::fs::read_to_string(root.join(".status.json")).unwrap();
+
+        let held = lock_reap_command(&root).unwrap();
+        let mut out = String::new();
+        render_status(&root, true, &mut out).unwrap();
+        assert!(
+            out.contains("cmd-recorded"),
+            "the report still shows the last command"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join(".status.json")).unwrap(),
+            before,
+            "a status read must not rewrite the file while a command holds the lock"
+        );
+
+        drop(held);
+        let mut out = String::new();
+        render_status(&root, true, &mut out).unwrap();
+        let reloaded = ScratchStatus::load(&root).unwrap();
+        assert_eq!(reloaded.last_command.unwrap().id, "cmd-recorded");
+        assert!(
+            reloaded.total_bytes > 0,
+            "with no command running the refreshed stats are persisted"
+        );
+    }
+
+    #[test]
+    fn a_replay_reports_the_original_level() {
+        use zoder_core::scratch_status::{LastCommand, ScratchStatus};
+
+        let guard = temp_root();
+        let root = guard.path().to_path_buf();
+        let mut status = ScratchStatus::new(&root).unwrap();
+        status.last_command = Some(LastCommand {
+            id: "cmd-lvl".to_string(),
+            at: 1000,
+            level: "emergency".to_string(),
+            freed_bytes: 0,
+            status: "done".to_string(),
+            detail: "seeded".to_string(),
+        });
+        status.save(&root).unwrap();
+        let exit = execute_reap_command(&root, "normal", Some(25), None, Some("cmd-lvl")).unwrap();
+        assert_eq!(exit, 0);
+        assert!(
+            !root.join(".refuse-new").exists(),
+            "a replay never re-runs the refuse-new lifecycle"
         );
     }
 

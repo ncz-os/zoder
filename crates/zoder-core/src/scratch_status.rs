@@ -360,6 +360,14 @@ impl ScratchStatus {
 
     /// Update all statistics and save
     pub fn update(&mut self, root: &Path) -> Result<()> {
+        self.refresh(root)?;
+        self.save(root)
+    }
+
+    /// Recompute the live statistics in memory without writing the status
+    /// file. Callers that do not hold the reap lock use this so they never
+    /// overwrite a `last_command` recorded by a command running beside them.
+    pub fn refresh(&mut self, root: &Path) -> Result<()> {
         self.updated_at = now_unix();
         self.compute_filesystem_stats(root)?;
         self.detect_filesystem(root)?;
@@ -367,7 +375,7 @@ impl ScratchStatus {
         self.calculate_run_bytes(root)?;
         self.calculate_trash_bytes(root)?;
         self.calculate_keep_bytes(root)?;
-        self.save(root)
+        Ok(())
     }
 
     /// Get directory size iteratively to avoid stack overflow and handle symlinks safely
@@ -459,28 +467,11 @@ const REAP_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(900);
 /// never blocks the next one. Waits up to 15 minutes, then fails.
 #[cfg(unix)]
 pub fn lock_reap_command(root: &Path) -> Result<fs::File> {
-    use std::os::unix::io::AsRawFd;
-
-    let lock_path = root.join(".reap-command.lock");
-    let file = fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(&lock_path)
-        .with_context(|| format!("failed to open reap lock {}", lock_path.display()))?;
+    let (file, lock_path) = open_reap_lock(root)?;
     let started = std::time::Instant::now();
     loop {
-        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-        if rc == 0 {
+        if try_flock(&file, &lock_path)? {
             return Ok(file);
-        }
-        let err = std::io::Error::last_os_error();
-        if err.kind() != std::io::ErrorKind::WouldBlock {
-            return Err(anyhow::anyhow!(
-                "failed to lock {}: {}",
-                lock_path.display(),
-                err
-            ));
         }
         if started.elapsed() >= REAP_LOCK_WAIT {
             return Err(anyhow::anyhow!(
@@ -491,6 +482,47 @@ pub fn lock_reap_command(root: &Path) -> Result<fs::File> {
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
+}
+
+/// Take the reap lock only if it is free right now (`None` when a command
+/// holds it). `zoder scratch status` uses this: it persists the refreshed
+/// status only while no command is running, and otherwise just reports.
+#[cfg(unix)]
+pub fn try_lock_reap_command(root: &Path) -> Result<Option<fs::File>> {
+    let (file, lock_path) = open_reap_lock(root)?;
+    Ok(try_flock(&file, &lock_path)?.then_some(file))
+}
+
+#[cfg(unix)]
+fn open_reap_lock(root: &Path) -> Result<(fs::File, PathBuf)> {
+    let lock_path = root.join(".reap-command.lock");
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&lock_path)
+        .with_context(|| format!("failed to open reap lock {}", lock_path.display()))?;
+    Ok((file, lock_path))
+}
+
+/// One non-blocking flock attempt: `Ok(true)` taken, `Ok(false)` held elsewhere.
+#[cfg(unix)]
+fn try_flock(file: &fs::File, lock_path: &Path) -> Result<bool> {
+    use std::os::unix::io::AsRawFd;
+
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if rc == 0 {
+        return Ok(true);
+    }
+    let err = std::io::Error::last_os_error();
+    if err.kind() == std::io::ErrorKind::WouldBlock {
+        return Ok(false);
+    }
+    Err(anyhow::anyhow!(
+        "failed to lock {}: {}",
+        lock_path.display(),
+        err
+    ))
 }
 
 /// Validate that a command ID is safe for use in file paths.
