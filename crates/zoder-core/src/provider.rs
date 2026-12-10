@@ -1199,7 +1199,8 @@ fn header_str(h: &reqwest::header::HeaderMap, k: &str) -> Option<String> {
 
 fn telemetry_from_headers(h: &reqwest::header::HeaderMap) -> CallTelemetry {
     CallTelemetry {
-        served_model: header_str(h, "x-litellm-model-id"),
+        served_model: header_str(h, "x-litellm-model-id")
+            .or_else(|| header_str(h, "x-hanzo-served")),
         response_model: None,
         api_base: header_str(h, "x-litellm-model-api-base"),
         attempted_fallbacks: header_i64(h, "x-litellm-attempted-fallbacks"),
@@ -2696,6 +2697,11 @@ impl OpenAiProvider {
             sink,
             emitted: false,
         });
+        let _permit = if crate::hanzo::is_hanzo_provider(&self.provider_id, &self.base_url) {
+            Some(crate::hanzo::acquire_call_slot().await)
+        } else {
+            None
+        };
         let result = timeout(
             self.request_timeout,
             self.stream_chat_inner(req, tracked.as_mut().map(|s| s as &mut dyn Write)),
@@ -2852,6 +2858,9 @@ impl OpenAiProvider {
                         "Token Plan limit (2056) hit; provider skipped until window reset"
                     );
                 }
+            }
+            if code == 429 && crate::hanzo::is_hanzo_provider(&self.provider_id, &self.base_url) {
+                crate::hanzo::observe_rate_limit_default();
             }
             return Err(ProviderError {
                 message: format!("provider HTTP {status}: {}", redact(&body)),
