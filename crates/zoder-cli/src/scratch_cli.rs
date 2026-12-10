@@ -473,11 +473,13 @@ fn execute_reap_command(
     let report = manager.sweep(false, older_than_secs)?;
 
     // For preemptive and emergency: dispose finished (done/failed) runs older than older_than_s
+    // If older_than_secs is None, use a default threshold (2 hours) for preemptive/emergency
     let mut extra_freed = 0u64;
     let mut finished_runs_disposed = 0u64;
 
-    if (level == "preemptive" || level == "emergency") && older_than_secs.is_some() {
-        let min_age = older_than_secs.unwrap();
+    if level == "preemptive" || level == "emergency" {
+        // Use the provided older_than_secs, or default to 2 hours (7200 seconds)
+        let min_age = older_than_secs.unwrap_or(7200);
         let now_ts = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -618,25 +620,21 @@ fn execute_reap_command(
     });
     println!("{}", serde_json::to_string(&result)?);
 
-    // Determine exit code: 0=done, 3=partial (target not reached), 4=refused
+    // Determine exit code: 0=done, 3=partial (budget or target not reached), 4=refused
     //
-    // The exit code distinguishes between:
-    // - 0 (done): command completed successfully and met its target
-    // - 3 (partial): command ran but did not meet target_free_pct, or budget exhausted
-    // - 4 (refused): system is in emergency state AND free space is still below target
+    // Per protocol:
+    // - 0 (done): command completed and met target_free_pct, or had nothing to do
+    // - 3 (partial): command ran but freed bytes yet target_free_pct not reached
+    // - 4 (refused): invalid level, or the command was rejected before execution
     //
-    // For emergency mode: if we're below target AFTER the sweep, that's "refused" (4)
-    // because the system cannot accept new work. If we freed space but still below
-    // target, that's also "refused" (4) - we tried but the system is still in
-    // emergency state.
-    let exit_code = if level == "emergency" && current_free_pct < target_pct {
-        4 // Refused: emergency mode and free space still below target
-    } else {
-        match cmd_status {
-            "done" => 0,
-            "partial" => 3,
-            _ => 4,
-        }
+    // Emergency mode does NOT change the exit code semantics: if the sweep ran
+    // but failed to reach target, that is "partial" (3), not "refused" (4).
+    // The .refuse-new file (created above) gates NEW scratch dir creation
+    // separately; the exit code reflects command execution outcome.
+    let exit_code = match cmd_status {
+        "done" => 0,
+        "partial" => 3,
+        _ => 4,
     };
 
     Ok(exit_code)
