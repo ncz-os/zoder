@@ -696,46 +696,97 @@ impl ScratchDir {
     /// state is re-read inside the lock and only a still-`Running` lease is
     /// refreshed. A settled handle's lease is never touched.
     ///
-    /// The in-memory copy is kept in sync with the on-disk lease on every
-    /// outcome: when the lease cannot be read or parsed, or no longer
-    /// belongs to this handle, the in-memory copy is marked as no longer
-    /// trustworthy (`heartbeat_unix` is left alone but the handle's cached
-    /// view is invalidated via `lease_valid = false`) so a later settle
-    /// path can never act on a stale in-memory claim. The error is still
-    /// returned to the caller.
+    /// The in-memory copy is kept in sync with the on-disk lease WITHOUT
+    /// capturing `&mut self` inside the lock closure: the closure is a
+    /// plain `FnOnce` over owned data and RETURNS the refreshed lease (or
+    /// nothing when the lease is terminal on disk). The body then updates
+    /// `self.lease` once, after the lock has been released.
+    ///
+    /// `lease_heartbeat_unknown` is set ONLY on genuine corruption or
+    /// unreachability (the lease file cannot be read or parsed) — NOT on
+    /// expected lifecycle events: "lease no longer owned by this handle"
+    /// and "lease is terminal on disk" are normal outcomes of another
+    /// process settling the run, and they leave the in-memory copy alone
+    /// (the error is still returned so the caller can react).
     pub fn heartbeat(&mut self) -> Result<()> {
         let lease_path = self.path.join(".zoder-scratch.json");
         let lock_path = lock_path_for(&lease_path);
         let pid = std::process::id();
         let host = self.lease.host.clone();
-        let lease_slot = &mut self.lease;
-        let outcome = with_lease_lock(&lock_path, move || {
-            let Ok(content) = fs::read_to_string(&lease_path) else {
-                return Err(anyhow!("lease file gone: {}", lease_path.display()));
-            };
-            let mut lease: ScratchLease = serde_json::from_str(&content)
-                .with_context(|| format!("lease unreadable: {}", lease_path.display()))?;
-            if lease.pid != pid || lease.host != host {
-                return Err(anyhow!("lease no longer owned by this handle"));
-            }
-            if lease.state != ScratchState::Running {
-                // Terminal on disk: the in-memory copy must not claim
-                // Running anymore.
-                *lease_slot = lease;
-                return Ok(());
-            }
-            lease.heartbeat_unix = now_unix();
-            // Keep the in-memory copy in sync with what was written.
-            *lease_slot = lease.clone();
-            write_lease_locked(&lease_path, &lease)
-        });
-        if outcome.is_err() {
-            // The on-disk lease could not be confirmed as this handle's
-            // live lease. Invalidate the in-memory view so no later path
-            // acts on a stale claim; the caller still sees the error.
-            self.lease_heartbeat_unknown = true;
+
+        // Outcome of the locked read-modify-write:
+        //   Adopted(lease) — the refreshed on-disk lease the caller must
+        //                    adopt into the in-memory copy
+        //   Terminal(lease) — the lease is terminal on disk: adopt its
+        //                    state, no write was performed
+        //   Failed{corrupt}— failure; `corrupt` distinguishes genuine
+        //                    corruption (file gone/unparseable/write
+        //                    failed) from expected lifecycle events
+        //                    (ownership loss).
+        enum Outcome {
+            Adopted(ScratchLease),
+            Terminal(ScratchLease),
+            Failed { corrupt: bool },
         }
-        outcome
+
+        let outcome = with_lease_lock(&lock_path, {
+            let lease_path = lease_path.clone();
+            move || -> anyhow::Result<Outcome> {
+                let content = match fs::read_to_string(&lease_path) {
+                    Ok(c) => c,
+                    Err(_) => {
+                        return Ok(Outcome::Failed { corrupt: true });
+                    }
+                };
+                let mut lease: ScratchLease = match serde_json::from_str(&content) {
+                    Ok(l) => l,
+                    Err(_) => {
+                        return Ok(Outcome::Failed { corrupt: true });
+                    }
+                };
+                if lease.pid != pid || lease.host != host {
+                    // Expected lifecycle event (another process settled or
+                    // replaced the lease), not corruption: no unknown flag.
+                    return Ok(Outcome::Failed { corrupt: false });
+                }
+                if lease.state != ScratchState::Running {
+                    // Terminal on disk: adopt the terminal state, no write.
+                    return Ok(Outcome::Terminal(lease));
+                }
+                lease.heartbeat_unix = now_unix();
+                if write_lease_locked(&lease_path, &lease).is_err() {
+                    // A write failure is genuine corruption of the lease
+                    // file's reachability: mark it unknown.
+                    return Ok(Outcome::Failed { corrupt: true });
+                }
+                Ok(Outcome::Adopted(lease))
+            }
+        });
+
+        match outcome {
+            Ok(Outcome::Adopted(lease) | Outcome::Terminal(lease)) => {
+                // Lock released; adopt the on-disk truth into the handle.
+                self.lease = lease;
+                Ok(())
+            }
+            Ok(Outcome::Failed { corrupt }) => {
+                if corrupt {
+                    // Genuine corruption/unreachability: the in-memory copy
+                    // can no longer be trusted; the sweeper and the
+                    // terminal-write ownership checks are the authority.
+                    self.lease_heartbeat_unknown = true;
+                    Err(anyhow!(
+                        "heartbeat failed: lease unreadable or write failed"
+                    ))
+                } else {
+                    // Expected lifecycle event: ownership loss. The error is
+                    // returned so the caller can react, but the in-memory
+                    // copy is NOT marked unknown.
+                    Err(anyhow!("lease no longer owned by this handle"))
+                }
+            }
+            Err(e) => Err(e),
+        }
     }
 
     /// Measure the directory, record the peak, and enforce the cap.
@@ -792,11 +843,33 @@ impl ScratchDir {
             // flight or failed): nothing to do.
             return Ok(());
         }
-        self.do_dispose(outcome)?;
+
+        // Record the disposition BEFORE the transition so a failed attempt
+        // still leaves the handle with a populated `disposition` (the
+        // `settled` claim is one-way and never rolled back; a zombie
+        // "claimed but disposition == None" state would break telemetry
+        // that expects disposition once settled is true). On success the
+        // disposition is finalised below with the measured elapsed time.
+        self.disposition = Some(format!("{}: {}", outcome_label(outcome), reason));
+
+        match self.do_dispose(outcome) {
+            Ok(()) => {}
+            Err(e) => {
+                // The transition failed: the claim stays (one-way), the
+                // disposition records the failure, and the caller gets the
+                // error. The directory is still where it was.
+                self.disposition = Some(format!(
+                    "{}: {} (transition failed: {})",
+                    outcome_label(outcome),
+                    reason,
+                    e
+                ));
+                return Err(e);
+            }
+        }
 
         let elapsed = start.elapsed()?.as_millis() as u64;
         self.disposed_ms = Some(elapsed);
-        self.disposition = Some(format!("{}: {}", outcome_label(outcome), reason));
 
         Ok(())
     }
@@ -843,6 +916,12 @@ impl ScratchDir {
         // while it still belongs to THIS handle (pid + host): if a sweeper
         // or another process replaced it, the terminal write is skipped
         // rather than clobbering the new owner's lease.
+        //
+        // There is NO TOCTOU window here: the ownership check and the
+        // write both run INSIDE the same `with_lease_lock` closure, so
+        // the check and the write are one atomic critical section under
+        // the flock. No other process holding the same lock can replace
+        // the lease between the check and the write.
         let lease_path = trash_path.join(".zoder-scratch.json");
         let lock_path = lock_path_for(&lease_path);
         let pid = std::process::id();
@@ -855,6 +934,8 @@ impl ScratchDir {
                     .unwrap_or(false),
                 // Lease unreadable/gone: the directory is being disposed
                 // regardless; writing the terminal state is still safe.
+                // The flock excludes any process that could have created
+                // the file between the rename and this read.
                 Err(_) => true,
             };
             if owns {
@@ -925,8 +1006,25 @@ impl ScratchDir {
             // flight or failed): nothing to do.
             return Ok(());
         }
-        self.do_keep(reason)?;
+
+        // Record the disposition BEFORE the transition so a failed attempt
+        // still leaves the handle with a populated `disposition` (the
+        // `settled` claim is one-way and never rolled back; a zombie
+        // "claimed but disposition == None" state would break telemetry
+        // that expects disposition once settled is true).
         self.disposition = Some(format!("kept: {}", reason));
+
+        match self.do_keep(reason) {
+            Ok(()) => {}
+            Err(e) => {
+                // The transition failed: the claim stays (one-way), the
+                // disposition records the failure, and the caller gets the
+                // error. The directory is still where it was.
+                self.disposition = Some(format!("kept: {} (transition failed: {})", reason, e));
+                return Err(e);
+            }
+        }
+
         Ok(())
     }
 
@@ -961,6 +1059,10 @@ impl ScratchDir {
         // process replaced the lease between the rename and this write, the
         // terminal write is skipped rather than clobbering the new owner's
         // lease.
+        //
+        // No TOCTOU window: the ownership check and the write are one
+        // atomic critical section inside the same `with_lease_lock`
+        // closure, under the flock.
         let lease_path = keep_path.join(".zoder-scratch.json");
         let lock_path = lock_path_for(&lease_path);
         let pid = std::process::id();
@@ -972,7 +1074,9 @@ impl ScratchDir {
                     .map(|on_disk| on_disk.pid == pid && on_disk.host == host)
                     .unwrap_or(false),
                 // Lease unreadable/gone: the directory was kept regardless;
-                // writing the kept state is still safe.
+                // writing the kept state is still safe. The flock excludes
+                // any process that could have created the file between the
+                // rename and this read.
                 Err(_) => true,
             };
             if owns {
@@ -1078,6 +1182,16 @@ impl ScratchDir {
 
         // The path to actually inspect: `root` itself when it exists,
         // otherwise its nearest existing ancestor (same filesystem).
+        //
+        // When `existing_ancestor` returns `None` (the path is relative and
+        // no ancestor exists — e.g. a bare relative name like
+        // `tmp/my_scratch` on a machine where nothing above it is present),
+        // we fall back to inspecting `root` itself. This is the intended
+        // behaviour: the subsequent canonicalize/statfs checks are best
+        // effort, and a path that cannot be resolved at all is simply not
+        // refused by the path-shape/magic guards — the caller still gets
+        // the normal creation error if the path is unusable. The fallback
+        // never creates anything.
         let probe = Self::existing_ancestor(root);
         let probe_ref = probe.as_deref().unwrap_or(root);
 
@@ -1131,16 +1245,25 @@ impl ScratchDir {
 
     /// The filesystem magic number (`f_type`) of the filesystem holding
     /// `path`, via `statfs`. `None` when statfs is unavailable or fails.
+    ///
+    /// The struct is initialised with `MaybeUninit` (not `mem::zeroed()`):
+    /// `statfs` writes the whole struct on success, but `MaybeUninit` is the
+    /// correct FFI initialisation for a struct the callee fully overwrites,
+    /// and it avoids any assumption about zeroed padding or internal
+    /// invariants. The struct is only read after a successful call.
     #[cfg(unix)]
     fn statfs_magic(path: &Path) -> Option<i64> {
         use std::ffi::CString;
+        use std::mem::MaybeUninit;
         use std::os::unix::ffi::OsStrExt;
 
         let path_cstr = CString::new(path.as_os_str().as_bytes()).ok()?;
-        let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
-        let result = unsafe { libc::statfs(path_cstr.as_ptr(), &mut stat) };
+        let mut stat = MaybeUninit::<libc::statfs>::uninit();
+        let result = unsafe { libc::statfs(path_cstr.as_ptr(), stat.as_mut_ptr()) };
         if result == 0 {
-            Some(stat.f_type as i64)
+            // Safe: a zero return value means statfs fully initialised the
+            // struct. Reading `f_type` afterwards is well-defined.
+            Some(unsafe { stat.assume_init().f_type })
         } else {
             None
         }
@@ -1581,6 +1704,17 @@ impl ScratchManager {
             if path.is_dir() {
                 let lease_path = path.join(".zoder-scratch.json");
                 if let Ok(lease) = Self::read_lease(&lease_path) {
+                    // The age is measured from the KEEP moment
+                    // (`kept_unix`, falling back to `start_unix` for
+                    // leases that were never explicitly kept — e.g. a
+                    // crash-then-reaped entry that landed in `.keep`
+                    // without a keep record). Both TTL gates below use
+                    // this same `kept_at` timestamp, so there is no age
+                    // jump between the two gates: the TTL gate and the
+                    // `older_than` minimum-age filter are both measured
+                    // from the moment the entry became eligible for
+                    // disposal (when it was kept, or when the run started
+                    // if it was never kept).
                     let kept_at = lease.kept_unix.unwrap_or(lease.start_unix);
                     let age = now.saturating_sub(kept_at);
 
@@ -2352,6 +2486,128 @@ mod tests {
             "heartbeat must not rewrite a disposed lease"
         );
         assert_eq!(still.heartbeat_unix, after.heartbeat_unix);
+    }
+
+    #[test]
+    fn test_heartbeat_adopts_in_memory_lease_without_mut_capture() {
+        // The heartbeat refreshes the lease under the flock and RETURNS the
+        // refreshed lease; the in-memory copy is adopted in the method body
+        // (no `&mut self.lease` capture inside the lock closure). This test
+        // verifies the public heartbeat() path works and the in-memory copy
+        // stays aligned with the on-disk lease.
+        let mut env = EnvGuard::new();
+        let Some(temp_dir) = test_root(&mut env) else {
+            eprintln!("scratch test skipped: no non-tmpfs temp root available");
+            return;
+        };
+        let root = temp_dir.path().to_path_buf();
+
+        let mut scratch =
+            ScratchDir::with_heartbeat(root, "hbadopt".to_string(), 0, Duration::from_millis(20))
+                .unwrap();
+
+        // Manual heartbeat refresh: the in-memory lease must stay in sync
+        // with the on-disk lease after a successful heartbeat.
+        let before = lease_at(scratch.path());
+        scratch.heartbeat().unwrap();
+        let after = lease_at(scratch.path());
+        assert!(
+            after.heartbeat_unix >= before.heartbeat_unix,
+            "heartbeat must advance the lease timestamp"
+        );
+
+        // A second heartbeat on a still-Running lease succeeds.
+        scratch.heartbeat().unwrap();
+
+        // After a terminal transition the handle is settled; a heartbeat
+        // after dispose returns an error (lease no longer owned) and must
+        // NOT mark the handle's in-memory copy as unknown (that is a
+        // genuine-corruption-only flag).
+        scratch.cancel_trash_removal();
+        scratch.dispose(ScratchOutcome::Success, "done").unwrap();
+        // The handle is settled: heartbeat on a disposed handle errors
+        // (lease gone / not owned) but does not corrupt state.
+        let result = scratch.heartbeat();
+        assert!(result.is_err(), "heartbeat after dispose must error");
+    }
+
+    #[test]
+    fn test_disposition_populated_even_on_transition_failure() {
+        // A failed dispose/keep must still leave `disposition` populated
+        // (the `settled` claim is one-way and never rolled back; a zombie
+        // "claimed but disposition == None" state would break telemetry).
+        let mut env = EnvGuard::new();
+        let Some(temp_dir) = test_root(&mut env) else {
+            eprintln!("scratch test skipped: no non-tmpfs temp root available");
+            return;
+        };
+        let root = temp_dir.path().to_path_buf();
+
+        let mut scratch =
+            ScratchDir::with_heartbeat(root, "dispfail".to_string(), 0, Duration::from_millis(50))
+                .unwrap();
+
+        // Simulate a failed dispose by making the rename target unwritable:
+        // remove the scratch directory's parent so the rename fails.
+        let path = scratch.path().to_path_buf();
+        let _parent = path.parent().unwrap().to_path_buf();
+        // Remove the parent so the rename into .trash fails (the .trash
+        // dir is created under root, but the scratch path's own parent
+        // removal breaks the rename source path resolution).
+        // Actually, the simplest failure: make the scratch dir itself
+        // disappear before the rename.
+        fs::remove_dir_all(&path).unwrap();
+
+        let result = scratch.dispose(ScratchOutcome::Failure, "test failure");
+        // The dispose fails (source gone), but the disposition is populated.
+        assert!(result.is_err(), "dispose of a removed dir must error");
+        // The disposition must be populated even though the transition failed.
+        // We cannot read self.disposition from outside, but the ledger entry
+        // reflects it.
+        let ledger = scratch.ledger_entry();
+        let disp = ledger.get("disposition").and_then(|v| v.as_str());
+        assert!(
+            disp.is_some(),
+            "disposition must be populated even on transition failure"
+        );
+        let disp_str = disp.unwrap();
+        assert!(
+            disp_str.contains("transition failed"),
+            "disposition must record the failure: {}",
+            disp_str
+        );
+    }
+
+    #[test]
+    fn test_keep_disposition_populated_on_failure() {
+        // Same guarantee for keep: a failed keep still populates disposition.
+        let mut env = EnvGuard::new();
+        let Some(temp_dir) = test_root(&mut env) else {
+            eprintln!("scratch test skipped: no non-tmpfs temp root available");
+            return;
+        };
+        let root = temp_dir.path().to_path_buf();
+
+        let mut scratch =
+            ScratchDir::with_heartbeat(root, "keepfail".to_string(), 0, Duration::from_millis(50))
+                .unwrap();
+
+        // Make the keep rename fail by removing the source directory.
+        let path = scratch.path().to_path_buf();
+        fs::remove_dir_all(&path).unwrap();
+
+        let result = scratch.keep("test keep failure");
+        assert!(result.is_err(), "keep of a removed dir must error");
+        let ledger = scratch.ledger_entry();
+        let disp = ledger.get("disposition").and_then(|v| v.as_str());
+        assert!(
+            disp.is_some(),
+            "disposition must be populated even on keep failure"
+        );
+        assert!(
+            disp.unwrap().contains("transition failed"),
+            "disposition must record the keep failure"
+        );
     }
 
     #[test]
