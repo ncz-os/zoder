@@ -2603,6 +2603,7 @@ impl RoutingContext {
         // chain falls through to the next configured route instead of
         // retrying into the wall.
         let ledger_choice = filter_token_plan_exhausted(cfg, model_id, ledger_choice, now);
+        let ledger_choice = filter_hanzo_exhausted(cfg, model_id, ledger_choice, now);
         let Some(store) = store else {
             return ledger_choice;
         };
@@ -2793,6 +2794,76 @@ fn filter_token_plan_exhausted<'a>(
             );
             Some(choice)
         }
+    }
+}
+
+/// Pick the next provider that serves `model_id` when `choice` is a Hanzo
+/// provider whose allowance is spent.
+///
+/// Candidates are every provider serving the model prefix, longest prefix
+/// first (the same ordering as `filter_token_plan_exhausted`). A candidate is
+/// skipped when it is itself an exhausted Hanzo provider. Returns `None` when
+/// `choice` is fine or when no usable sibling exists.
+fn hanzo_sibling_fallthrough<'a>(
+    providers: &'a [Provider],
+    model_id: &str,
+    choice: &Provider,
+    state: &zoder_core::hanzo::HanzoState,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Option<&'a Provider> {
+    if !zoder_core::hanzo::provider_is_exhausted(choice, state, now) {
+        return None;
+    }
+    let prefix_len = |provider: &Provider| -> usize {
+        provider
+            .serves
+            .iter()
+            .filter(|prefix| !prefix.is_empty() && model_id.starts_with(prefix.as_str()))
+            .map(String::len)
+            .max()
+            .unwrap_or(0)
+    };
+    let mut matching: Vec<&Provider> = providers
+        .iter()
+        .filter(|provider| prefix_len(provider) > 0)
+        .collect();
+    matching.sort_by_key(|provider| std::cmp::Reverse(prefix_len(provider)));
+    matching
+        .into_iter()
+        .find(|provider| !zoder_core::hanzo::provider_is_exhausted(provider, state, now))
+}
+
+/// Skip a Hanzo provider whose allowance is spent, per the persisted
+/// `~/.zoder/hanzo-quota.json` state, so routing falls through to the next
+/// configured provider before any HTTP call. A non-Hanzo choice, a healthy
+/// Hanzo choice, or a spent Hanzo choice with no sibling is returned
+/// unchanged (the provider layer then surfaces the real 429).
+fn filter_hanzo_exhausted<'a>(
+    cfg: &'a Config,
+    model_id: &str,
+    choice: Option<&'a Provider>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Option<&'a Provider> {
+    let choice = choice?;
+    if !zoder_core::hanzo::is_hanzo_provider(&choice.id, &choice.base_url) {
+        return Some(choice);
+    }
+    let Some(path) = zoder_core::hanzo::default_state_path() else {
+        return Some(choice);
+    };
+    let state = zoder_core::hanzo::load_state(&path);
+    match hanzo_sibling_fallthrough(&cfg.providers, model_id, choice, &state, now) {
+        Some(next) => {
+            crate::oplog!(
+                "zoder",
+                "[zoder] skipping Hanzo provider '{}' (allowance spent, see \
+                     `zoder quota hanzo`); falling through to '{}'",
+                choice.id,
+                next.id
+            );
+            Some(next)
+        }
+        None => Some(choice),
     }
 }
 
@@ -29087,5 +29158,114 @@ mod quota_provider_selection_tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("`minimax` and `hanzo`"), "{err}");
+    }
+}
+
+#[cfg(test)]
+mod hanzo_fallthrough_tests {
+    use super::*;
+    use zoder_core::hanzo::HanzoState;
+
+    fn mk_provider(id: &str, base_url: &str, serves: &[&str]) -> Provider {
+        Provider {
+            model_aliases: Vec::new(),
+            id: id.into(),
+            engine_provider_ref: None,
+            base_url: base_url.into(),
+            kind: "openai-chat".into(),
+            auth: zoder_core::Auth::None,
+            paid: false,
+            billing: BillingMode::Free,
+            subscription: None,
+            serves: serves.iter().map(|s| s.to_string()).collect(),
+            azure_api_version: None,
+            max_context_tokens: None,
+            overload_backoff_min_s: None,
+            first_token_timeout_s: None,
+            stream: None,
+            rate_limit_group: None,
+            max_concurrent: None,
+            max_requests_per_minute: None,
+        }
+    }
+
+    fn spent(now: chrono::DateTime<chrono::Utc>) -> HanzoState {
+        let mut state = HanzoState::default();
+        state.record_rate_limit(now);
+        state
+    }
+
+    #[test]
+    fn spent_hanzo_falls_through_to_next_provider_serving_the_prefix() {
+        let now = chrono::Utc::now();
+        let providers = vec![
+            mk_provider("hanzo", "https://api.hanzo.ai/v1", &["zen-"]),
+            mk_provider("other", "https://gw.example/v1", &["zen-"]),
+        ];
+        let next =
+            hanzo_sibling_fallthrough(&providers, "zen-coder", &providers[0], &spent(now), now);
+        assert_eq!(next.map(|p| p.id.as_str()), Some("other"));
+    }
+
+    #[test]
+    fn healthy_hanzo_is_not_replaced() {
+        let now = chrono::Utc::now();
+        let providers = vec![
+            mk_provider("hanzo", "https://api.hanzo.ai/v1", &["zen-"]),
+            mk_provider("other", "https://gw.example/v1", &["zen-"]),
+        ];
+        let state = HanzoState::default();
+        assert!(
+            hanzo_sibling_fallthrough(&providers, "zen-coder", &providers[0], &state, now)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn spent_hanzo_without_a_sibling_stays_put() {
+        let now = chrono::Utc::now();
+        let providers = vec![
+            mk_provider("hanzo", "https://api.hanzo.ai/v1", &["zen-"]),
+            mk_provider("elsewhere", "https://gw.example/v1", &["gpt-"]),
+        ];
+        assert!(hanzo_sibling_fallthrough(
+            &providers,
+            "zen-coder",
+            &providers[0],
+            &spent(now),
+            now
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn a_second_spent_hanzo_provider_is_skipped_and_longest_prefix_wins() {
+        let now = chrono::Utc::now();
+        let providers = vec![
+            mk_provider("hanzo", "https://api.hanzo.ai/v1", &["zen-"]),
+            mk_provider("hanzo-backup", "https://api.hanzo.ai/v1", &["zen-coder"]),
+            mk_provider("broad", "https://gw.example/v1", &["zen"]),
+            mk_provider("exact", "https://gw2.example/v1", &["zen-coder"]),
+        ];
+        let next =
+            hanzo_sibling_fallthrough(&providers, "zen-coder", &providers[0], &spent(now), now);
+        assert_eq!(next.map(|p| p.id.as_str()), Some("exact"));
+    }
+
+    #[test]
+    fn non_hanzo_choice_is_never_redirected() {
+        let now = chrono::Utc::now();
+        let providers = vec![
+            mk_provider("plain", "https://gw.example/v1", &["zen-"]),
+            mk_provider("other", "https://gw2.example/v1", &["zen-"]),
+        ];
+        assert!(hanzo_sibling_fallthrough(
+            &providers,
+            "zen-coder",
+            &providers[0],
+            &spent(now),
+            now
+        )
+        .is_none());
     }
 }

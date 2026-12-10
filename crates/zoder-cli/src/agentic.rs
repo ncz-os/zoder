@@ -2991,7 +2991,7 @@ async fn dispatch_reviewer_for_model(
             None => msg,
         });
     }
-    let ledger_entry = Entry {
+    let mut ledger_entry = Entry {
         ts_utc: Utc::now(),
         provider: provider_cfg.id.clone(),
         model: model.to_string(),
@@ -3006,6 +3006,16 @@ async fn dispatch_reviewer_for_model(
         billing: Some(posture.as_str().to_string()),
         estimated_cost_usd: None,
     };
+    if zoder_core::hanzo::is_hanzo_provider(&provider_cfg.id, &provider_cfg.base_url) {
+        // Hanzo may serve a different model than the one requested. Record
+        // what the gateway says it served, and mark that claim unverified.
+        ledger_entry.tags.served_model_claimed = res
+            .telemetry
+            .served_model
+            .clone()
+            .or_else(|| res.telemetry.response_model.clone());
+        ledger_entry.tags.provider_identity_verified = Some(false);
+    }
     let health = crate::config_cache::health_store(&eng.cfg.health_path);
     // The reservation's reconcile is a flock + write + fsync: keep it off the
     // dispatch task (D5.9) and hand the updated store back.
