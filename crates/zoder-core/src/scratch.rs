@@ -620,6 +620,9 @@ pub struct ScratchDir {
     /// deterministically; production leaves it set (the remover always
     /// finishes).
     trash_stop: Option<Arc<AtomicBool>>,
+    /// Optional workspace-level lease published at the job workspace root
+    /// (task #2: write `.zoder-scratch.json` at `<job workspace>/.scratch`).
+    workspace_lease: Option<JobWorkspaceLease>,
 }
 
 impl ScratchDir {
@@ -656,6 +659,13 @@ impl ScratchDir {
         heartbeat_interval: Duration,
         backend_preference: BackendPreference,
     ) -> Result<Self> {
+        // Detect hive job workspace and create workspace-level lease (task #2)
+        let workspace_lease = if let Some(job_root) = Self::detect_hive_job_workspace() {
+            JobWorkspaceLease::create(&job_root)?
+        } else {
+            None
+        };
+
         let id = uuid::Uuid::new_v4()
             .to_string()
             .replace("-", "")
@@ -738,6 +748,7 @@ impl ScratchDir {
             heartbeat_signal: HeartbeatSignal::new(),
             heartbeat_task: None,
             trash_stop: None,
+            workspace_lease,
         };
 
         // Install the safety guards (heartbeat thread). A spawn failure is
@@ -1730,14 +1741,41 @@ impl ScratchManager {
     /// Returns `None` when either condition is not met (a standalone run,
     /// or a job id whose cwd is not that job's workspace).
     pub fn hive_job_scratch_root() -> Option<PathBuf> {
-        let job_id = std::env::var("HIVE_JOB_ID")
-            .ok()
-            .or_else(|| std::env::var("ZODER_JOB_ID").ok())
-            .filter(|s| !s.is_empty())?;
+        // Only use HIVE_JOB_ID, not ZODER_JOB_ID (reviewer: ZODER_JOB_ID may be set for other purposes)
+        let job_id = std::env::var("HIVE_JOB_ID").ok().filter(|s| !s.is_empty())?;
         let cwd = std::env::current_dir().ok()?;
-        let workspace = dirs::home_dir()?.join("hive-workspaces").join(&job_id);
+        
+        // Respect custom workspace root env var (reviewer requirement)
+        let workspace_root = std::env::var("HIVE_WORKSPACE_ROOT")
+            .ok()
+            .or_else(|| std::env::var("ZODER_WORKSPACE_ROOT").ok())
+            .map(|s| PathBuf::from(s))
+            .unwrap_or_else(|| dirs::home_dir()?.join("hive-workspaces"));
+        
+        let workspace = workspace_root.join(&job_id);
         if cwd.starts_with(&workspace) {
             Some(workspace.join(".scratch"))
+        } else {
+            None
+        }
+    }
+
+    /// Detect if we're running inside a hive job workspace and return the
+    /// workspace root (not the scratch root). Used to create the workspace-level
+    /// lease at `<workspace>/.zoder-scratch.json`.
+    fn detect_hive_job_workspace() -> Option<PathBuf> {
+        let job_id = std::env::var("HIVE_JOB_ID").ok().filter(|s| !s.is_empty())?;
+        let cwd = std::env::current_dir().ok()?;
+        
+        let workspace_root = std::env::var("HIVE_WORKSPACE_ROOT")
+            .ok()
+            .or_else(|| std::env::var("ZODER_WORKSPACE_ROOT").ok())
+            .map(|s| PathBuf::from(s))
+            .unwrap_or_else(|| dirs::home_dir()?.join("hive-workspaces"));
+        
+        let workspace = workspace_root.join(&job_id);
+        if cwd.starts_with(&workspace) {
+            Some(workspace)
         } else {
             None
         }
