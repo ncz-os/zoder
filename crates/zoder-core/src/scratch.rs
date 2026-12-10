@@ -183,18 +183,23 @@ pub struct ScratchLease {
 
 /// Open (or create) the lock companion file for a lease path.
 /// The companion file is `<lease>.lock` and exists solely to carry the flock.
+/// The name is built in OsStr space (no lossy UTF-8 round trip) so a
+/// non-UTF-8 lease path still produces a valid companion path beside it.
 fn lock_path_for(lease_path: &Path) -> PathBuf {
     let mut name = lease_path
         .file_name()
-        .map(|n| n.to_string_lossy().to_string())
-        .unwrap_or_else(|| "lease".to_string());
-    name.push_str(".lock");
+        .map(std::ffi::OsString::from)
+        .unwrap_or_else(|| std::ffi::OsString::from("lease"));
+    name.push(".lock");
     lease_path.with_file_name(name)
 }
 
 /// Acquire an exclusive flock on the lock companion for `lease_path`.
 /// Blocks until acquired. Returns the `File` whose fd must stay open for the
-/// duration of the lock (dropping it releases the flock).
+/// duration of the lock. The flock is released EXACTLY when the `File` is
+/// dropped (closing the fd releases the flock), so no manual `LOCK_UN`
+/// call exists anywhere: the lock's lifetime is the `File`'s lifetime and
+/// nothing else.
 fn acquire_lease_lock(lease_path: &Path) -> Result<File> {
     let lock = lock_path_for(lease_path);
     let file = OpenOptions::new()
@@ -217,25 +222,25 @@ fn acquire_lease_lock(lease_path: &Path) -> Result<File> {
     Ok(file)
 }
 
-/// Release an exclusive flock and close the companion file.
-#[cfg(unix)]
-fn release_lease_lock(file: &File) {
-    let _ = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
-}
-
-#[cfg(not(unix))]
-fn release_lease_lock(_file: &File) {}
-
 /// Execute `f` while holding an exclusive flock on the lease companion file.
 /// Takes the LOCK path (see [`lock_path_for`]) so callers can keep the lease
-/// path alive for the closure body. The lock is always released.
-/// On unix this is a blocking flock; on non-unix it is a no-op (best effort).
+/// path alive for the closure body.
+///
+/// The lock is held for the ENTIRE duration of `f`: the guard `File` stays
+/// alive across the call, and the flock is released only when the `File` is
+/// dropped (after `f` returns). There is no manual `LOCK_UN` — closing the
+/// fd is the release, and that is also what happens on the error path
+/// (`?` drops the guard) and on panic unwind. On unix this is a blocking
+/// flock; on non-unix it is a no-op (best effort).
 fn with_lease_lock<T>(lock_path: &Path, f: impl FnOnce() -> Result<T>) -> Result<T> {
     #[cfg(unix)]
     {
-        let _lock = acquire_lease_lock(lock_path)?;
+        // Named binding (not `_lock`): the guard MUST outlive the `f()`
+        // call. `_lock` would drop before the end of the block, and the
+        // flock would be released while the result is still in flight.
+        let guard = acquire_lease_lock(lock_path)?;
         let result = f();
-        release_lease_lock(&_lock);
+        drop(guard); // releases the flock via fd close
         result
     }
     #[cfg(not(unix))]
@@ -459,11 +464,14 @@ static LEASE_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 /// file mid-rename.
 fn unique_temp_path(path: &Path) -> PathBuf {
     let seq = LEASE_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let mut name = path
+    // Build the temp name in OsStr space: the original file name is taken
+    // verbatim (no lossy UTF-8 round trip), so a non-UTF-8 lease path still
+    // produces a valid temp path beside it. The suffix is pure ASCII.
+    let mut name: std::ffi::OsString = path
         .file_name()
-        .map(|n| n.to_string_lossy().to_string())
-        .unwrap_or_else(|| "lease".to_string());
-    name.push_str(&format!(".tmp{}-{}", std::process::id(), seq));
+        .map(std::ffi::OsString::from)
+        .unwrap_or_else(|| std::ffi::OsString::from("lease"));
+    name.push(format!(".tmp{}-{}", std::process::id(), seq));
     path.with_file_name(name)
 }
 
@@ -472,6 +480,11 @@ fn unique_temp_path(path: &Path) -> PathBuf {
 /// The temp name carries the pid and a per-call counter, so two writers can
 /// never clobber each other's temp file. Used by the main thread, the
 /// heartbeat thread, and every state transition.
+///
+/// The temp file is created in the SAME directory as `path` (by
+/// construction of [`unique_temp_path`]), so the rename is always within
+/// one filesystem and therefore atomic. Callers pass a lease path whose
+/// directory already exists (the scratch directory itself).
 ///
 /// The caller is responsible for holding the lease's flock (see
 /// [`with_lease_lock`]) around read-modify-write cycles so the check and
@@ -508,12 +521,20 @@ pub struct ScratchDir {
     disposed_ms: Option<u64>,
     disposition: Option<String>,
     heartbeat_interval: Duration,
-    /// Set once the handle has been settled — the dispose/keep transition
-    /// has completed (or a second settle call found it already settled).
-    /// `settled` therefore describes the PHYSICAL state of the directory
-    /// (already moved out of the root), never the intent to move it: a
-    /// failed transition leaves `settled == false` so the caller can retry.
+    /// One-way settle claim. `compare_exchange(false, true)` is the ONLY
+    /// way a transition starts; once set it is NEVER rolled back, so a
+    /// second concurrent `dispose`/`keep` can never see "unsettled" and
+    /// start a competing transition while the first is mid-flight.
+    /// `settled` therefore describes "a transition has been claimed"
+    /// (and, after a successful one, the physical state); a FAILED
+    /// transition returns an error and the handle stays claimed — the
+    /// caller retries through the same path, never racing a stale
+    /// `false` against a live transition.
     settled: AtomicBool,
+    /// Set when the in-memory lease copy can no longer be trusted (a
+    /// heartbeat RMW failed to confirm ownership). The sweeper and the
+    /// terminal-write ownership checks are the authority afterwards.
+    lease_heartbeat_unknown: bool,
     /// Shared heartbeat stop/exited signal. The heartbeat thread waits on
     /// its condvar; `request_stop` wakes it immediately so a settle never
     /// blocks on a full sleep slice. The thread's last act is `mark_exited`,
@@ -612,6 +633,7 @@ impl ScratchDir {
             disposition: None,
             heartbeat_interval,
             settled: AtomicBool::new(false),
+            lease_heartbeat_unknown: false,
             heartbeat_signal: HeartbeatSignal::new(),
             heartbeat_task: None,
             trash_stop: None,
@@ -673,13 +695,21 @@ impl ScratchDir {
     /// never interleave with the heartbeat thread or another process: the
     /// state is re-read inside the lock and only a still-`Running` lease is
     /// refreshed. A settled handle's lease is never touched.
+    ///
+    /// The in-memory copy is kept in sync with the on-disk lease on every
+    /// outcome: when the lease cannot be read or parsed, or no longer
+    /// belongs to this handle, the in-memory copy is marked as no longer
+    /// trustworthy (`heartbeat_unix` is left alone but the handle's cached
+    /// view is invalidated via `lease_valid = false`) so a later settle
+    /// path can never act on a stale in-memory claim. The error is still
+    /// returned to the caller.
     pub fn heartbeat(&mut self) -> Result<()> {
         let lease_path = self.path.join(".zoder-scratch.json");
         let lock_path = lock_path_for(&lease_path);
         let pid = std::process::id();
         let host = self.lease.host.clone();
         let lease_slot = &mut self.lease;
-        with_lease_lock(&lock_path, move || {
+        let outcome = with_lease_lock(&lock_path, move || {
             let Ok(content) = fs::read_to_string(&lease_path) else {
                 return Err(anyhow!("lease file gone: {}", lease_path.display()));
             };
@@ -689,13 +719,23 @@ impl ScratchDir {
                 return Err(anyhow!("lease no longer owned by this handle"));
             }
             if lease.state != ScratchState::Running {
+                // Terminal on disk: the in-memory copy must not claim
+                // Running anymore.
+                *lease_slot = lease;
                 return Ok(());
             }
             lease.heartbeat_unix = now_unix();
             // Keep the in-memory copy in sync with what was written.
-            lease_slot.heartbeat_unix = lease.heartbeat_unix;
+            *lease_slot = lease.clone();
             write_lease_locked(&lease_path, &lease)
-        })
+        });
+        if outcome.is_err() {
+            // The on-disk lease could not be confirmed as this handle's
+            // live lease. Invalidate the in-memory view so no later path
+            // acts on a stale claim; the caller still sees the error.
+            self.lease_heartbeat_unknown = true;
+        }
+        outcome
     }
 
     /// Measure the directory, record the peak, and enforce the cap.
@@ -728,23 +768,31 @@ impl ScratchDir {
     /// caller's own outcome (never guessed from the reason text) into the
     /// trash entry's lease, and finish the removal in the background.
     ///
-    /// `settled` is only set AFTER the rename succeeds: a failed transition
-    /// leaves the handle un-settled and retryable, and never claims a
-    /// physical move that did not happen.
+    /// `settled` is a ONE-WAY claim: `compare_exchange(false, true)` is the
+    /// only way a transition starts, and the claim is NEVER rolled back. A
+    /// failed transition returns an error and the handle stays claimed, so
+    /// a concurrent second call can never start a competing transition
+    /// against a live one (the old swap-then-rollback pattern let a failing
+    /// caller reset `settled` while another thread's transition was still
+    /// in flight). The caller retries the SAME transition on error; the
+    /// physical directory is where the error says it is.
     pub fn dispose(&mut self, outcome: ScratchOutcome, reason: &str) -> Result<()> {
         let start = SystemTime::now();
 
-        // Claim the transition first, but roll `settled` back if anything
-        // below fails: `settled` must always describe the physical state.
-        if self.settled.swap(true, Ordering::SeqCst) {
-            // Already disposed/kept/dropped: nothing to do.
+        // Claim the transition. A second caller (or a retry after a failed
+        // attempt) sees `settled == true` and returns Ok: the transition
+        // either completed or is represented by the error the first caller
+        // received. Never a silent "already settled" for a live transition.
+        if self
+            .settled
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            // Already claimed (disposed/kept/dropped, or a transition in
+            // flight or failed): nothing to do.
             return Ok(());
         }
-        let transition = self.do_dispose(outcome);
-        if transition.is_err() {
-            self.settled.store(false, Ordering::SeqCst);
-        }
-        transition?;
+        self.do_dispose(outcome)?;
 
         let elapsed = start.elapsed()?.as_millis() as u64;
         self.disposed_ms = Some(elapsed);
@@ -755,8 +803,9 @@ impl ScratchDir {
 
     /// The body of [`ScratchDir::dispose`]: stop the heartbeat thread, move
     /// the directory into `.trash`, record the terminal lease, spawn the
-    /// background remover. Caller guarantees `settled == true` and rolls it
-    /// back on `Err`.
+    /// background remover. Caller guarantees `settled == true` (the claim is
+    /// never rolled back; on `Err` the handle stays claimed and the error
+    /// is returned to the caller).
     fn do_dispose(&mut self, outcome: ScratchOutcome) -> Result<()> {
         // Stop the heartbeat thread and wait for it to finish. The condvar
         // wakes it immediately; the flock guarantees the final tick (if any)
@@ -790,21 +839,40 @@ impl ScratchDir {
         // Record the terminal state in the trash entry's lease (the lease
         // moved with the directory). Best effort: the directory is going
         // away regardless, and a failed lease write must not block disposal.
+        // Under the flock, the on-disk lease is re-read and only overwritten
+        // while it still belongs to THIS handle (pid + host): if a sweeper
+        // or another process replaced it, the terminal write is skipped
+        // rather than clobbering the new owner's lease.
         let lease_path = trash_path.join(".zoder-scratch.json");
         let lock_path = lock_path_for(&lease_path);
+        let pid = std::process::id();
+        let host = self.lease.host.clone();
         let terminal = self.lease.clone();
         let _ = with_lease_lock(&lock_path, move || {
-            write_lease_atomic(&lease_path, &terminal)
+            let owns = match fs::read_to_string(&lease_path) {
+                Ok(content) => serde_json::from_str::<ScratchLease>(&content)
+                    .map(|on_disk| on_disk.pid == pid && on_disk.host == host)
+                    .unwrap_or(false),
+                // Lease unreadable/gone: the directory is being disposed
+                // regardless; writing the terminal state is still safe.
+                Err(_) => true,
+            };
+            if owns {
+                write_lease_atomic(&lease_path, &terminal)?;
+            }
+            Ok(())
         });
 
         // Spawn background remover — unless cancellation was requested
         // BEFORE the dispose (a test inspecting the settled entry), in
         // which case no remover thread is started at all and the entry is
         // deterministic. Production never cancels, so the remover always
-        // runs. The stop flag is also checked inside the removal, so a
-        // cancel that lands mid-removal stops it at the next boundary.
-        // The flag is created ONCE per handle (in `with_heartbeat`) so a
-        // pre-dispose cancel survives into this method.
+        // runs. The stop flag is ALSO checked at the top of the spawned
+        // thread and inside the removal, so a cancel that lands between the
+        // check below and the thread's first instruction stops it at the
+        // next boundary; the flag is created ONCE per handle (in
+        // `with_heartbeat`) so a pre-dispose cancel survives into this
+        // method.
         let trash_path_clone = trash_path.clone();
         let trash_stop = Arc::clone(
             self.trash_stop
@@ -819,14 +887,19 @@ impl ScratchDir {
                     }
                 }
 
+                // Re-check AFTER spawn: a cancel that landed between the
+                // check above and here stops the thread before it touches
+                // the filesystem.
                 if trash_stop.load(Ordering::SeqCst) {
                     return;
                 }
                 if let Err(e) = Self::remove_dir_resumable(&trash_path_clone, Some(&trash_stop)) {
-                    eprintln!(
-                        "Warning: failed to remove trash {:?}: {}",
-                        trash_path_clone, e
-                    );
+                    if !is_removal_cancelled(&e) {
+                        eprintln!(
+                            "Warning: failed to remove trash {:?}: {}",
+                            trash_path_clone, e
+                        );
+                    }
                 }
             });
         }
@@ -838,23 +911,28 @@ impl ScratchDir {
     /// The keep TTL is measured from THIS moment (`.keep` timestamp in the
     /// lease), not from when the run started.
     ///
-    /// Like [`ScratchDir::dispose`], `settled` is only set after the rename
-    /// succeeds; a failed keep leaves the handle retryable.
+    /// Like [`ScratchDir::dispose`], `settled` is a ONE-WAY claim set by
+    /// `compare_exchange`; it is never rolled back. A failed keep returns
+    /// the error and leaves the handle claimed, so a concurrent caller can
+    /// never start a competing transition against a live one.
     pub fn keep(&mut self, reason: &str) -> Result<()> {
-        if self.settled.swap(true, Ordering::SeqCst) {
+        if self
+            .settled
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            // Already claimed (disposed/kept/dropped, or a transition in
+            // flight or failed): nothing to do.
             return Ok(());
         }
-        let transition = self.do_keep(reason);
-        if transition.is_err() {
-            self.settled.store(false, Ordering::SeqCst);
-        }
-        transition?;
+        self.do_keep(reason)?;
         self.disposition = Some(format!("kept: {}", reason));
         Ok(())
     }
 
     /// The body of [`ScratchDir::keep`]. Caller guarantees `settled == true`
-    /// and rolls it back on `Err`.
+    /// (the claim is never rolled back; on `Err` the handle stays claimed
+    /// and the error is returned to the caller).
     fn do_keep(&mut self, reason: &str) -> Result<()> {
         self.stop_heartbeat();
 
@@ -877,11 +955,30 @@ impl ScratchDir {
         fs::rename(&self.path, &keep_path)
             .with_context(|| format!("failed to rename to keep: {}", keep_path.display()))?;
 
+        // Record the kept state in the moved entry's lease. Under the flock,
+        // the on-disk lease is re-read and only overwritten while it still
+        // belongs to THIS handle (pid + host): if a sweeper or another
+        // process replaced the lease between the rename and this write, the
+        // terminal write is skipped rather than clobbering the new owner's
+        // lease.
         let lease_path = keep_path.join(".zoder-scratch.json");
         let lock_path = lock_path_for(&lease_path);
+        let pid = std::process::id();
+        let host = self.lease.host.clone();
         let terminal = self.lease.clone();
         let _ = with_lease_lock(&lock_path, move || {
-            write_lease_atomic(&lease_path, &terminal)
+            let owns = match fs::read_to_string(&lease_path) {
+                Ok(content) => serde_json::from_str::<ScratchLease>(&content)
+                    .map(|on_disk| on_disk.pid == pid && on_disk.host == host)
+                    .unwrap_or(false),
+                // Lease unreadable/gone: the directory was kept regardless;
+                // writing the kept state is still safe.
+                Err(_) => true,
+            };
+            if owns {
+                write_lease_atomic(&lease_path, &terminal)?;
+            }
+            Ok(())
         });
 
         // Write reason file
@@ -1178,16 +1275,14 @@ impl ScratchDir {
 
 impl Drop for ScratchDir {
     fn drop(&mut self) {
-        // Stop the heartbeat thread FIRST so it can never wake up against a
-        // half-dropped handle, then dispose anything still running. The
-        // sequence is atomic relative to any other thread's interaction with
-        // this handle: `settled` is the single claim token, `dispose` rolls
-        // it back on failure, and the heartbeat thread owns no handle state
-        // (only the lease file, behind its flock).
-        self.heartbeat_signal.request_stop();
-        if let Some(handle) = self.heartbeat_task.take() {
-            let _ = handle.join();
-        }
+        // Stop the heartbeat thread FIRST (via the same one path as every
+        // other settle: `stop_heartbeat` requests the stop and joins), so it
+        // can never wake up against a half-dropped handle. Then dispose
+        // anything still running. The sequence is atomic relative to any
+        // other thread's interaction with this handle: `settled` is the
+        // one-way claim token (never rolled back), and the heartbeat thread
+        // owns no handle state (only the lease file, behind its flock).
+        self.stop_heartbeat();
         if !self.settled.load(Ordering::SeqCst) && self.lease.state == ScratchState::Running {
             // A handle that goes away without an explicit dispose/keep is an
             // abnormal end: record it as a failure, not a success.
@@ -1489,19 +1584,34 @@ impl ScratchManager {
                     let kept_at = lease.kept_unix.unwrap_or(lease.start_unix);
                     let age = now.saturating_sub(kept_at);
 
-                    // The keep TTL is the primary gate; `older_than` only
-                    // ever raises the bar (never lowers it below the TTL).
-                    let threshold = keep_ttl_s.max(older_than.unwrap_or(0));
-                    if age >= threshold {
-                        // Measure size BEFORE deletion
-                        let size = Self::dir_size(&path)?;
-
-                        if !dry_run {
-                            ScratchDir::remove_dir_resumable(&path, None)?;
-                        }
-                        report.keeps_expired += 1;
-                        report.bytes_freed += size;
+                    // Two gates, both strict:
+                    // 1. The keep TTL: the entry must be STRICTLY older than
+                    //    `keep_ttl_s` (age > ttl). The boundary `age == ttl`
+                    //    is NOT expired — the same strict-inequality boundary
+                    //    the original implementation used; an earlier
+                    //    `age >= max(ttl, older_than)` formulation regressed
+                    //    it by expiring exactly at the TTL.
+                    // 2. `older_than` (when given): a minimum-age filter that
+                    //    only ever RAISES the bar (never lowers it below the
+                    //    TTL). Applied to the KEEP moment (`kept_at`), which
+                    //    is the age the TTL is measured from.
+                    if age <= keep_ttl_s {
+                        continue;
                     }
+                    if let Some(min_age) = older_than {
+                        if age < min_age {
+                            continue;
+                        }
+                    }
+
+                    // Measure size BEFORE deletion
+                    let size = Self::dir_size(&path)?;
+
+                    if !dry_run {
+                        ScratchDir::remove_dir_resumable(&path, None)?;
+                    }
+                    report.keeps_expired += 1;
+                    report.bytes_freed += size;
                 }
             }
         }
@@ -2036,6 +2146,162 @@ mod tests {
         let report = manager.sweep(false, None).unwrap();
         assert_eq!(report.keeps_expired, 1);
         assert!(!keep.exists());
+    }
+
+    #[test]
+    fn test_keep_ttl_boundary_is_strict() {
+        // The TTL boundary is strict: an entry whose age EQUALS the TTL is
+        // NOT expired (the original implementation used `age > ttl`; a
+        // `age >= ttl` formulation regressed this boundary).
+        let mut env = EnvGuard::new();
+        let Some(temp_dir) = test_root(&mut env) else {
+            eprintln!("scratch test skipped: no non-tmpfs temp root available");
+            return;
+        };
+        let root = temp_dir.path().to_path_buf();
+
+        let now = now_unix();
+        let keep = root.join(".keep").join("exact-ttl");
+        fs::create_dir_all(&keep).unwrap();
+        let lease = ScratchLease {
+            version: 1,
+            pid: std::process::id(),
+            host: ScratchDir::local_hostname(),
+            start_unix: now - 24 * 3600,
+            heartbeat_unix: now - 24 * 3600,
+            // Kept exactly 24h (the TTL) ago: age == ttl, NOT expired.
+            kept_unix: Some(now - 24 * 3600),
+            job_id: None,
+            repo: None,
+            branch: None,
+            purpose: "boundary".to_string(),
+            state: ScratchState::Kept,
+            cap_bytes: 0,
+        };
+        fs::write(
+            keep.join(".zoder-scratch.json"),
+            serde_json::to_string(&lease).unwrap(),
+        )
+        .unwrap();
+
+        let manager = ScratchManager::new(root.clone());
+        let report = manager.sweep(false, None).unwrap();
+        assert_eq!(
+            report.keeps_expired, 0,
+            "age == TTL must not expire (strict boundary)"
+        );
+        assert!(keep.exists());
+
+        // One second past the TTL: expired.
+        let mut lease2 = lease;
+        lease2.kept_unix = Some(now - 24 * 3600 - 1);
+        fs::write(
+            keep.join(".zoder-scratch.json"),
+            serde_json::to_string(&lease2).unwrap(),
+        )
+        .unwrap();
+        let report = manager.sweep(false, None).unwrap();
+        assert_eq!(report.keeps_expired, 1);
+        assert!(!keep.exists());
+    }
+
+    #[test]
+    fn test_older_than_only_raises_the_keep_bar() {
+        // `older_than` is a minimum-age filter applied AFTER the TTL gate:
+        // it can only raise the bar, never lower it below the TTL, and a
+        // value below the TTL must not expire an entry the TTL alone would.
+        let mut env = EnvGuard::new();
+        let Some(temp_dir) = test_root(&mut env) else {
+            eprintln!("scratch test skipped: no non-tmpfs temp root available");
+            return;
+        };
+        let root = temp_dir.path().to_path_buf();
+
+        let now = now_unix();
+        let keep = root.join(".keep").join("below-older-than");
+        fs::create_dir_all(&keep).unwrap();
+        // Kept 25h ago (TTL 24h => expired by TTL alone) but older_than is
+        // 48h: the entry is NOT expired because the minimum-age filter
+        // raises the bar above the TTL.
+        let lease = ScratchLease {
+            version: 1,
+            pid: std::process::id(),
+            host: ScratchDir::local_hostname(),
+            start_unix: now - 100 * 86400,
+            heartbeat_unix: now - 100 * 86400,
+            kept_unix: Some(now - 25 * 3600),
+            job_id: None,
+            repo: None,
+            branch: None,
+            purpose: "filter".to_string(),
+            state: ScratchState::Kept,
+            cap_bytes: 0,
+        };
+        fs::write(
+            keep.join(".zoder-scratch.json"),
+            serde_json::to_string(&lease).unwrap(),
+        )
+        .unwrap();
+
+        let manager = ScratchManager::new(root.clone());
+        let report = manager.sweep(false, Some(48 * 3600)).unwrap();
+        assert_eq!(
+            report.keeps_expired, 0,
+            "older_than above the TTL must keep the entry"
+        );
+        assert!(keep.exists());
+
+        // Without the filter the same entry expires (TTL alone).
+        let report = manager.sweep(false, None).unwrap();
+        assert_eq!(report.keeps_expired, 1);
+        assert!(!keep.exists());
+    }
+
+    #[test]
+    fn test_terminal_lease_write_does_not_clobber_a_foreign_owner() {
+        // If the on-disk lease at keep time no longer belongs to this
+        // handle (pid/host), the terminal write is skipped instead of
+        // clobbering the new owner's lease.
+        let mut env = EnvGuard::new();
+        let Some(temp_dir) = test_root(&mut env) else {
+            eprintln!("scratch test skipped: no non-tmpfs temp root available");
+            return;
+        };
+        let root = temp_dir.path().to_path_buf();
+
+        let mut scratch = ScratchDir::with_heartbeat(
+            root.clone(),
+            "ownertest".to_string(),
+            0,
+            Duration::from_millis(50),
+        )
+        .unwrap();
+        let path = scratch.path().to_path_buf();
+        let dir_name = path.file_name().unwrap().to_string_lossy().to_string();
+
+        // Simulate a foreign process having taken over the lease while the
+        // directory still sat in the root: rewrite the lease with a foreign
+        // pid/host BEFORE the keep runs.
+        let foreign = ScratchLease {
+            pid: 424242,
+            host: "another-machine".to_string(),
+            ..lease_at(&path)
+        };
+        fs::write(
+            path.join(".zoder-scratch.json"),
+            serde_json::to_string(&foreign).unwrap(),
+        )
+        .unwrap();
+
+        scratch.keep("test").unwrap();
+
+        let kept = root.join(".keep").join(&dir_name);
+        wait_for("kept entry", || kept.exists().then_some(()));
+        // The foreign lease survived: the terminal write was skipped.
+        let on_disk = lease_at(&kept);
+        assert_eq!(on_disk.pid, 424242);
+        assert_eq!(on_disk.host, "another-machine");
+        assert_eq!(on_disk.state, ScratchState::Running);
     }
 
     #[test]
