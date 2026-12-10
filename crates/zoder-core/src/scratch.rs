@@ -1790,6 +1790,16 @@ impl ScratchManager {
         Ok(report)
     }
 
+    /// Sweep only directories with dead leases (pid gone AND heartbeat
+    /// stale). Skips trash completion and keep expiration. This is the
+    /// `--leases-only` mode for reapers that want to clean up crashed runs
+    /// without touching completed or kept directories.
+    pub fn sweep_leases_only(&self, dry_run: bool, older_than: Option<u64>) -> Result<SweepReport> {
+        let mut report = SweepReport::default();
+        self.dispose_dead_leases(dry_run, older_than, &mut report)?;
+        Ok(report)
+    }
+
     /// Finish incomplete trash deletions.
     ///
     /// `older_than` filters by the trash entry's age (its mtime, which is

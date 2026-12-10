@@ -26,6 +26,12 @@ pub enum ScratchCommand {
         /// Override scratch root path
         #[arg(long)]
         root: Option<PathBuf>,
+        /// Only reap directories with a dead lease (pid gone AND heartbeat
+        /// stale). Skips trash completion and keep expiration. Useful for
+        /// reapers that want to clean up crashed runs without touching
+        /// completed or kept directories.
+        #[arg(long)]
+        leases_only: bool,
     },
 }
 
@@ -44,6 +50,7 @@ pub async fn run_scratch_command(command: ScratchCommand) -> Result<()> {
             dry_run,
             older_than,
             root,
+            leases_only,
         } => {
             // Parse older_than duration if provided
             let older_than_secs = match older_than {
@@ -65,13 +72,22 @@ pub async fn run_scratch_command(command: ScratchCommand) -> Result<()> {
                 }
                 None => ScratchManager::from_scratch_config(&scratch_cfg)?,
             };
-            let report = manager.sweep(dry_run, older_than_secs)?;
+            let report = if leases_only {
+                manager.sweep_leases_only(dry_run, older_than_secs)?
+            } else {
+                manager.sweep(dry_run, older_than_secs)?
+            };
 
             println!("Sweep complete:");
-            println!("  Trash completed: {}", report.trash_completed);
-            println!("  Dead leases disposed: {}", report.dead_leases_disposed);
-            println!("  Keeps expired: {}", report.keeps_expired);
-            println!("  Bytes freed: {}", report.bytes_freed);
+            if leases_only {
+                println!("  Dead leases disposed: {}", report.dead_leases_disposed);
+                println!("  Bytes freed: {}", report.bytes_freed);
+            } else {
+                println!("  Trash completed: {}", report.trash_completed);
+                println!("  Dead leases disposed: {}", report.dead_leases_disposed);
+                println!("  Keeps expired: {}", report.keeps_expired);
+                println!("  Bytes freed: {}", report.bytes_freed);
+            }
         }
     }
 
