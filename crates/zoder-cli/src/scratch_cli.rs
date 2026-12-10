@@ -1,9 +1,9 @@
 //! Scratch management CLI commands.
 
 use std::path::PathBuf;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use zoder_core::scratch::{ScratchManager, ScratchDir};
+use zoder_core::scratch::ScratchManager;
 
 #[derive(Parser)]
 pub struct ScratchArgs {
@@ -46,19 +46,31 @@ pub async fn run_scratch_command(args: ScratchArgs) -> Result<()> {
             let root = get_scratch_root()?;
             show_usage(&root)?;
         }
-        ScratchCommand::Reap { dry_run, older_than, root } => {
-            let root = root.unwrap_or_else(|| get_scratch_root().unwrap());
+        ScratchCommand::Reap {
+            dry_run,
+            older_than,
+            root,
+        } => {
+            let root = match root {
+                Some(p) => p,
+                None => get_scratch_root().context("failed to resolve scratch root")?,
+            };
+
             let manager = ScratchManager::new(root);
             let report = manager.sweep(dry_run)?;
-            
+
             println!("Sweep complete:");
             println!("  Trash completed: {}", report.trash_completed);
             println!("  Dead leases disposed: {}", report.dead_leases_disposed);
             println!("  Keeps expired: {}", report.keeps_expired);
             println!("  Bytes freed: {}", report.bytes_freed);
+
+            if let Some(ref older) = older_than {
+                println!("  (note: --older-than {} is not yet implemented)", older);
+            }
         }
     }
-    
+
     Ok(())
 }
 
@@ -67,11 +79,10 @@ fn get_scratch_root() -> Result<PathBuf> {
     if let Ok(root) = std::env::var("ZODER_SCRATCH_ROOT") {
         return Ok(PathBuf::from(root));
     }
-    
-    Ok(defaults::config_dir()
-        .context("failed to get config directory")?
-        .join("zoder")
-        .join("scratch"))
+
+    // Use zoder_core's config home lookup
+    let home = zoder_core::config::Config::home();
+    Ok(home.join("scratch"))
 }
 
 /// List scratch directories
@@ -86,28 +97,30 @@ fn list_scratch_dirs(root: &PathBuf, json: bool) -> Result<()> {
     }
 
     let mut entries = Vec::new();
-    
+
     for entry in std::fs::read_dir(root)? {
         let entry = entry?;
         let path = entry.path();
-        
+
         if path.is_dir() && !path.file_name().unwrap().to_string_lossy().starts_with('.') {
             let lease_path = path.join(".zoder-scratch.json");
             if lease_path.exists() {
                 let content = std::fs::read_to_string(&lease_path)?;
-                let lease: serde_json::Value = serde_json::from_str(&content)?;
-                
+                let lease: serde_json::Value = serde_json::from_str(&content)
+                    .with_context(|| format!("failed to parse lease in {}", path.display()))?;
+
                 if json {
                     entries.push(serde_json::json!({
                         "path": path,
                         "lease": lease
                     }));
                 } else {
-                    println!("{}: {} (pid {})", 
-                        path.file_name().unwrap().to_string_lossy(),
-                        lease.get("purpose").and_then(|v| v.as_str()).unwrap_or("unknown"),
-                        lease.get("pid").and_then(|v| v.as_u64()).unwrap_or(0)
-                    );
+                    let purpose = lease
+                        .get("purpose")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("unknown");
+                    let pid = lease.get("pid").and_then(|v| v.as_u64()).unwrap_or(0);
+                    println!("{}: {} (pid {})", path.file_name().unwrap().to_string_lossy(), purpose, pid);
                 }
             }
         }
@@ -130,11 +143,15 @@ fn show_usage(root: &PathBuf) -> Result<()> {
     }
 
     let total_size = calculate_dir_size(root)?;
-    
+
     println!("Scratch usage:");
     println!("  Root: {}", root.display());
-    println!("  Total size: {} bytes ({} MiB)", total_size, total_size as f64 / 1_048_576.0);
-    
+    println!(
+        "  Total size: {} bytes ({} MiB)",
+        total_size,
+        total_size as f64 / 1_048_576.0
+    );
+
     // Count by state
     let mut running = 0;
     let mut done = 0;
@@ -144,7 +161,7 @@ fn show_usage(root: &PathBuf) -> Result<()> {
     for entry in std::fs::read_dir(root)? {
         let entry = entry?;
         let path = entry.path();
-        
+
         if path.is_dir() && !path.file_name().unwrap().to_string_lossy().starts_with('.') {
             let lease_path = path.join(".zoder-scratch.json");
             if lease_path.exists() {
@@ -171,24 +188,39 @@ fn show_usage(root: &PathBuf) -> Result<()> {
     Ok(())
 }
 
-/// Calculate directory size recursively
+/// Calculate directory size recursively with depth limit
 fn calculate_dir_size(path: &PathBuf) -> Result<u64> {
-    let mut size = 0;
-    
-    if path.is_file() {
-        return Ok(std::fs::metadata(path)?.len());
-    }
-
-    for entry in std::fs::read_dir(path)? {
-        let entry = entry?;
-        let path = entry.path();
-        
-        if path.is_dir() {
-            size += calculate_dir_size(&path)?;
-        } else if path.is_file() {
-            size += std::fs::metadata(&path)?.len();
+    fn size_recursive(path: &PathBuf, depth: u32) -> Result<u64> {
+        if depth > 50 {
+            return Ok(0); // Skip deep recursion
         }
+
+        let mut size = 0;
+
+        if path.is_file() {
+            return Ok(std::fs::metadata(path)?.len());
+        }
+
+        if path.is_dir() {
+            for entry in std::fs::read_dir(path)? {
+                let entry = entry?;
+                let path = entry.path();
+
+                // Skip symlinks
+                if path.is_symlink() {
+                    continue;
+                }
+
+                if path.is_dir() {
+                    size += size_recursive(&path, depth + 1)?;
+                } else if path.is_file() {
+                    size += std::fs::metadata(&path)?.len();
+                }
+            }
+        }
+
+        Ok(size)
     }
 
-    Ok(size)
+    size_recursive(path, 0)
 }
