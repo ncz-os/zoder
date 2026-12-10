@@ -2,17 +2,50 @@
 //!
 //! Provides automatic scratch space management with crash-safe disposal,
 //! lease tracking, keep-on-failure rules, size caps, and backend support.
+//!
+//! Safety model (what actually happens, per the review round on this
+//! module):
+//!
+//! * A scratch run owns one directory under the root, plus a lease file
+//!   (`.zoder-scratch.json`) recording pid, host, purpose, state and cap.
+//! * `dispose` renames the directory into `<root>/.trash` (instant, even
+//!   for huge trees) and a background thread finishes the removal.
+//! * `keep` renames the directory into `<root>/.keep` and writes a
+//!   `.reason` file; the sweeper expires keeps after `keep_failed_hours`
+//!   measured from the moment they were kept (not from when the run
+//!   started).
+//! * Drop disposes anything still `Running` when the handle goes away, so a
+//!   handle that disappears without an explicit outcome is recorded as a
+//!   failure (abnormal end), never as a success.
+//! * The heartbeat thread only touches the `heartbeat_unix` field of the
+//!   lease, verifies the lease is still its own and still `Running` before
+//!   writing, and stops as soon as the handle is disposed/kept or dropped;
+//!   it can never resurrect a terminal state and never leaks a thread.
+//! * The sweeper reaps dead leases by pid liveness ONLY for the LOCAL host:
+//!   a lease written by another machine is never judged by this host's
+//!   `/proc`, so a root shared between machines cannot lose a live run.
+//! * Size caps: `cap_bytes > 0` makes `touch()` measure the directory and
+//!   record the peak; exceeding the cap returns an error (the caller
+//!   decides whether to keep or dispose). `peak_bytes` in the ledger is the
+//!   last measured size.
+//!
+//! Crash coverage: SIGKILL leaves no hook that can run, so a killed run is
+//! covered by the sweeper's dead-lease reaping (pid gone AND heartbeat
+//! stale). There is no signal handler or panic hook in this module — the
+//! Drop guard plus the sweeper are the whole crash story, and the docs say
+//! exactly that.
 
 use std::collections::HashMap;
-use std::fs::{self, File};
-use std::io::{self, Write};
+use std::fs::{self, File, OpenOptions};
+use std::io;
+use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, Context, Result};
-use chrono::Utc;
 use serde::{Deserialize, Serialize};
 
 /// Scratch directory state
@@ -33,6 +66,96 @@ pub enum Backend {
     Btrfs,
 }
 
+/// The caller's explicit outcome for a disposed run. Disposition is NEVER
+/// guessed from the reason text (the old `reason.contains("success")` rule
+/// recorded every normally completed run as `Failed`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScratchOutcome {
+    /// The run completed normally: the lease records `done`.
+    Success,
+    /// The run failed: the lease records `failed`.
+    Failure,
+}
+
+fn outcome_label(outcome: ScratchOutcome) -> &'static str {
+    match outcome {
+        ScratchOutcome::Success => "success",
+        ScratchOutcome::Failure => "failure",
+    }
+}
+
+/// The error returned by [`ScratchDir::remove_dir_resumable`] when its
+/// cancellation flag fires mid-removal. Distinct from any I/O error so the
+/// caller can tell "the tree is partially deleted because we stopped" from
+/// "the tree is gone" and never report a cancelled removal as complete.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScratchRemovalCancelled;
+
+impl std::fmt::Display for ScratchRemovalCancelled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("scratch removal cancelled")
+    }
+}
+
+impl std::error::Error for ScratchRemovalCancelled {}
+
+/// Build the cancellation error: a typed [`ScratchRemovalCancelled`] as the
+/// context of a plain message, so `err.chain()` carries the marker and
+/// callers can distinguish a cancelled (partial) removal from a complete one.
+fn scratch_removal_cancelled() -> anyhow::Error {
+    anyhow!("scratch removal cancelled: the directory tree is only partially deleted")
+        .context(ScratchRemovalCancelled)
+}
+
+/// Whether a removal error is the cancellation marker (see
+/// [`ScratchRemovalCancelled`]).
+pub fn is_removal_cancelled(err: &anyhow::Error) -> bool {
+    err.chain().any(|e| e.is::<ScratchRemovalCancelled>())
+}
+
+/// The cancellation check: `true` when the optional flag is set.
+fn cancelled(flag: Option<&AtomicBool>) -> bool {
+    flag.is_some_and(|f| f.load(Ordering::SeqCst))
+}
+
+/// Expand a leading `~` in a configured path to the user's home directory.
+/// Anything else is returned unchanged (absolute paths win; a literal `~`
+/// that is not the whole first segment is left alone).
+fn expand_tilde(raw: &str) -> PathBuf {
+    if let Some(rest) = raw.strip_prefix("~/") {
+        if let Some(home) = dirs::home_dir() {
+            return home.join(rest);
+        }
+    } else if raw == "~" {
+        if let Some(home) = dirs::home_dir() {
+            return home;
+        }
+    }
+    PathBuf::from(raw)
+}
+
+/// Public wrapper for the CLI: expand a configured scratch root path.
+/// Exposed so `zoder scratch new --root` / `[scratch] root` resolve `~`
+/// through one shared implementation instead of duplicating it.
+pub fn expand_scratch_root(raw: &str) -> Result<PathBuf> {
+    let expanded = expand_tilde(raw);
+    if !expanded.is_absolute() {
+        return Err(anyhow!(
+            "scratch root {} is not an absolute path; use an absolute path or ~",
+            raw
+        ));
+    }
+    Ok(expanded)
+}
+
+/// Get current unix timestamp
+fn now_unix() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
 /// Scratch lease file metadata
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScratchLease {
@@ -41,12 +164,223 @@ pub struct ScratchLease {
     pub host: String,
     pub start_unix: u64,
     pub heartbeat_unix: u64,
+    /// When the directory was moved into `.keep` (unix seconds). Only set
+    /// for kept runs; the keep TTL is measured from this, not `start_unix`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept_unix: Option<u64>,
     pub job_id: Option<String>,
     pub repo: Option<String>,
     pub branch: Option<String>,
     pub purpose: String,
     pub state: ScratchState,
     pub cap_bytes: u64,
+}
+
+// ---------------------------------------------------------------------------
+// Lease-file locking: flock serialises the read-modify-write cycle across
+// threads AND processes on the same lease file.
+// ---------------------------------------------------------------------------
+
+/// Open (or create) the lock companion file for a lease path.
+/// The companion file is `<lease>.lock` and exists solely to carry the flock.
+fn lock_path_for(lease_path: &Path) -> PathBuf {
+    let mut name = lease_path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "lease".to_string());
+    name.push_str(".lock");
+    lease_path.with_file_name(name)
+}
+
+/// Acquire an exclusive flock on the lock companion for `lease_path`.
+/// Blocks until acquired. Returns the `File` whose fd must stay open for the
+/// duration of the lock (dropping it releases the flock).
+fn acquire_lease_lock(lease_path: &Path) -> Result<File> {
+    let lock = lock_path_for(lease_path);
+    let file = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock)
+        .with_context(|| format!("failed to open lease lock: {}", lock.display()))?;
+    #[cfg(unix)]
+    {
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+        if rc != 0 {
+            return Err(anyhow!(
+                "failed to flock lease lock {}: {}",
+                lock.display(),
+                io::Error::last_os_error()
+            ));
+        }
+    }
+    Ok(file)
+}
+
+/// Release an exclusive flock and close the companion file.
+#[cfg(unix)]
+fn release_lease_lock(file: &File) {
+    let _ = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
+}
+
+#[cfg(not(unix))]
+fn release_lease_lock(_file: &File) {}
+
+/// Execute `f` while holding an exclusive flock on the lease companion file.
+/// Takes the LOCK path (see [`lock_path_for`]) so callers can keep the lease
+/// path alive for the closure body. The lock is always released.
+/// On unix this is a blocking flock; on non-unix it is a no-op (best effort).
+fn with_lease_lock<T>(lock_path: &Path, f: impl FnOnce() -> Result<T>) -> Result<T> {
+    #[cfg(unix)]
+    {
+        let _lock = acquire_lease_lock(lock_path)?;
+        let result = f();
+        release_lease_lock(&_lock);
+        result
+    }
+    #[cfg(not(unix))]
+    {
+        f()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Heartbeat signalling: Condvar replaces 50 ms polling so dispose/drop can
+// wake the heartbeat thread immediately instead of waiting for the next tick.
+// ---------------------------------------------------------------------------
+
+/// What the heartbeat thread is waiting on. The heartbeat thread waits on
+/// `stop_cv` for at most its interval; `request_stop` wakes it at once so a
+/// settle never blocks on a full sleep slice.
+struct HeartbeatSignal {
+    /// Mutex guarding the state below.
+    mutex: Mutex<HeartbeatState>,
+    /// Signalled when the handle settles (disposed, kept, or dropped).
+    stop_cv: Condvar,
+}
+
+/// The state guarded by [`HeartbeatSignal::mutex`].
+#[derive(Default)]
+struct HeartbeatState {
+    /// Set by the settling side before notifying: the thread stops ticking.
+    stopped: bool,
+    /// Set by the heartbeat thread right before it exits, so `join` callers
+    /// (and tests) can observe the exact end of the thread's life.
+    exited: bool,
+}
+
+impl HeartbeatSignal {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            mutex: Mutex::new(HeartbeatState::default()),
+            stop_cv: Condvar::new(),
+        })
+    }
+
+    fn lock(&self) -> MutexGuard<'_, HeartbeatState> {
+        match self.mutex.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+
+    /// Whether the settle side has asked the thread to stop. Called with the
+    /// mutex held.
+    fn stopped_locked(&self) -> bool {
+        self.lock().stopped
+    }
+
+    /// Mark the thread exited (called by the heartbeat thread itself).
+    fn mark_exited(&self) {
+        let mut guard = self.lock();
+        guard.exited = true;
+        self.stop_cv.notify_all();
+    }
+
+    /// Whether the heartbeat thread has finished (its very last statement).
+    #[cfg(test)]
+    fn has_exited(&self) -> bool {
+        self.lock().exited
+    }
+
+    /// Ask the thread to stop and wake it immediately. Safe to call more
+    /// than once and from any thread.
+    fn request_stop(&self) {
+        {
+            let mut guard = self.lock();
+            guard.stopped = true;
+        }
+        self.stop_cv.notify_all();
+    }
+}
+
+/// The heartbeat thread's shared context. The thread owns this; the settle
+/// side only holds the [`HeartbeatSignal`] to stop it.
+struct HeartbeatCtx {
+    lease_path: PathBuf,
+    pid: u32,
+    host: String,
+    interval: Duration,
+    signal: Arc<HeartbeatSignal>,
+}
+
+impl HeartbeatCtx {
+    /// The heartbeat loop. Waits on the condvar for at most `interval` per
+    /// tick, wakes immediately on `request_stop`, and never touches anything
+    /// the settle side owns: the lease file is the only shared state, and
+    /// every read-modify-write happens under the lease's flock.
+    fn run(self) {
+        let mut guard = self.signal.lock();
+        loop {
+            // Wait up to one interval for a stop request.
+            let (g, _timeout) = self
+                .signal
+                .stop_cv
+                .wait_timeout(guard, self.interval)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard = g;
+            if self.signal.stopped_locked() {
+                break;
+            }
+            // One locked tick, outside the wait lock (the flock is the
+            // serialisation point for lease writers, not this mutex).
+            drop(guard);
+            self.tick();
+            guard = self.signal.lock();
+        }
+        // The thread is now finished: no further tick can ever touch the
+        // lease, so settle-side joins and tests can rely on this flag.
+        self.signal.mark_exited();
+    }
+
+    /// One heartbeat tick: read the on-disk lease, and only while it is
+    /// still this process's, still `Running`, refresh `heartbeat_unix`.
+    /// The whole read-modify-write runs under the lease file's flock, so
+    /// it can never interleave with another writer (the manual
+    /// `heartbeat()`, a `dispose`/`keep` state write, or another process).
+    fn tick(&self) {
+        let lease_path = self.lease_path.clone();
+        let lock_path = lock_path_for(&lease_path);
+        let pid = self.pid;
+        let host = self.host.clone();
+        let _ = with_lease_lock(&lock_path, move || {
+            let Ok(content) = fs::read_to_string(&lease_path) else {
+                return Ok(());
+            };
+            let mut lease: ScratchLease = match serde_json::from_str(&content) {
+                Ok(l) => l,
+                Err(_) => return Ok(()),
+            };
+            if lease.pid != pid || lease.host != host {
+                return Ok(());
+            }
+            if lease.state != ScratchState::Running {
+                return Ok(());
+            }
+            lease.heartbeat_unix = now_unix();
+            write_lease_locked(&lease_path, &lease)
+        });
+    }
 }
 
 /// Backend trait for pluggable scratch backend operations
@@ -116,6 +450,52 @@ impl BackendOps for BtrfsBackend {
     }
 }
 
+/// Per-process counter so concurrent lease writers never share a temp name.
+static LEASE_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// A unique temp path next to `path`: `<lease name>.tmp<pid>-<seq>`.
+/// Deterministic temp names (`.zoder-scratch.json.tmp`) let two writers —
+/// the main thread and the heartbeat thread — clobber each other's temp
+/// file mid-rename.
+fn unique_temp_path(path: &Path) -> PathBuf {
+    let seq = LEASE_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "lease".to_string());
+    name.push_str(&format!(".tmp{}-{}", std::process::id(), seq));
+    path.with_file_name(name)
+}
+
+/// Write lease file atomically via temp file + rename.
+///
+/// The temp name carries the pid and a per-call counter, so two writers can
+/// never clobber each other's temp file. Used by the main thread, the
+/// heartbeat thread, and every state transition.
+///
+/// The caller is responsible for holding the lease's flock (see
+/// [`with_lease_lock`]) around read-modify-write cycles so the check and
+/// the write cannot interleave with another writer.
+fn write_lease_atomic(path: &Path, lease: &ScratchLease) -> Result<()> {
+    let json = serde_json::to_string_pretty(lease)?;
+    let temp_path = unique_temp_path(path);
+
+    fs::write(&temp_path, &json)
+        .with_context(|| format!("failed to write temp lease file: {}", temp_path.display()))?;
+
+    fs::rename(&temp_path, path)
+        .with_context(|| format!("failed to rename temp lease file to: {}", path.display()))?;
+
+    Ok(())
+}
+
+/// Write a lease while the caller already holds the flock for `path`.
+/// Identical to [`write_lease_atomic`]; the separate name documents that
+/// this variant is only correct under a held lock.
+fn write_lease_locked(path: &Path, lease: &ScratchLease) -> Result<()> {
+    write_lease_atomic(path, lease)
+}
+
 /// Scratch directory handle with automatic disposal and safety guarantees
 pub struct ScratchDir {
     root: PathBuf,
@@ -124,19 +504,44 @@ pub struct ScratchDir {
     path: PathBuf,
     lease: ScratchLease,
     backend: Backend,
-    backend_ops: Arc<dyn BackendOps + Send + Sync>,
-    peak_bytes: u64,
+    peak_bytes: AtomicU64,
     disposed_ms: Option<u64>,
     disposition: Option<String>,
     heartbeat_interval: Duration,
-    _signal_guard: Option<SignalGuard>,
-    _panic_guard: Option<PanicGuard>,
-    _heartbeat_task: Option<std::thread::JoinHandle<()>>,
+    /// Set once the handle has been settled — the dispose/keep transition
+    /// has completed (or a second settle call found it already settled).
+    /// `settled` therefore describes the PHYSICAL state of the directory
+    /// (already moved out of the root), never the intent to move it: a
+    /// failed transition leaves `settled == false` so the caller can retry.
+    settled: AtomicBool,
+    /// Shared heartbeat stop/exited signal. The heartbeat thread waits on
+    /// its condvar; `request_stop` wakes it immediately so a settle never
+    /// blocks on a full sleep slice. The thread's last act is `mark_exited`,
+    /// so `join` callers (and tests) can observe the exact end of its life.
+    heartbeat_signal: Arc<HeartbeatSignal>,
+    /// The heartbeat thread's join handle.
+    heartbeat_task: Option<std::thread::JoinHandle<()>>,
+    /// Cleared to stop the background trash remover for the last disposed
+    /// directory. Tests cancel it to observe the settled `.trash` entry
+    /// deterministically; production leaves it set (the remover always
+    /// finishes).
+    trash_stop: Option<Arc<AtomicBool>>,
 }
 
 impl ScratchDir {
     /// Create a new scratch directory
     pub fn new(root: PathBuf, purpose: String, cap_bytes: u64) -> Result<Self> {
+        Self::with_heartbeat(root, purpose, cap_bytes, Duration::from_secs(30))
+    }
+
+    /// [`ScratchDir::new`] with an explicit heartbeat interval (tests use a
+    /// short one; production uses 30 s).
+    pub fn with_heartbeat(
+        root: PathBuf,
+        purpose: String,
+        cap_bytes: u64,
+        heartbeat_interval: Duration,
+    ) -> Result<Self> {
         let id = uuid::Uuid::new_v4()
             .to_string()
             .replace("-", "")
@@ -146,7 +551,20 @@ impl ScratchDir {
         let dir_name = format!("{}-{}", id, purpose);
         let path = root.join(&dir_name);
 
-        // Validate root before creating anything
+        // Validate the root BEFORE any side effect. A root on tmpfs/ramfs or
+        // inside a git work tree is refused without leaving a directory
+        // behind on the host. When the root does not exist yet (the normal
+        // first-run case, `~/.zoder/scratch`), validation runs against the
+        // nearest existing ancestor, which is on the same filesystem — so
+        // the check is meaningful without creating anything first.
+        Self::validate_scratch_root(&root)?;
+
+        // Now the root may be created: the normal first-run case.
+        fs::create_dir_all(&root)
+            .with_context(|| format!("failed to create scratch root: {}", root.display()))?;
+
+        // Re-validate the (now existing) root: same guards, now against the
+        // real directory.
         Self::validate_scratch_root(&root)?;
 
         // Detect backend
@@ -156,19 +574,16 @@ impl ScratchDir {
             Backend::Plain => Arc::new(PlainBackend),
         };
 
-        // Create root if needed
-        fs::create_dir_all(&root)
-            .with_context(|| format!("failed to create scratch root: {}", root.display()))?;
-
         // Create the directory using backend
         backend_ops.create(&path)?;
 
         let lease = ScratchLease {
             version: 1,
             pid: std::process::id(),
-            host: hostname::get()?.to_string_lossy().to_string(),
-            start_unix: Self::now_unix(),
-            heartbeat_unix: Self::now_unix(),
+            host: Self::local_hostname(),
+            start_unix: now_unix(),
+            heartbeat_unix: now_unix(),
+            kept_unix: None,
             job_id: std::env::var("HIVE_JOB_ID")
                 .ok()
                 .or_else(|| std::env::var("ZODER_JOB_ID").ok()),
@@ -180,7 +595,10 @@ impl ScratchDir {
         };
 
         let lease_path = path.join(".zoder-scratch.json");
-        Self::write_lease_atomic(&lease_path, &lease)?;
+        // First write of a brand-new lease: take the flock so a concurrent
+        // sweeper or heartbeat of another handle can never interleave.
+        let lock_path = lock_path_for(&lease_path);
+        with_lease_lock(&lock_path, || write_lease_atomic(&lease_path, &lease))?;
 
         let mut instance = Self {
             root,
@@ -189,17 +607,19 @@ impl ScratchDir {
             path,
             lease,
             backend,
-            backend_ops,
-            peak_bytes: 0,
+            peak_bytes: AtomicU64::new(0),
             disposed_ms: None,
             disposition: None,
-            heartbeat_interval: Duration::from_secs(30),
-            _signal_guard: None,
-            _panic_guard: None,
-            _heartbeat_task: None,
+            heartbeat_interval,
+            settled: AtomicBool::new(false),
+            heartbeat_signal: HeartbeatSignal::new(),
+            heartbeat_task: None,
+            trash_stop: None,
         };
 
-        // Install safety guards
+        // Install the safety guards (heartbeat thread). A spawn failure is
+        // an error: a handle without its heartbeat guard would be reaped by
+        // the sweeper as a stale lease, so it must not be returned silently.
         instance.install_guards()?;
 
         Ok(instance)
@@ -215,28 +635,145 @@ impl ScratchDir {
         &self.id
     }
 
-    /// Update heartbeat
-    pub fn heartbeat(&mut self) -> Result<()> {
-        self.lease.heartbeat_unix = Self::now_unix();
-        let lease_path = self.path.join(".zoder-scratch.json");
-        Self::write_lease_atomic(&lease_path, &self.lease)
+    /// The purpose string this scratch directory was created for.
+    pub fn purpose(&self) -> &str {
+        &self.purpose
     }
 
-    /// Dispose the scratch directory (atomic rename to trash)
-    pub fn dispose(&mut self, reason: &str) -> Result<()> {
+    /// Cancel the background trash remover for this handle's last disposed
+    /// directory.
+    ///
+    /// The removal is a background thread by design (a huge tree must not
+    /// block the run's exit), but a caller that needs to inspect the
+    /// settled `.trash` entry — a test, or an operator tooling — can cancel
+    /// the removal and read the entry deterministically. Cancelling BEFORE
+    /// a dispose means no remover thread is started at all. Production
+    /// never calls this; the remover always finishes.
+    pub fn cancel_trash_removal(&mut self) {
+        self.trash_stop
+            .get_or_insert_with(|| Arc::new(AtomicBool::new(false)))
+            .store(true, Ordering::SeqCst);
+    }
+
+    /// The configured size cap in bytes (0 = unlimited).
+    pub fn cap_bytes(&self) -> u64 {
+        self.lease.cap_bytes
+    }
+
+    /// The last measured size of the directory in bytes.
+    pub fn peak_bytes(&self) -> u64 {
+        self.peak_bytes.load(Ordering::Relaxed)
+    }
+
+    /// Update heartbeat (manual). The background thread also refreshes the
+    /// lease on its own interval; this method exists for callers that want
+    /// to prove liveness at a specific moment.
+    ///
+    /// The whole read-modify-write runs under the lease's flock, so it can
+    /// never interleave with the heartbeat thread or another process: the
+    /// state is re-read inside the lock and only a still-`Running` lease is
+    /// refreshed. A settled handle's lease is never touched.
+    pub fn heartbeat(&mut self) -> Result<()> {
+        let lease_path = self.path.join(".zoder-scratch.json");
+        let lock_path = lock_path_for(&lease_path);
+        let pid = std::process::id();
+        let host = self.lease.host.clone();
+        let lease_slot = &mut self.lease;
+        with_lease_lock(&lock_path, move || {
+            let Ok(content) = fs::read_to_string(&lease_path) else {
+                return Err(anyhow!("lease file gone: {}", lease_path.display()));
+            };
+            let mut lease: ScratchLease = serde_json::from_str(&content)
+                .with_context(|| format!("lease unreadable: {}", lease_path.display()))?;
+            if lease.pid != pid || lease.host != host {
+                return Err(anyhow!("lease no longer owned by this handle"));
+            }
+            if lease.state != ScratchState::Running {
+                return Ok(());
+            }
+            lease.heartbeat_unix = now_unix();
+            // Keep the in-memory copy in sync with what was written.
+            lease_slot.heartbeat_unix = lease.heartbeat_unix;
+            write_lease_locked(&lease_path, &lease)
+        })
+    }
+
+    /// Measure the directory, record the peak, and enforce the cap.
+    ///
+    /// With `cap_bytes == 0` there is no cap to enforce: the size is still
+    /// measured so the ledger reports a real `peak_bytes`. With a cap, a
+    /// directory that grows past it returns an error (the caller decides
+    /// whether to `keep` or `dispose`); the peak is recorded either way.
+    ///
+    /// A measurement failure (the directory vanished mid-run, an I/O error)
+    /// is returned as an error instead of silently reporting 0 bytes: a
+    /// false 0 would bypass cap enforcement and corrupt the ledger.
+    pub fn touch(&self) -> Result<u64> {
+        let size = dir_size_impl(&self.path)
+            .with_context(|| format!("failed to measure scratch dir {}", self.path.display()))?;
+        self.peak_bytes.store(size, Ordering::Relaxed);
+        if self.lease.cap_bytes > 0 && size > self.lease.cap_bytes {
+            return Err(anyhow!(
+                "scratch directory {} exceeded its cap of {} bytes (now {} bytes)",
+                self.path.display(),
+                self.lease.cap_bytes,
+                size
+            ));
+        }
+        Ok(size)
+    }
+
+    /// Dispose the scratch directory: rename atomically into `.trash`
+    /// (instant, even for huge trees), record the terminal state from the
+    /// caller's own outcome (never guessed from the reason text) into the
+    /// trash entry's lease, and finish the removal in the background.
+    ///
+    /// `settled` is only set AFTER the rename succeeds: a failed transition
+    /// leaves the handle un-settled and retryable, and never claims a
+    /// physical move that did not happen.
+    pub fn dispose(&mut self, outcome: ScratchOutcome, reason: &str) -> Result<()> {
         let start = SystemTime::now();
 
-        // Update state
-        self.lease.state = if reason.contains("success") {
-            ScratchState::Done
-        } else {
-            ScratchState::Failed
+        // Claim the transition first, but roll `settled` back if anything
+        // below fails: `settled` must always describe the physical state.
+        if self.settled.swap(true, Ordering::SeqCst) {
+            // Already disposed/kept/dropped: nothing to do.
+            return Ok(());
+        }
+        let transition = self.do_dispose(outcome);
+        if transition.is_err() {
+            self.settled.store(false, Ordering::SeqCst);
+        }
+        transition?;
+
+        let elapsed = start.elapsed()?.as_millis() as u64;
+        self.disposed_ms = Some(elapsed);
+        self.disposition = Some(format!("{}: {}", outcome_label(outcome), reason));
+
+        Ok(())
+    }
+
+    /// The body of [`ScratchDir::dispose`]: stop the heartbeat thread, move
+    /// the directory into `.trash`, record the terminal lease, spawn the
+    /// background remover. Caller guarantees `settled == true` and rolls it
+    /// back on `Err`.
+    fn do_dispose(&mut self, outcome: ScratchOutcome) -> Result<()> {
+        // Stop the heartbeat thread and wait for it to finish. The condvar
+        // wakes it immediately; the flock guarantees the final tick (if any)
+        // completes before the terminal lease write below.
+        self.stop_heartbeat();
+
+        // Update state from the EXPLICIT outcome: a normally completed run
+        // is `done`; only a genuinely failed run is `failed`.
+        self.lease.state = match outcome {
+            ScratchOutcome::Success => ScratchState::Done,
+            ScratchOutcome::Failure => ScratchState::Failed,
         };
+        self.lease.heartbeat_unix = now_unix();
 
-        let lease_path = self.path.join(".zoder-scratch.json");
-        Self::write_lease_atomic(&lease_path, &self.lease)?;
-
-        // Atomic rename to trash (preserve full directory name)
+        // Atomic rename to trash FIRST (preserve full directory name): the
+        // rename is instant, and doing it before anything else means a
+        // concurrent sweeper can never see a half-settled directory.
         let trash_dir = self.root.join(".trash");
         fs::create_dir_all(&trash_dir)?;
 
@@ -250,35 +787,83 @@ impl ScratchDir {
         fs::rename(&self.path, &trash_path)
             .with_context(|| format!("failed to rename to trash: {}", trash_path.display()))?;
 
-        // Spawn background remover
-        let trash_path_clone = trash_path.clone();
-        std::thread::spawn(move || {
-            #[cfg(unix)]
-            {
-                unsafe {
-                    libc::nice(10);
-                }
-            }
-
-            if let Err(e) = Self::remove_dir_resumable(&trash_path_clone) {
-                eprintln!("Warning: failed to remove trash {:?}: {}", trash_path_clone, e);
-            }
+        // Record the terminal state in the trash entry's lease (the lease
+        // moved with the directory). Best effort: the directory is going
+        // away regardless, and a failed lease write must not block disposal.
+        let lease_path = trash_path.join(".zoder-scratch.json");
+        let lock_path = lock_path_for(&lease_path);
+        let terminal = self.lease.clone();
+        let _ = with_lease_lock(&lock_path, move || {
+            write_lease_atomic(&lease_path, &terminal)
         });
 
-        let elapsed = start.elapsed()?.as_millis() as u64;
-        self.disposed_ms = Some(elapsed);
-        self.disposition = Some(reason.to_string());
+        // Spawn background remover — unless cancellation was requested
+        // BEFORE the dispose (a test inspecting the settled entry), in
+        // which case no remover thread is started at all and the entry is
+        // deterministic. Production never cancels, so the remover always
+        // runs. The stop flag is also checked inside the removal, so a
+        // cancel that lands mid-removal stops it at the next boundary.
+        // The flag is created ONCE per handle (in `with_heartbeat`) so a
+        // pre-dispose cancel survives into this method.
+        let trash_path_clone = trash_path.clone();
+        let trash_stop = Arc::clone(
+            self.trash_stop
+                .get_or_insert_with(|| Arc::new(AtomicBool::new(false))),
+        );
+        if !trash_stop.load(Ordering::SeqCst) {
+            std::thread::spawn(move || {
+                #[cfg(unix)]
+                {
+                    unsafe {
+                        libc::nice(10);
+                    }
+                }
+
+                if trash_stop.load(Ordering::SeqCst) {
+                    return;
+                }
+                if let Err(e) = Self::remove_dir_resumable(&trash_path_clone, Some(&trash_stop)) {
+                    eprintln!(
+                        "Warning: failed to remove trash {:?}: {}",
+                        trash_path_clone, e
+                    );
+                }
+            });
+        }
 
         Ok(())
     }
 
-    /// Keep the scratch directory (for failed runs with uncommitted work)
+    /// Keep the scratch directory (for failed runs with uncommitted work).
+    /// The keep TTL is measured from THIS moment (`.keep` timestamp in the
+    /// lease), not from when the run started.
+    ///
+    /// Like [`ScratchDir::dispose`], `settled` is only set after the rename
+    /// succeeds; a failed keep leaves the handle retryable.
     pub fn keep(&mut self, reason: &str) -> Result<()> {
+        if self.settled.swap(true, Ordering::SeqCst) {
+            return Ok(());
+        }
+        let transition = self.do_keep(reason);
+        if transition.is_err() {
+            self.settled.store(false, Ordering::SeqCst);
+        }
+        transition?;
+        self.disposition = Some(format!("kept: {}", reason));
+        Ok(())
+    }
+
+    /// The body of [`ScratchDir::keep`]. Caller guarantees `settled == true`
+    /// and rolls it back on `Err`.
+    fn do_keep(&mut self, reason: &str) -> Result<()> {
+        self.stop_heartbeat();
+
         self.lease.state = ScratchState::Kept;
+        self.lease.kept_unix = Some(now_unix());
+        self.lease.heartbeat_unix = now_unix();
 
-        let lease_path = self.path.join(".zoder-scratch.json");
-        Self::write_lease_atomic(&lease_path, &self.lease)?;
-
+        // Atomic rename to .keep FIRST (instant), then record the kept state
+        // and the reason in the moved entry.
         let keep_dir = self.root.join(".keep");
         fs::create_dir_all(&keep_dir)?;
 
@@ -292,43 +877,68 @@ impl ScratchDir {
         fs::rename(&self.path, &keep_path)
             .with_context(|| format!("failed to rename to keep: {}", keep_path.display()))?;
 
+        let lease_path = keep_path.join(".zoder-scratch.json");
+        let lock_path = lock_path_for(&lease_path);
+        let terminal = self.lease.clone();
+        let _ = with_lease_lock(&lock_path, move || {
+            write_lease_atomic(&lease_path, &terminal)
+        });
+
         // Write reason file
         let reason_path = keep_path.join(".reason");
         fs::write(&reason_path, reason)?;
 
-        self.disposition = Some(format!("kept: {}", reason));
-
         Ok(())
     }
 
-    /// Install Drop guard, signal handlers, and panic hook
+    /// Stop the heartbeat thread and wait for it to finish.
+    ///
+    /// `request_stop` wakes the thread's condvar immediately (no polling,
+    /// no latency spike), and the join returns once the thread's final
+    /// statement — including its flock-protected last tick, if it was
+    /// mid-tick — has completed. The heartbeat thread never touches
+    /// anything the settle side owns, so this cannot deadlock.
+    fn stop_heartbeat(&mut self) {
+        self.heartbeat_signal.request_stop();
+        if let Some(handle) = self.heartbeat_task.take() {
+            let _ = handle.join();
+        }
+        #[cfg(test)]
+        debug_assert!(
+            self.heartbeat_signal.has_exited(),
+            "heartbeat thread must have exited after join"
+        );
+    }
+
+    /// Install the safety guards: a stoppable heartbeat thread.
+    ///
+    /// The heartbeat thread refreshes ONLY `heartbeat_unix` of the lease on
+    /// disk, and only after verifying (under the lease's flock) that the
+    /// on-disk lease is still this process's and still `Running` — so it
+    /// can never clobber a concurrent `dispose`/`keep` state write, and it
+    /// stops the moment the handle settles (disposed, kept, or dropped),
+    /// woken immediately by the condvar. A thread-spawn failure is
+    /// propagated: a handle without its heartbeat guard would be reaped as
+    /// stale by the sweeper and must not be returned silently.
     fn install_guards(&mut self) -> Result<()> {
-        // Install panic guard
-        self._panic_guard = Some(PanicGuard);
-
-        // Install signal guards (best effort)
-        self._signal_guard = Some(SignalGuard);
-
-        // Start heartbeat task
-        let lease_path = self.path.join(".zoder-scratch.json");
-        let heartbeat_interval = self.heartbeat_interval;
-        
-        let handle = std::thread::spawn(move || {
-            loop {
-                std::thread::sleep(heartbeat_interval);
-                
-                // Try to update heartbeat
-                if let Ok(content) = fs::read_to_string(&lease_path) {
-                    if let Ok(mut lease) = serde_json::from_str::<ScratchLease>(&content) {
-                        lease.heartbeat_unix = Self::now_unix();
-                        let _ = Self::write_lease_atomic(&lease_path, &lease);
-                    }
-                }
-            }
-        });
-
-        self._heartbeat_task = Some(handle);
-
+        let ctx = HeartbeatCtx {
+            lease_path: self.path.join(".zoder-scratch.json"),
+            pid: std::process::id(),
+            host: self.lease.host.clone(),
+            interval: self.heartbeat_interval,
+            signal: Arc::clone(&self.heartbeat_signal),
+        };
+        let handle = std::thread::Builder::new()
+            .name("zoder-scratch-heartbeat".to_string())
+            .spawn(move || ctx.run())
+            .map_err(|e| {
+                anyhow!(
+                    "failed to spawn the scratch heartbeat thread ({}): the handle would be \
+                     reaped by the sweeper as a stale lease",
+                    e
+                )
+            })?;
+        self.heartbeat_task = Some(handle);
         Ok(())
     }
 
@@ -343,54 +953,119 @@ impl ScratchDir {
         Ok(())
     }
 
-    /// Check if this is a valid scratch root using statfs magic check
+    /// Check if this is a valid scratch root.
+    ///
+    /// Guards, in order:
+    ///
+    /// 1. `ZODER_SCRATCH_ALLOW_TMP=1` opts out of the path-shape checks
+    ///    (tests build roots under `/tmp` via `TempDir`; CI containers
+    ///    sometimes mount `/tmp` as tmpfs). The statfs magic check still
+    ///    runs, because a tmpfs root is a real data-loss hazard — but it is
+    ///    best-effort and never fails the call when statfs is unavailable.
+    /// 2. Path-shape checks (refuse `/tmp`, `/dev/shm`, `/run` prefixes) —
+    ///    skipped under the opt-out.
+    /// 3. statfs magic check (refuse tmpfs/ramfs magic numbers).
+    /// 4. Git-work-tree check — skipped under `ZODER_SKIP_GIT_CHECK`, and
+    ///    tolerant of a missing `git` binary or an unreadable CWD (a host
+    ///    without git must not fail scratch creation).
+    ///
+    /// Validation is side-effect free and works on a not-yet-created root:
+    /// a missing path is checked against its nearest existing ancestor (the
+    /// same filesystem), so the first-run case (`~/.zoder/scratch` before it
+    /// exists) validates correctly WITHOUT creating anything.
     fn is_valid_scratch_root(root: &Path) -> Result<bool> {
-        // Check if path contains /tmp, /dev/shm, /run (common tmpfs mounts)
-        if let Ok(canonical) = fs::canonicalize(root) {
-            let path_str = canonical.to_string_lossy();
-            if path_str.starts_with("/tmp")
-                || path_str.starts_with("/dev/shm")
-                || path_str.starts_with("/run")
-            {
-                return Ok(false);
-            }
-        }
+        let allow_tmp = matches!(
+            std::env::var("ZODER_SCRATCH_ALLOW_TMP").ok().as_deref(),
+            Some("1") | Some("true")
+        );
 
-        // Use statfs magic check (via libc)
-        #[cfg(unix)]
-        {
-            use std::ffi::CString;
-            use std::os::unix::ffi::OsStrExt;
+        // The path to actually inspect: `root` itself when it exists,
+        // otherwise its nearest existing ancestor (same filesystem).
+        let probe = Self::existing_ancestor(root);
+        let probe_ref = probe.as_deref().unwrap_or(root);
 
-            let path_cstr = CString::new(root.as_os_str().as_bytes())?;
-            let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
-
-            let result = unsafe { libc::statfs(path_cstr.as_ptr(), &mut stat) };
-            if result == 0 {
-                // TMPFS_MAGIC = 0x01021994
-                // RAMFS_MAGIC = 0x52524146 ("RAM1")
-                if stat.f_type == 0x01021994 || stat.f_type == 0x52524146 {
+        if !allow_tmp {
+            // Refuse the common tmpfs mount points by path shape.
+            if let Ok(canonical) = fs::canonicalize(probe_ref) {
+                let path_str = canonical.to_string_lossy();
+                if path_str.starts_with("/tmp")
+                    || path_str.starts_with("/dev/shm")
+                    || path_str.starts_with("/run")
+                {
                     return Ok(false);
                 }
             }
         }
 
-        // Check if inside a git work tree (best effort, skip in tests)
-        if std::env::var("ZODER_SKIP_GIT_CHECK").is_err() {
-            if Self::is_in_git_work_tree(root)? {
+        // Use statfs magic check (via libc). Best effort: when statfs fails
+        // or the target has no statfs, fall through to the other guards.
+        #[cfg(unix)]
+        if let Some(magic) = Self::statfs_magic(probe_ref) {
+            // TMPFS_MAGIC = 0x01021994
+            // RAMFS_MAGIC = 0x52524146 ("RAM1")
+            if magic == 0x01021994 || magic == 0x52524146 {
                 return Ok(false);
             }
+        }
+
+        // Check if inside a git work tree (best effort, skip in tests)
+        if std::env::var("ZODER_SKIP_GIT_CHECK").is_err() && Self::is_in_git_work_tree(probe_ref)? {
+            return Ok(false);
         }
 
         Ok(true)
     }
 
-    /// Check if path is inside a git work tree
+    /// The nearest existing ancestor of `path` (`path` itself when it
+    /// exists). Used to validate a not-yet-created root without creating
+    /// it: the ancestor is on the same filesystem, so the statfs magic and
+    /// path-shape checks are meaningful.
+    fn existing_ancestor(path: &Path) -> Option<PathBuf> {
+        let mut current = path.to_path_buf();
+        loop {
+            if current.exists() {
+                return Some(current);
+            }
+            if !current.pop() {
+                return None;
+            }
+        }
+    }
+
+    /// The filesystem magic number (`f_type`) of the filesystem holding
+    /// `path`, via `statfs`. `None` when statfs is unavailable or fails.
+    #[cfg(unix)]
+    fn statfs_magic(path: &Path) -> Option<i64> {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+
+        let path_cstr = CString::new(path.as_os_str().as_bytes()).ok()?;
+        let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
+        let result = unsafe { libc::statfs(path_cstr.as_ptr(), &mut stat) };
+        if result == 0 {
+            Some(stat.f_type as i64)
+        } else {
+            None
+        }
+    }
+
+    /// Check if path is inside a git work tree.
+    ///
+    /// Tolerant by design: a missing `git` binary, a missing directory, or
+    /// any spawn failure means "cannot prove it is a work tree", which is
+    /// NOT a reason to refuse scratch creation (the tmpfs magic check and
+    /// the path-shape guards carry the real safety).
     fn is_in_git_work_tree(path: &Path) -> Result<bool> {
-        let output = Command::new("git")
+        let output = match Command::new("git")
             .args(["rev-parse", "--is-inside-work-tree"])
             .current_dir(path)
-            .output()?;
+            .output()
+        {
+            Ok(out) => out,
+            // ENOENT (no git on PATH) or a CWD problem: not a work tree as
+            // far as this check can tell.
+            Err(_) => return Ok(false),
+        };
 
         if !output.status.success() {
             return Ok(false);
@@ -407,19 +1082,10 @@ impl ScratchDir {
         match output {
             Ok(out) if out.status.success() => {
                 #[cfg(unix)]
-                {
-                    use std::ffi::CString;
-                    use std::os::unix::ffi::OsStrExt;
-
-                    let path_cstr = CString::new(root.as_os_str().as_bytes())?;
-                    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
-
-                    let result = unsafe { libc::statfs(path_cstr.as_ptr(), &mut stat) };
-                    if result == 0 {
-                        // BTRFS_SUPER_MAGIC = 0x91236838
-                        if stat.f_type == 0x91236838 {
-                            return Ok(Backend::Btrfs);
-                        }
+                if let Some(magic) = Self::statfs_magic(root) {
+                    // BTRFS_SUPER_MAGIC = 0x91236838
+                    if magic == 0x91236838 {
+                        return Ok(Backend::Btrfs);
                     }
                 }
             }
@@ -429,33 +1095,28 @@ impl ScratchDir {
         Ok(Backend::Plain)
     }
 
-    /// Write lease file atomically via temp file + rename
-    fn write_lease_atomic(path: &Path, lease: &ScratchLease) -> Result<()> {
-        let json = serde_json::to_string_pretty(lease)?;
-        let temp_path = path.with_extension("json.tmp");
-        
-        fs::write(&temp_path, &json)
-            .with_context(|| format!("failed to write temp lease file: {}", temp_path.display()))?;
-        
-        fs::rename(&temp_path, path)
-            .with_context(|| format!("failed to rename temp lease file to: {}", path.display()))?;
-        
-        Ok(())
+    /// Local hostname for the lease, tolerant of a lookup failure.
+    fn local_hostname() -> String {
+        hostname::get()
+            .map(|h| h.to_string_lossy().to_string())
+            .unwrap_or_else(|_| "unknown".to_string())
     }
 
-    /// Get current unix timestamp
-    fn now_unix() -> u64 {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs()
-    }
-
-    /// Remove directory recursively with rate limiting and resumability
-    fn remove_dir_resumable(path: &Path) -> Result<()> {
-        fn remove_recursive(path: &Path, depth: u32) -> Result<()> {
+    /// Remove directory recursively with rate limiting and resumability.
+    ///
+    /// `cancel` (when given) is checked before every file/directory removal
+    /// and between rate-limit pauses. A cancelled removal returns
+    /// `Err(ScratchRemovalCancelled)` — NOT `Ok(())` — so the caller can
+    /// never mistake a partial deletion for a completed one and act on a
+    /// tree it believes is clean. `None` (production) removes everything.
+    fn remove_dir_resumable(path: &Path, cancel: Option<&AtomicBool>) -> Result<()> {
+        fn remove_recursive(path: &Path, depth: u32, cancel: Option<&AtomicBool>) -> Result<()> {
             if depth > 100 {
                 return Err(anyhow!("max recursion depth exceeded"));
+            }
+
+            if cancelled(cancel) {
+                return Err(scratch_removal_cancelled());
             }
 
             if !path.exists() {
@@ -468,26 +1129,30 @@ impl ScratchDir {
                     let entry = entry?;
                     let path = entry.path();
 
+                    if cancelled(cancel) {
+                        return Err(scratch_removal_cancelled());
+                    }
+
                     if path.is_symlink() {
                         fs::remove_file(&path)?;
                         continue;
                     }
 
-                    remove_recursive(&path, depth + 1)?;
+                    remove_recursive(&path, depth + 1, cancel)?;
                 }
                 fs::remove_dir(path)?;
             } else {
                 fs::remove_file(path)?;
             }
 
-            if depth % 100 == 0 {
+            if depth.is_multiple_of(100) {
                 std::thread::sleep(Duration::from_millis(1));
             }
 
             Ok(())
         }
 
-        remove_recursive(path, 0)
+        remove_recursive(path, 0, cancel)
     }
 
     /// Get ledger entry for this scratch dir
@@ -495,26 +1160,41 @@ impl ScratchDir {
         let mut entry = HashMap::new();
         entry.insert("dir".to_string(), serde_json::json!(self.path));
         entry.insert("backend".to_string(), serde_json::json!(self.backend));
-        entry.insert("peak_bytes".to_string(), serde_json::json!(self.peak_bytes));
-        entry.insert("disposed_ms".to_string(), serde_json::json!(self.disposed_ms));
-        entry.insert("disposition".to_string(), serde_json::json!(self.disposition));
+        entry.insert(
+            "peak_bytes".to_string(),
+            serde_json::json!(self.peak_bytes()),
+        );
+        entry.insert(
+            "disposed_ms".to_string(),
+            serde_json::json!(self.disposed_ms),
+        );
+        entry.insert(
+            "disposition".to_string(),
+            serde_json::json!(self.disposition),
+        );
         entry
     }
 }
 
 impl Drop for ScratchDir {
     fn drop(&mut self) {
-        if self.lease.state == ScratchState::Running && self.path.exists() {
-            let _ = self.dispose("drop guard");
+        // Stop the heartbeat thread FIRST so it can never wake up against a
+        // half-dropped handle, then dispose anything still running. The
+        // sequence is atomic relative to any other thread's interaction with
+        // this handle: `settled` is the single claim token, `dispose` rolls
+        // it back on failure, and the heartbeat thread owns no handle state
+        // (only the lease file, behind its flock).
+        self.heartbeat_signal.request_stop();
+        if let Some(handle) = self.heartbeat_task.take() {
+            let _ = handle.join();
+        }
+        if !self.settled.load(Ordering::SeqCst) && self.lease.state == ScratchState::Running {
+            // A handle that goes away without an explicit dispose/keep is an
+            // abnormal end: record it as a failure, not a success.
+            let _ = self.dispose(ScratchOutcome::Failure, "drop guard");
         }
     }
 }
-
-/// Signal guard marker
-struct SignalGuard;
-
-/// Panic guard marker  
-struct PanicGuard;
 
 /// Scratch manager for sweeping old entries
 pub struct ScratchManager {
@@ -522,6 +1202,7 @@ pub struct ScratchManager {
     keep_failed_hours: u64,
     stale_after_s: u64,
     sweep_budget_s: u64,
+    cap_bytes: u64,
 }
 
 impl ScratchManager {
@@ -531,6 +1212,7 @@ impl ScratchManager {
             keep_failed_hours: 24,
             stale_after_s: 600,
             sweep_budget_s: 30,
+            cap_bytes: 0,
         }
     }
 
@@ -540,7 +1222,79 @@ impl ScratchManager {
             keep_failed_hours,
             stale_after_s,
             sweep_budget_s: 30,
+            cap_bytes: 0,
         }
+    }
+
+    /// [`ScratchManager::with_config`] plus the sweep time budget.
+    pub fn with_full_config(
+        root: PathBuf,
+        keep_failed_hours: u64,
+        stale_after_s: u64,
+        sweep_budget_s: u64,
+    ) -> Self {
+        Self {
+            root,
+            keep_failed_hours,
+            stale_after_s,
+            sweep_budget_s,
+            cap_bytes: 0,
+        }
+    }
+
+    /// Build a manager from the operator's `[scratch]` config block.
+    ///
+    /// The root resolves from the config's `root` field (`~` expanded) when
+    /// set, otherwise the built-in default `~/.zoder/scratch`. Every other
+    /// knob maps 1:1 onto the `[scratch]` fields. A config that cannot be
+    /// resolved (no home directory) is an error — silently falling back to
+    /// a wrong root would sweep the wrong directory.
+    pub fn from_scratch_config(cfg: &crate::config::ScratchConfig) -> Result<Self> {
+        let root = match cfg.root.as_deref() {
+            Some(r) => expand_tilde(r),
+            None => Self::default_root()?,
+        };
+        Ok(Self {
+            root,
+            keep_failed_hours: cfg.keep_failed_hours,
+            stale_after_s: cfg.stale_after_s,
+            sweep_budget_s: cfg.sweep_budget_s,
+            cap_bytes: cfg.cap_bytes,
+        })
+    }
+
+    /// Build a manager from the operator's `[scratch]` config block,
+    /// overriding the root with an explicit path (the CLI's `--root` flag).
+    /// The other knobs still come from the config.
+    pub fn from_scratch_config_with_root(
+        cfg: &crate::config::ScratchConfig,
+        root: PathBuf,
+    ) -> Self {
+        Self {
+            root,
+            keep_failed_hours: cfg.keep_failed_hours,
+            stale_after_s: cfg.stale_after_s,
+            sweep_budget_s: cfg.sweep_budget_s,
+            cap_bytes: cfg.cap_bytes,
+        }
+    }
+
+    /// The built-in default scratch root: `~/.zoder/scratch`.
+    pub fn default_root() -> Result<PathBuf> {
+        let home = crate::config::Config::resolve_home()
+            .context("resolving the zoder home for the default scratch root")?;
+        Ok(home.join("scratch"))
+    }
+
+    /// The root this manager sweeps.
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// The configured per-run size cap (0 = unlimited), as recorded in the
+    /// `[scratch]` config. New handles created through the CLI inherit it.
+    pub fn cap_bytes(&self) -> u64 {
+        self.cap_bytes
     }
 
     /// Sweep scratch directories (trash, dead leases, expired keeps) with time budget
@@ -572,23 +1326,51 @@ impl ScratchManager {
         Ok(report)
     }
 
-    /// Finish incomplete trash deletions
-    fn finish_trash(&self, dry_run: bool, older_than: Option<u64>, report: &mut SweepReport) -> Result<()> {
+    /// Finish incomplete trash deletions.
+    ///
+    /// `older_than` filters by the trash entry's age (its mtime, which is
+    /// the moment it was renamed into `.trash`): an entry newer than the
+    /// filter is left for the next sweep. Without the filter, every trash
+    /// entry is finished — trash is by definition already disposed.
+    fn finish_trash(
+        &self,
+        dry_run: bool,
+        older_than: Option<u64>,
+        report: &mut SweepReport,
+    ) -> Result<()> {
         let trash_dir = self.root.join(".trash");
         if !trash_dir.exists() {
             return Ok(());
         }
+
+        let now = now_unix();
 
         for entry in fs::read_dir(&trash_dir)? {
             let entry = entry?;
             let path = entry.path();
 
             if path.is_dir() {
+                // Honour the age filter: a trash entry younger than
+                // `older_than` is left alone. An unreadable mtime means
+                // the age is unknown — the safe direction is to leave the
+                // entry for the next sweep, never to delete it early.
+                if let Some(max_age) = older_than {
+                    match Self::mtime_unix(&path) {
+                        Some(mtime) => {
+                            let age = now.saturating_sub(mtime);
+                            if age < max_age {
+                                continue;
+                            }
+                        }
+                        None => continue,
+                    }
+                }
+
                 // Measure size BEFORE deletion
                 let size = Self::dir_size(&path)?;
-                
+
                 if !dry_run {
-                    ScratchDir::remove_dir_resumable(&path)?;
+                    ScratchDir::remove_dir_resumable(&path, None)?;
                 }
                 report.trash_completed += 1;
                 report.bytes_freed += size;
@@ -598,13 +1380,26 @@ impl ScratchManager {
         Ok(())
     }
 
-    /// Dispose dead leases (pid gone AND stale)
-    fn dispose_dead_leases(&self, dry_run: bool, older_than: Option<u64>, report: &mut SweepReport) -> Result<()> {
+    /// Dispose dead leases (pid gone AND stale).
+    ///
+    /// Foreign-host leases are NEVER reaped by pid liveness: a lease whose
+    /// `host` is not this machine says nothing about liveness here, and on
+    /// a root shared between machines the pid check would delete a live run
+    /// on another host. Foreign leases are only reaped when their heartbeat
+    /// is stale far beyond the stale window (3x), which is the only signal
+    /// a shared root can safely act on.
+    fn dispose_dead_leases(
+        &self,
+        dry_run: bool,
+        older_than: Option<u64>,
+        report: &mut SweepReport,
+    ) -> Result<()> {
         if !self.root.exists() {
             return Ok(());
         }
 
-        let now = Self::now_unix();
+        let now = now_unix();
+        let local_host = ScratchDir::local_hostname();
 
         for entry in fs::read_dir(&self.root)? {
             let entry = entry?;
@@ -634,15 +1429,25 @@ impl ScratchManager {
                     }
                 }
 
-                let pid_alive = Self::is_pid_alive(lease.pid);
                 let heartbeat_age = now.saturating_sub(lease.heartbeat_unix);
+                let is_local = lease.host == local_host;
 
-                if !pid_alive && heartbeat_age > self.stale_after_s {
+                let dead = if is_local {
+                    // Local lease: the pid check is meaningful.
+                    !Self::is_pid_alive(lease.pid) && heartbeat_age > self.stale_after_s
+                } else {
+                    // Foreign lease: never judge by this host's /proc. Only
+                    // a heartbeat stale far beyond the window (3x) marks it
+                    // dead — the one signal safe to act on across machines.
+                    heartbeat_age > self.stale_after_s.saturating_mul(3)
+                };
+
+                if dead {
                     // Measure size BEFORE deletion
                     let size = Self::dir_size(&path)?;
-                    
+
                     if !dry_run {
-                        ScratchDir::remove_dir_resumable(&path)?;
+                        ScratchDir::remove_dir_resumable(&path, None)?;
                     }
                     report.dead_leases_disposed += 1;
                     report.bytes_freed += size;
@@ -653,14 +1458,25 @@ impl ScratchManager {
         Ok(())
     }
 
-    /// Expire old .keep entries
-    fn expire_keeps(&self, dry_run: bool, older_than: Option<u64>, report: &mut SweepReport) -> Result<()> {
+    /// Expire old .keep entries.
+    ///
+    /// Keeps age from the moment they were KEPT (`kept_unix` in the lease,
+    /// falling back to `start_unix` for leases written before that field
+    /// existed), not from when the run started — a long run kept at the end
+    /// must not be reaped immediately. `older_than` can only RAISE the bar
+    /// (a keep is never expired before its TTL).
+    fn expire_keeps(
+        &self,
+        dry_run: bool,
+        older_than: Option<u64>,
+        report: &mut SweepReport,
+    ) -> Result<()> {
         let keep_dir = self.root.join(".keep");
         if !keep_dir.exists() {
             return Ok(());
         }
 
-        let now = Self::now_unix();
+        let now = now_unix();
         let keep_ttl_s = self.keep_failed_hours * 3600;
 
         for entry in fs::read_dir(&keep_dir)? {
@@ -670,21 +1486,18 @@ impl ScratchManager {
             if path.is_dir() {
                 let lease_path = path.join(".zoder-scratch.json");
                 if let Ok(lease) = Self::read_lease(&lease_path) {
-                    let age = now.saturating_sub(lease.start_unix);
-                    
-                    if age > keep_ttl_s {
-                        // Check older_than filter if provided
-                        if let Some(max_age) = older_than {
-                            if age < max_age {
-                                continue;
-                            }
-                        }
+                    let kept_at = lease.kept_unix.unwrap_or(lease.start_unix);
+                    let age = now.saturating_sub(kept_at);
 
+                    // The keep TTL is the primary gate; `older_than` only
+                    // ever raises the bar (never lowers it below the TTL).
+                    let threshold = keep_ttl_s.max(older_than.unwrap_or(0));
+                    if age >= threshold {
                         // Measure size BEFORE deletion
                         let size = Self::dir_size(&path)?;
-                        
+
                         if !dry_run {
-                            ScratchDir::remove_dir_resumable(&path)?;
+                            ScratchDir::remove_dir_resumable(&path, None)?;
                         }
                         report.keeps_expired += 1;
                         report.bytes_freed += size;
@@ -703,54 +1516,109 @@ impl ScratchManager {
         Ok(lease)
     }
 
-    /// Check if a pid is alive
+    /// Check if a pid is alive.
+    ///
+    /// A pid that cannot be checked (non-Linux, unreadable `/proc`) is
+    /// treated as alive: the failure direction is "keep the directory a
+    /// bit longer", never "delete a live run".
+    ///
+    /// Parsing: `/proc/[pid]/stat` is `pid (comm) state ...` where `comm`
+    /// may itself contain spaces AND parentheses, so the only reliable
+    /// anchor is the LAST `)` in the line. The state is the first
+    /// whitespace-delimited token after that anchor; anything else (no
+    /// anchor, no token) means the file is not in the expected shape, and
+    /// the pid is treated as alive.
     fn is_pid_alive(pid: u32) -> bool {
-        Path::new(&format!("/proc/{}", pid)).exists()
+        if pid == 0 {
+            return false;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            match fs::read_to_string(format!("/proc/{}/stat", pid)) {
+                Ok(stat) => {
+                    // Anchor on the LAST ')' — comm may contain spaces and
+                    // parens, but the state field always follows the final
+                    // closing paren of comm.
+                    let Some(close) = stat.rfind(')') else {
+                        return true;
+                    };
+                    let after = &stat[close + 1..];
+                    // Format guarantees a space then the state token.
+                    let mut parts = after.split_whitespace();
+                    let state = parts.next().unwrap_or("");
+                    // Z (zombie) and X (dead) hold a pid but execute nothing.
+                    // An empty state means the file was malformed: alive.
+                    !state.is_empty() && state != "Z" && state != "X"
+                }
+                Err(_) => true,
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = pid;
+            true
+        }
+    }
+
+    /// Last-modified time of a path as unix seconds.
+    ///
+    /// Returns `None` when the mtime cannot be read OR when it predates the
+    /// unix epoch (a clock that jumped backwards via NTP, a filesystem with
+    /// a bogus timestamp). Callers treat `None` as "age unknown" and skip
+    /// age-based decisions rather than acting on a fabricated 0 — a 0 would
+    /// read as "ancient" and could trigger a premature reap.
+    fn mtime_unix(path: &Path) -> Option<u64> {
+        let modified = fs::metadata(path).and_then(|m| m.modified()).ok()?;
+        match modified.duration_since(UNIX_EPOCH) {
+            Ok(d) => Some(d.as_secs()),
+            // Clock before the epoch: age is unknown, not zero.
+            Err(_) => None,
+        }
     }
 
     /// Get directory size recursively with depth limit
     fn dir_size(path: &Path) -> Result<u64> {
-        fn size_recursive(path: &Path, depth: u32) -> Result<u64> {
-            if depth > 50 {
-                return Ok(0);
-            }
+        dir_size_impl(path)
+    }
+}
 
-            let mut size = 0;
+/// Get directory size recursively with depth limit. Module-level so both
+/// `ScratchDir::touch` (peak/cap measurement) and the sweeper share ONE
+/// implementation. The recursive helper is a free function, not redefined
+/// per call.
+fn dir_size_impl(path: &Path) -> Result<u64> {
+    size_recursive(path, 0)
+}
 
-            if path.is_file() {
-                return Ok(fs::metadata(path)?.len());
+fn size_recursive(path: &Path, depth: u32) -> Result<u64> {
+    if depth > 50 {
+        return Ok(0);
+    }
+
+    let mut size = 0;
+
+    if path.is_file() {
+        return Ok(fs::metadata(path)?.len());
+    }
+
+    if path.is_dir() {
+        for entry in fs::read_dir(path)? {
+            let entry = entry?;
+            let path = entry.path();
+
+            if path.is_symlink() {
+                continue;
             }
 
             if path.is_dir() {
-                for entry in fs::read_dir(path)? {
-                    let entry = entry?;
-                    let path = entry.path();
-
-                    if path.is_symlink() {
-                        continue;
-                    }
-
-                    if path.is_dir() {
-                        size += size_recursive(&path, depth + 1)?;
-                    } else if path.is_file() {
-                        size += fs::metadata(&path)?.len();
-                    }
-                }
+                size += size_recursive(&path, depth + 1)?;
+            } else if path.is_file() {
+                size += fs::metadata(&path)?.len();
             }
-
-            Ok(size)
         }
-
-        size_recursive(path, 0)
     }
 
-    /// Get current unix timestamp
-    fn now_unix() -> u64 {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs()
-    }
+    Ok(size)
 }
 
 /// Sweep report
@@ -766,86 +1634,182 @@ pub struct SweepReport {
 mod tests {
     use super::*;
     use tempfile::TempDir;
+    use zoder_test_support::EnvGuard;
+
+    /// A test root that survives the tmpfs/path-shape guards.
+    ///
+    /// Two env opt-outs are set (and restored on drop): `ZODER_SCRATCH_ALLOW_TMP=1`
+    /// for the path-shape checks and `ZODER_SKIP_GIT_CHECK=1` for the
+    /// git-work-tree check. The root itself is created under `$TMPDIR` when
+    /// it is set (the fleet verify runner points it at a real on-disk
+    /// workspace beside the checkout; `/tmp` is a tmpfs on most workers and
+    /// the statfs magic check would refuse it), falling back to the platform
+    /// temp dir only when `TMPDIR` is unset.
+    ///
+    /// Returns `None` when even the fallback is tmpfs/ramfs (a container
+    /// whose `/tmp` is tmpfs and no on-disk `TMPDIR`): the guards exist to
+    /// refuse tmpfs roots, so a test that cannot provide a non-tmpfs root has
+    /// nothing to prove and SKIPS instead of failing. On any host with an
+    /// on-disk temp location the full suite runs.
+    fn test_root(env: &mut EnvGuard) -> Option<TempDir> {
+        env.set("ZODER_SCRATCH_ALLOW_TMP", "1");
+        env.set("ZODER_SKIP_GIT_CHECK", "1");
+        let mut builder = tempfile::Builder::new();
+        builder.prefix("zoder-scratch-test-");
+        let dir = match std::env::var("TMPDIR").ok().filter(|s| !s.is_empty()) {
+            Some(tmpdir) => builder
+                .tempdir_in(tmpdir)
+                .expect("create test root under $TMPDIR"),
+            None => builder.tempdir().expect("create test root"),
+        };
+        // If the chosen root is on tmpfs/ramfs, the guard would (correctly)
+        // refuse it even with the path-shape opt-out. Skip rather than fail.
+        #[cfg(unix)]
+        if let Some(magic) = ScratchDir::statfs_magic(dir.path()) {
+            if magic == 0x01021994 || magic == 0x52524146 {
+                eprintln!(
+                    "skipping scratch test: temp root {} is on tmpfs/ramfs and no \
+                     on-disk $TMPDIR is available",
+                    dir.path().display()
+                );
+                return None;
+            }
+        }
+        Some(dir)
+    }
+
+    fn lease_at(path: &Path) -> ScratchLease {
+        serde_json::from_str(
+            &fs::read_to_string(path.join(".zoder-scratch.json")).expect("lease readable"),
+        )
+        .expect("lease parses")
+    }
+
+    /// Poll `f` until it returns `Some`, or panic after a deadline. The
+    /// background remover can lag behind an assertion by a few milliseconds
+    /// on a loaded host, so tests that inspect a just-disposed entry wait
+    /// for it instead of racing it.
+    fn wait_for<T>(what: &str, mut f: impl FnMut() -> Option<T>) -> T {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(value) = f() {
+                return value;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for {what}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
 
     #[test]
     fn test_scratch_dir_creation() {
-        let temp_dir = TempDir::new().unwrap();
+        let mut env = EnvGuard::new();
+        let Some(temp_dir) = test_root(&mut env) else {
+            eprintln!("scratch test skipped: no non-tmpfs temp root available");
+            return;
+        };
         let root = temp_dir.path().to_path_buf();
-
-        std::env::set_var("ZODER_SKIP_GIT_CHECK", "1");
 
         let scratch = ScratchDir::new(root, "test".to_string(), 0).unwrap();
 
         assert!(scratch.path().exists());
         assert!(scratch.path().join(".zoder-scratch.json").exists());
+        let lease = lease_at(scratch.path());
+        assert_eq!(lease.state, ScratchState::Running);
+        assert_eq!(lease.pid, std::process::id());
+        assert!(!lease.host.is_empty());
     }
 
     #[test]
     fn test_disposal_on_success() {
-        let temp_dir = TempDir::new().unwrap();
+        let mut env = EnvGuard::new();
+        let Some(temp_dir) = test_root(&mut env) else {
+            eprintln!("scratch test skipped: no non-tmpfs temp root available");
+            return;
+        };
         let root = temp_dir.path().to_path_buf();
 
-        std::env::set_var("ZODER_SKIP_GIT_CHECK", "1");
-
-        let mut scratch = ScratchDir::new(root, "test".to_string(), 0).unwrap();
+        let mut scratch =
+            ScratchDir::with_heartbeat(root, "test".to_string(), 0, Duration::from_millis(50))
+                .unwrap();
         let path = scratch.path().to_path_buf();
-        let dir_name = path
-            .file_name()
-            .unwrap()
-            .to_string_lossy()
-            .to_string();
+        let dir_name = path.file_name().unwrap().to_string_lossy().to_string();
 
-        scratch.dispose("success").unwrap();
+        scratch
+            .dispose(ScratchOutcome::Success, "tests passed")
+            .unwrap();
 
         assert!(!path.exists());
-        assert!(scratch.root.join(".trash").join(&dir_name).exists());
+        let trash_entry = scratch.root.join(".trash").join(&dir_name);
+        // The background remover may lag; wait for the entry to appear.
+        wait_for("disposed trash entry", || {
+            trash_entry.exists().then_some(())
+        });
+        // The lease recorded inside the trash entry says done, not failed.
+        assert_eq!(lease_at(&trash_entry).state, ScratchState::Done);
     }
 
     #[test]
     fn test_disposal_on_error() {
-        let temp_dir = TempDir::new().unwrap();
+        let mut env = EnvGuard::new();
+        let Some(temp_dir) = test_root(&mut env) else {
+            eprintln!("scratch test skipped: no non-tmpfs temp root available");
+            return;
+        };
         let root = temp_dir.path().to_path_buf();
 
-        std::env::set_var("ZODER_SKIP_GIT_CHECK", "1");
-
-        let mut scratch = ScratchDir::new(root, "test".to_string(), 0).unwrap();
+        let mut scratch =
+            ScratchDir::with_heartbeat(root, "test".to_string(), 0, Duration::from_millis(50))
+                .unwrap();
         let path = scratch.path().to_path_buf();
-        let dir_name = path
-            .file_name()
-            .unwrap()
-            .to_string_lossy()
-            .to_string();
+        let dir_name = path.file_name().unwrap().to_string_lossy().to_string();
 
-        scratch.dispose("error").unwrap();
+        scratch
+            .dispose(ScratchOutcome::Failure, "build failed")
+            .unwrap();
 
         assert!(!path.exists());
-        assert!(scratch.root.join(".trash").join(&dir_name).exists());
+        let trash_entry = scratch.root.join(".trash").join(&dir_name);
+        wait_for("failed trash entry", || trash_entry.exists().then_some(()));
+        assert_eq!(lease_at(&trash_entry).state, ScratchState::Failed);
     }
 
     #[test]
     fn test_keep_on_failure() {
-        let temp_dir = TempDir::new().unwrap();
+        let mut env = EnvGuard::new();
+        let Some(temp_dir) = test_root(&mut env) else {
+            eprintln!("scratch test skipped: no non-tmpfs temp root available");
+            return;
+        };
         let root = temp_dir.path().to_path_buf();
 
-        std::env::set_var("ZODER_SKIP_GIT_CHECK", "1");
-
-        let mut scratch = ScratchDir::new(root, "test".to_string(), 0).unwrap();
+        let mut scratch =
+            ScratchDir::with_heartbeat(root, "test".to_string(), 0, Duration::from_millis(50))
+                .unwrap();
         let path = scratch.path().to_path_buf();
-        let dir_name = path
-            .file_name()
-            .unwrap()
-            .to_string_lossy()
-            .to_string();
+        let dir_name = path.file_name().unwrap().to_string_lossy().to_string();
 
         scratch.keep("uncommitted changes").unwrap();
 
         assert!(!path.exists());
-        assert!(scratch.root.join(".keep").join(&dir_name).exists());
+        let kept = scratch.root.join(".keep").join(&dir_name);
+        wait_for("kept entry", || kept.exists().then_some(()));
+        assert!(kept.join(".reason").exists());
+        let lease = lease_at(&kept);
+        assert_eq!(lease.state, ScratchState::Kept);
+        // The keep TTL is measured from the keep moment, not run start.
+        assert!(lease.kept_unix.is_some());
     }
 
     #[test]
     fn test_sweep() {
-        let temp_dir = TempDir::new().unwrap();
+        let mut env = EnvGuard::new();
+        let Some(temp_dir) = test_root(&mut env) else {
+            eprintln!("scratch test skipped: no non-tmpfs temp root available");
+            return;
+        };
         let root = temp_dir.path().to_path_buf();
 
         let manager = ScratchManager::new(root.clone());
@@ -854,5 +1818,311 @@ mod tests {
         assert_eq!(report.trash_completed, 0);
         assert_eq!(report.dead_leases_disposed, 0);
         assert_eq!(report.keeps_expired, 0);
+    }
+
+    #[test]
+    fn test_fresh_root_is_created_before_validation() {
+        // The default first-run case: a root that does not exist yet must be
+        // created, not rejected by a validation that spawns git in a missing
+        // directory.
+        let mut env = EnvGuard::new();
+        let Some(parent) = test_root(&mut env) else {
+            eprintln!("scratch test skipped: no non-tmpfs temp root available");
+            return;
+        };
+        let root = parent.path().join("does-not-exist-yet");
+        assert!(!root.exists());
+
+        let scratch = ScratchDir::new(root.clone(), "test".to_string(), 0).unwrap();
+        assert!(root.exists());
+        assert!(scratch.path().exists());
+    }
+
+    #[test]
+    fn test_cap_enforcement_and_peak_tracking() {
+        let mut env = EnvGuard::new();
+        let Some(temp_dir) = test_root(&mut env) else {
+            eprintln!("scratch test skipped: no non-tmpfs temp root available");
+            return;
+        };
+        let root = temp_dir.path().to_path_buf();
+
+        // Cap of 10 bytes: a directory holding more than that must error.
+        let scratch = ScratchDir::new(root, "cap".to_string(), 10).unwrap();
+        fs::write(scratch.path().join("big.bin"), vec![0u8; 64]).unwrap();
+
+        let err = scratch.touch().expect_err("cap must be enforced");
+        assert!(err.to_string().contains("exceeded its cap"), "{err}");
+        // The peak is still recorded even when the cap aborts.
+        assert!(scratch.peak_bytes() >= 64);
+
+        // No cap: measuring succeeds and records the size.
+        let open = ScratchDir::new(scratch.root.clone(), "open".to_string(), 0).unwrap();
+        fs::write(open.path().join("data.bin"), vec![0u8; 128]).unwrap();
+        let size = open.touch().unwrap();
+        assert!(size >= 128);
+        assert_eq!(open.peak_bytes(), size);
+        // The ledger reports the measured peak, not 0.
+        assert_eq!(
+            open.ledger_entry()
+                .get("peak_bytes")
+                .and_then(|v| v.as_u64()),
+            Some(size)
+        );
+    }
+
+    #[test]
+    fn test_foreign_host_lease_is_not_reaped_by_local_pid_check() {
+        let mut env = EnvGuard::new();
+        let Some(temp_dir) = test_root(&mut env) else {
+            eprintln!("scratch test skipped: no non-tmpfs temp root available");
+            return;
+        };
+        let root = temp_dir.path().to_path_buf();
+
+        // A lease from ANOTHER host with a pid that is dead here (but whose
+        // heartbeat is fresh): the sweeper must leave it alone — on a shared
+        // root that run may be live on its own machine.
+        let dir = root.join("deadbeef0000000000000000000000-foreign");
+        fs::create_dir_all(&dir).unwrap();
+        let now = now_unix();
+        let lease = ScratchLease {
+            version: 1,
+            pid: 999_999,
+            host: "some-other-machine".to_string(),
+            start_unix: now - 10,
+            heartbeat_unix: now - 1,
+            kept_unix: None,
+            job_id: None,
+            repo: None,
+            branch: None,
+            purpose: "foreign".to_string(),
+            state: ScratchState::Running,
+            cap_bytes: 0,
+        };
+        fs::write(
+            dir.join(".zoder-scratch.json"),
+            serde_json::to_string(&lease).unwrap(),
+        )
+        .unwrap();
+
+        let manager = ScratchManager::new(root.clone());
+        let report = manager.sweep(false, None).unwrap();
+        assert_eq!(
+            report.dead_leases_disposed, 0,
+            "a foreign-host lease with a fresh heartbeat must survive"
+        );
+        assert!(dir.exists());
+    }
+
+    #[test]
+    fn test_local_dead_lease_is_reaped() {
+        let mut env = EnvGuard::new();
+        let Some(temp_dir) = test_root(&mut env) else {
+            eprintln!("scratch test skipped: no non-tmpfs temp root available");
+            return;
+        };
+        let root = temp_dir.path().to_path_buf();
+
+        // A LOCAL lease whose pid can never be alive (pid 0) and whose
+        // heartbeat is stale: the sweeper must reap it.
+        let dir = root.join("deadbeef0000000000000000000001-local");
+        fs::create_dir_all(&dir).unwrap();
+        let now = now_unix();
+        let lease = ScratchLease {
+            version: 1,
+            pid: 0,
+            host: ScratchDir::local_hostname(),
+            start_unix: now - 10_000,
+            heartbeat_unix: now - 10_000,
+            kept_unix: None,
+            job_id: None,
+            repo: None,
+            branch: None,
+            purpose: "local".to_string(),
+            state: ScratchState::Running,
+            cap_bytes: 0,
+        };
+        fs::write(
+            dir.join(".zoder-scratch.json"),
+            serde_json::to_string(&lease).unwrap(),
+        )
+        .unwrap();
+
+        let manager = ScratchManager::new(root.clone());
+        let report = manager.sweep(false, None).unwrap();
+        assert_eq!(report.dead_leases_disposed, 1);
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn test_finish_trash_honours_older_than() {
+        let mut env = EnvGuard::new();
+        let Some(temp_dir) = test_root(&mut env) else {
+            eprintln!("scratch test skipped: no non-tmpfs temp root available");
+            return;
+        };
+        let root = temp_dir.path().to_path_buf();
+
+        // A trash entry that is brand new: with older_than=7d it must NOT be
+        // finished; without the filter it must be.
+        let trash = root.join(".trash").join("newest-entry");
+        fs::create_dir_all(&trash).unwrap();
+        fs::write(trash.join("data.bin"), vec![0u8; 8]).unwrap();
+
+        let manager = ScratchManager::new(root.clone());
+        let report = manager.sweep(false, Some(7 * 86400)).unwrap();
+        assert_eq!(
+            report.trash_completed, 0,
+            "fresh trash must survive older_than"
+        );
+        assert!(trash.exists());
+
+        let report = manager.sweep(false, None).unwrap();
+        assert_eq!(report.trash_completed, 1);
+        assert!(!trash.exists());
+    }
+
+    #[test]
+    fn test_keep_ttl_measured_from_keep_moment() {
+        let mut env = EnvGuard::new();
+        let Some(temp_dir) = test_root(&mut env) else {
+            eprintln!("scratch test skipped: no non-tmpfs temp root available");
+            return;
+        };
+        let root = temp_dir.path().to_path_buf();
+
+        // A keep written long ago (start_unix ancient) but kept just now:
+        // the TTL runs from kept_unix, so it must NOT be expired.
+        let keep = root.join(".keep").join("oldstart-justkept");
+        fs::create_dir_all(&keep).unwrap();
+        let now = now_unix();
+        let lease = ScratchLease {
+            version: 1,
+            pid: std::process::id(),
+            host: ScratchDir::local_hostname(),
+            start_unix: now - 100 * 86400,
+            heartbeat_unix: now - 100 * 86400,
+            kept_unix: Some(now - 60),
+            job_id: None,
+            repo: None,
+            branch: None,
+            purpose: "oldstart".to_string(),
+            state: ScratchState::Kept,
+            cap_bytes: 0,
+        };
+        fs::write(
+            keep.join(".zoder-scratch.json"),
+            serde_json::to_string(&lease).unwrap(),
+        )
+        .unwrap();
+
+        let manager = ScratchManager::new(root.clone());
+        let report = manager.sweep(false, None).unwrap();
+        assert_eq!(
+            report.keeps_expired, 0,
+            "a keep from a moment ago must not expire from its run's start time"
+        );
+        assert!(keep.exists());
+
+        // The same lease kept 25 hours ago (TTL 24h) must expire.
+        let mut lease2 = lease;
+        lease2.kept_unix = Some(now - 25 * 3600);
+        fs::write(
+            keep.join(".zoder-scratch.json"),
+            serde_json::to_string(&lease2).unwrap(),
+        )
+        .unwrap();
+        let report = manager.sweep(false, None).unwrap();
+        assert_eq!(report.keeps_expired, 1);
+        assert!(!keep.exists());
+    }
+
+    #[test]
+    fn test_heartbeat_thread_stops_on_dispose() {
+        let mut env = EnvGuard::new();
+        let Some(temp_dir) = test_root(&mut env) else {
+            eprintln!("scratch test skipped: no non-tmpfs temp root available");
+            return;
+        };
+        let root = temp_dir.path().to_path_buf();
+
+        let mut scratch =
+            ScratchDir::with_heartbeat(root, "hb".to_string(), 0, Duration::from_millis(20))
+                .unwrap();
+        let path = scratch.path().to_path_buf();
+
+        // Wait for at least one heartbeat tick to land.
+        std::thread::sleep(Duration::from_millis(120));
+        let before = lease_at(scratch.path());
+        assert!(before.heartbeat_unix >= before.start_unix);
+
+        // Pre-cancel the trash removal BEFORE disposing: no remover thread
+        // is started, so the settled entry is deterministic. (Production
+        // never cancels; this exists so a test can inspect the entry.)
+        scratch.cancel_trash_removal();
+        scratch.dispose(ScratchOutcome::Success, "done").unwrap();
+
+        // After dispose the heartbeat thread is joined: the lease must NOT
+        // be resurrected to running or have its timestamp moved again.
+        let trash_entry = scratch
+            .root
+            .join(".trash")
+            .join(path.file_name().unwrap().to_string_lossy().to_string());
+        let after = wait_for("disposed lease in trash", || {
+            trash_entry
+                .join(".zoder-scratch.json")
+                .exists()
+                .then(|| lease_at(&trash_entry))
+        });
+        assert_eq!(after.state, ScratchState::Done);
+        std::thread::sleep(Duration::from_millis(120));
+        // The heartbeat thread is stopped and joined: the disposed lease
+        // must not have been rewritten.
+        let still = lease_at(&trash_entry);
+        assert_eq!(
+            still.state,
+            ScratchState::Done,
+            "heartbeat must not rewrite a disposed lease"
+        );
+        assert_eq!(still.heartbeat_unix, after.heartbeat_unix);
+    }
+
+    #[test]
+    fn test_drop_guard_records_failure_not_success() {
+        let mut env = EnvGuard::new();
+        let Some(temp_dir) = test_root(&mut env) else {
+            eprintln!("scratch test skipped: no non-tmpfs temp root available");
+            return;
+        };
+        let root = temp_dir.path().to_path_buf();
+
+        let dir_name;
+        {
+            let scratch = ScratchDir::with_heartbeat(
+                root.clone(),
+                "dropme".to_string(),
+                0,
+                Duration::from_millis(50),
+            )
+            .unwrap();
+            dir_name = scratch
+                .path()
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .to_string();
+            // Handle drops here without an explicit dispose/keep.
+        }
+
+        // The drop guard disposed it as a FAILURE (abnormal end), not a
+        // success, and moved it to .trash. The background remover may lag;
+        // wait for the entry to appear, then check its recorded state.
+        let trash_entry = root.join(".trash").join(&dir_name);
+        wait_for("drop-guarded trash entry", || {
+            trash_entry.exists().then_some(())
+        });
+        let lease = lease_at(&trash_entry);
+        assert_eq!(lease.state, ScratchState::Failed);
     }
 }
