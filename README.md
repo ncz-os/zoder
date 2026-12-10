@@ -163,9 +163,11 @@ channel consists of three parts:
 **1. Status tracking (zoder → Hive)**
 
 Zoder maintains `<scratch_root>/.status.json` with volume statistics, active
-runs, and last operations. The file is updated atomically every 15 seconds and
-on each event (sweep, dispose, command). The worker folds a compact summary
-(< 700 bytes) into heartbeat metadata for Hive to consume.
+runs, and last operations. In this tree the file is written by the CLI: each
+`zoder scratch reap-command` refreshes it before and after sweeping, and
+`zoder scratch status` recomputes it on read. There is no background heartbeat
+publisher here yet, so the file is not refreshed on a 15-second timer; it
+reflects the last `reap-command`/`status` invocation.
 
 Schema:
 ```json
@@ -210,14 +212,20 @@ Schema:
 
 **2. Command execution (Hive → zoder)**
 
-Hive can request scratch reaping via heartbeat directives. The worker writes
-commands to `<scratch_root>/.commands/<id>.json`, which running zoder processes
-pick up within 15 seconds. Commands specify intensity levels:
+Hive can request scratch reaping by writing commands to
+`<scratch_root>/.commands/<id>.json`, following the same schema the CLI's
+`--command-id` path uses. In this tree there is no long-running poller that
+watches `.commands/`; the `CommandWatcher` (`check_new_commands` /
+`mark_done`) and the `.commands/` layout are provided for a worker to drive,
+and the CLI executes one command per `reap-command` invocation. Commands
+specify intensity levels:
 
 - **normal**: Finish `.trash`, expire `.keep`, sweep dead leases
-- **preemptive**: Normal plus dispose finished runs older than threshold
-- **emergency**: Preemptive plus dispose clean `.keep` entries, refuse new
-  scratch dirs until free space recovers
+- **preemptive**: Normal plus finish aged `.trash` entries older than the
+  threshold in one pass (they are aged from the moment they were disposed)
+- **emergency**: Preemptive plus create `.refuse-new` to block new scratch
+  dirs while free space stays below `target_free_pct`, and remove it once
+  space recovers
 
 Command schema:
 ```json
@@ -252,9 +260,16 @@ zoder scratch reap --older-than 24h
 - Never deletes uncommitted or unpushed work at any level (stays in `.keep`)
 - Emergency mode creates `.refuse-new` to block new scratch creation until
   free space recovers
-- All commands are idempotent (same ID acts once)
-- Malformed commands are recorded as failed but never crash the run
-- Command history kept in `.commands/done/` (last 50 entries)
+- A `--command-id` is executed at most once: if the status file's
+  `last_command.id` matches, the CLI skips the sweep and reports the original
+  status and exit code (0 done, 3 partial, 4 refused). This remembers the most
+  recent id only; a newer command overwrites that slot, so an older id is not
+  separately remembered.
+- Malformed command files are skipped with a warning and are not recorded as
+  failed. A malformed sibling lease never aborts a status refresh, and a
+  failed status refresh does not stop the honored id from being saved.
+- `CommandWatcher` history is kept in `.commands/done/` (last 50 entries) when
+  a caller drives `mark_done`; the CLI itself does not move command files.
 
 **Configuration:**
 
