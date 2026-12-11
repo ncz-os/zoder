@@ -404,18 +404,29 @@ fn render_status(root: &Path, json: bool, out: &mut String) -> Result<()> {
     // failure falls back to whatever was on disk rather than erroring the
     // read-only status command.
     //
-    // The refreshed file is written only while no reap command holds the
-    // root lock: a command records its id in the same file, and a status
-    // read that loaded the file before the command finished and saved it
-    // after would erase that id (a retry would then sweep again). While a
-    // command runs the status is still computed and reported, just not
-    // persisted.
+    // The lock is held for the ENTIRE read-refresh-(save) cycle, never
+    // dropped before the refresh: the lock is what makes the read-modify-
+    // write atomic against a concurrent reap command. The lock is taken
+    // non-blocking (`try_lock`): a status read must never queue behind a
+    // running command (up to the 15-minute reap wait).
+    //
+    // Two cases, both safe:
+    // - A reap command HOLDS the lock (`reap_lock.is_some()`): the status
+    //   is recomputed in memory and reported, but NOT persisted, so the
+    //   command's recorded id (written to the same file) can never be
+    //   overwritten by this read.
+    // - The lock is FREE: the whole read-refresh-save cycle runs under the
+    //   lock, so no other writer can interleave, and the refreshed stats
+    //   are persisted.
     let reap_lock = zoder_core::scratch_status::try_lock_reap_command(root)?;
     let mut status = if root.join(".status.json").exists() {
         ScratchStatus::load(root)?
     } else {
         ScratchStatus::new(root)?
     };
+    // `update` recomputes and saves; `refresh` recomputes in memory only.
+    // A command holding the lock gets the in-memory path (no save); a free
+    // lock gets the persisting path, all under the lock.
     let refreshed = if reap_lock.is_some() {
         status.update(root)
     } else {
@@ -424,6 +435,8 @@ fn render_status(root: &Path, json: bool, out: &mut String) -> Result<()> {
     if let Err(e) = refreshed {
         eprintln!("warning: failed to refresh scratch status: {}", e);
     }
+    // The lock guard is dropped HERE, after the refresh/save cycle, so the
+    // lock is held across the whole read-modify-write.
     drop(reap_lock);
 
     if json {
@@ -507,6 +520,17 @@ fn execute_reap_command(
         ScratchStatus::new(root)?
     };
 
+    // Refresh the live filesystem statistics BEFORE the idempotence check
+    // and before any decision that reads free space. The status file can
+    // carry stale `total_bytes`/`free_bytes` (written by an earlier command
+    // or a crash); deciding "already honored, report current_free_pct" or
+    // the refuse-new lifecycle from stale totals would report a wrong free
+    // percentage. A refresh failure here is not fatal: the stored values
+    // are the fallback, and the post-sweep refresh re-reads them anyway.
+    if let Err(e) = status.compute_filesystem_stats(root) {
+        eprintln!("warning: could not read filesystem stats: {}", e);
+    }
+
     // Check for command idempotence: if command_id was already honored, do
     // not sweep again. Still refresh the filesystem statistics and persist
     // them so the reported free space is truthful and `.status.json` is not
@@ -578,9 +602,16 @@ fn execute_reap_command(
     // AFTER renaming the directory into `.trash`, and the sweep above already
     // finishes `.trash`. This pass therefore only disposes an aged `.trash`
     // entry that the sweep's own `older_than` filter held back; it never
-    // touches a live directory and never ages from a missing `start_unix`
-    // (age comes from the terminal `heartbeat_unix`, the moment the run
-    // finished; an entry without a trustworthy timestamp is left alone).
+    // touches a live directory.
+    //
+    // Age source: the DISPOSAL time, not the run start. A `.trash` entry is
+    // aged from its terminal `heartbeat_unix`, which `do_dispose` stamps at
+    // the moment the run was disposed (moved into `.trash`) — that is the
+    // "moment they were disposed" the protocol documents for aged-trash
+    // finishing. `start_unix` (when the run BEGAN) is deliberately NOT used:
+    // a long run disposed one minute ago is still fresh trash and must not
+    // be reaped just because it started long ago. An entry without a
+    // trustworthy timestamp is left alone.
     let mut extra_freed = 0u64;
     let mut finished_runs_disposed = 0u64;
 
@@ -785,35 +816,51 @@ enum RefuseNew {
     Keep,
 }
 
-/// Decide the `.refuse-new` action. Emergency mode creates the marker below
-/// the target and removes it once space has recovered; other levels only
-/// remove it on recovery. Unknown free space (`None`) changes nothing: a
-/// failed stats read must neither block scratch creation nor lift a block.
+/// Decide the `.refuse-new` action. The marker is an EMERGENCY-mode-only
+/// mechanism (per the documented protocol): emergency creates it below the
+/// target and removes it once space has recovered. No other level ever
+/// creates OR removes it — a normal or preemptive reap must not lift a block
+/// a previous emergency command placed. Unknown free space (`None`) changes
+/// nothing: a failed stats read must neither block scratch creation nor lift
+/// a block.
 fn refuse_new_action(
     level: &str,
     free_pct: Option<u32>,
     target_pct: u32,
     exists: bool,
 ) -> RefuseNew {
+    if level != "emergency" {
+        // Only emergency mode manages `.refuse-new`; every other level
+        // leaves the marker exactly as it is.
+        return RefuseNew::Keep;
+    }
     let Some(pct) = free_pct else {
         return RefuseNew::Keep;
     };
-    match (level == "emergency", pct < target_pct, exists) {
-        (true, true, false) => RefuseNew::Create,
-        (true, false, true) => RefuseNew::Remove,
-        (false, false, true) => RefuseNew::Remove,
+    match (pct < target_pct, exists) {
+        (true, false) => RefuseNew::Create,
+        (false, true) => RefuseNew::Remove,
         _ => RefuseNew::Keep,
     }
 }
 
-/// Map a stored command status (done/partial/other) to its process exit
-/// code. Shared by the fresh-run path and the already-honored replay so a
-/// retry reports the same outcome the first run did.
+/// Map a stored command status (done/partial/refused/other) to its process
+/// exit code. Shared by the fresh-run path and the already-honored replay so
+/// a retry reports the same outcome the first run did.
+///
+/// The protocol defines exactly three outcome codes: 0 (done), 3 (partial)
+/// and 4 (refused — the command was rejected BEFORE execution, e.g. an
+/// invalid level or id). A stored status that is none of those is NOT a
+/// protocol refusal: it means the status file is corrupt or carries a value
+/// this build does not know. That is a data problem, reported as exit 1
+/// (generic error) so a caller can never mistake corruption for "the command
+/// was refused" and re-issue it forever.
 fn exit_code_for_status(status: &str) -> i32 {
     match status {
         "done" => 0,
         "partial" => 3,
-        _ => 4,
+        "refused" => 4,
+        _ => 1,
     }
 }
 
@@ -1232,10 +1279,14 @@ mod tests {
         assert_eq!(refuse_new_action("emergency", Some(10), 25, true), Keep);
         assert_eq!(refuse_new_action("emergency", Some(40), 25, true), Remove);
         assert_eq!(refuse_new_action("emergency", Some(40), 25, false), Keep);
-        // other levels never create, remove on recovery only
+        // other levels NEVER create or remove `.refuse-new`: it is an
+        // emergency-only mechanism, so a normal/preemptive reap must not
+        // lift a block a previous emergency command placed.
         assert_eq!(refuse_new_action("normal", Some(10), 25, false), Keep);
         assert_eq!(refuse_new_action("normal", Some(10), 25, true), Keep);
-        assert_eq!(refuse_new_action("preemptive", Some(40), 25, true), Remove);
+        assert_eq!(refuse_new_action("normal", Some(40), 25, true), Keep);
+        assert_eq!(refuse_new_action("preemptive", Some(10), 25, false), Keep);
+        assert_eq!(refuse_new_action("preemptive", Some(40), 25, true), Keep);
         // unknown free space changes nothing at any level
         for level in ["normal", "preemptive", "emergency"] {
             for exists in [false, true] {
@@ -1317,6 +1368,41 @@ mod tests {
     }
 
     #[test]
+    fn a_non_emergency_reap_never_removes_the_refuse_new_marker() {
+        // `.refuse-new` is an emergency-only mechanism: a normal or
+        // preemptive reap must leave a marker placed by a previous emergency
+        // command exactly as it is, even when free space has recovered.
+        let guard = temp_root();
+        let root = guard.path().to_path_buf();
+        let marker = root.join(".refuse-new");
+        fs::write(&marker, "Created at 1000\n").unwrap();
+
+        // A normal reap with plenty of free space: the marker must survive.
+        let exit = execute_reap_command(&root, "normal", Some(0), None, None).unwrap();
+        assert_eq!(exit, 0);
+        assert!(
+            marker.exists(),
+            "a normal reap must not remove .refuse-new (emergency-only marker)"
+        );
+
+        // A preemptive reap: same, the marker must survive.
+        let exit = execute_reap_command(&root, "preemptive", Some(0), None, None).unwrap();
+        assert_eq!(exit, 0);
+        assert!(
+            marker.exists(),
+            "a preemptive reap must not remove .refuse-new (emergency-only marker)"
+        );
+
+        // An emergency reap with recovered free space DOES remove it.
+        let exit = execute_reap_command(&root, "emergency", Some(0), None, None).unwrap();
+        assert_eq!(exit, 0);
+        assert!(
+            !marker.exists(),
+            "an emergency reap removes .refuse-new once space recovers"
+        );
+    }
+
+    #[test]
     fn sweep_records_last_command_despite_unreadable_sibling_lease() {
         use zoder_core::scratch_status::ScratchStatus;
 
@@ -1346,6 +1432,9 @@ mod tests {
         assert_eq!(exit_code_for_status("done"), 0);
         assert_eq!(exit_code_for_status("partial"), 3);
         assert_eq!(exit_code_for_status("refused"), 4);
-        assert_eq!(exit_code_for_status("anything-else"), 4);
+        // An unknown/corrupt status is NOT a protocol refusal (4): it is a
+        // data problem, reported as a generic error (1).
+        assert_eq!(exit_code_for_status("anything-else"), 1);
+        assert_eq!(exit_code_for_status(""), 1);
     }
 }
