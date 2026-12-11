@@ -253,13 +253,21 @@ zoder scratch reap-command --level emergency --command-id abc123
 # Traditional sweep (backwards compatible)
 zoder scratch reap --dry-run
 zoder scratch reap --older-than 24h
+
+# Only reap directories with a dead lease (local: pid gone AND heartbeat stale;
+# foreign host: heartbeat stale 3x the window). Skips trash completion and keep
+# expiration. Useful for reapers that want to clean up crashed runs without
+# touching completed or kept directories.
+zoder scratch reap --leases-only
+zoder scratch reap --leases-only --dry-run
 ```
 
 **Safety guarantees:**
 
 - Never deletes uncommitted or unpushed work at any level (stays in `.keep`)
 - Emergency mode creates `.refuse-new` to block new scratch creation until
-  free space recovers
+  free space recovers. Once space recovers, any reap level (normal, preemptive,
+  or emergency) removes the marker so scratch creation can resume.
 - A `--command-id` is executed at most once: if the status file's
   `last_command.id` matches, the CLI skips the sweep and reports the original
   status and exit code (0 done, 3 partial, 4 refused). This remembers the most

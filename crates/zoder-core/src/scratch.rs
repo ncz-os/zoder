@@ -652,11 +652,33 @@ fn is_pid_confirmed_dead(pid: u32) -> bool {
 /// A terminal lease is already available for reuse. A running lease is owned
 /// only when its recorded pid is confirmed dead on this host; unknown or
 /// non-Linux liveness keeps the workspace occupied.
+///
+/// Foreign-host leases are judged by heartbeat staleness only (matching the
+/// sweep logic): a lease whose `host` differs from this host says nothing
+/// about liveness here, so a running foreign lease blocks takeover only when
+/// its heartbeat is fresh (within 3x the stale window). This prevents a
+/// shared workspace from clobbering a live foreign run whose pid does not
+/// exist locally, or from blocking forever on a foreign lease whose pid
+/// happens to be live on this host.
 fn existing_workspace_lease_blocks_creation(lease: &ScratchLease) -> bool {
     if lease.state != ScratchState::Running {
         return false;
     }
-    is_pid_alive(lease.pid) != Some(false)
+    
+    let local_host = ScratchDir::local_hostname();
+    let is_local = lease.host == local_host;
+    let now = now_unix();
+    let heartbeat_age = now.saturating_sub(lease.heartbeat_unix);
+    // Foreign leases: stale window is 3x the local window
+    let stale_threshold = if is_local { 600 } else { 1800 };
+    
+    if is_local {
+        // Local lease: reap only when pid is confirmed dead
+        is_pid_alive(lease.pid) != Some(false)
+    } else {
+        // Foreign lease: block only when heartbeat is fresh
+        heartbeat_age <= stale_threshold
+    }
 }
 
 /// Scratch directory handle with automatic disposal and safety guarantees
@@ -1850,6 +1872,39 @@ impl ScratchManager {
         Self::detect_hive_job_workspace().map(|(workspace, _)| workspace.join(".scratch"))
     }
 
+    /// Resolve the shared scratch root used by every CLI subcommand.
+    ///
+    /// This is the single source of truth for CLI scratch-root resolution:
+    /// `ZODER_SCRATCH_ROOT` wins, then `[scratch] root` from config, then the
+    /// hive job workspace default (`<workspace>/.scratch`), then the built-in
+    /// default (`~/.zoder/scratch`). All CLI subcommands (`ls`, `usage`,
+    /// `status`, `reap`, `reap-command`) call this to ensure they operate on
+    /// the same root.
+    pub fn resolve_cli_scratch_root() -> Result<PathBuf> {
+        // Environment override first (tests and operators point it at an
+        // on-disk workspace; `/tmp` is tmpfs on most hosts).
+        if let Ok(root) = std::env::var("ZODER_SCRATCH_ROOT") {
+            return expand_scratch_root(&root);
+        }
+
+        // The `[scratch]` config block: its `root` field (with `~` expanded)
+        // wins over the built-in default. An unparseable config falls through
+        // to the default rather than bricking the command.
+        if let Ok(config) = crate::config::Config::load_unvalidated() {
+            if let Some(root) = config.scratch.root.as_deref() {
+                return expand_scratch_root(root);
+            }
+        }
+
+        // Hive job workspace default
+        if let Some(job_root) = Self::hive_job_scratch_root() {
+            return Ok(job_root);
+        }
+
+        // Built-in default: ~/.zoder/scratch
+        Self::default_root()
+    }
+
     /// Detect a hive job workspace: returns the workspace root and job id
     /// when HIVE_JOB_ID (or ZODER_JOB_ID) is set and cwd is inside that
     /// workspace. Single source of truth for both scratch-root and lease
@@ -1875,9 +1930,9 @@ impl ScratchManager {
 
         let cwd = std::env::current_dir().ok()?;
 
-        // The workspace base: `HIVE_WORKSPACE_ROOT` (or `ZODER_WORKSPACE_ROOT`)
-        // names the directory that CONTAINS the per-job workspaces, so the
-        // job workspace is `<base>/<job_id>`; the fallback is
+        // The workspace base: `HIVE_WORKSPACE_ROOT`, `ZODER_WORKSPACE_ROOT`, or
+        // `WORKSPACE_ROOT` names the directory that CONTAINS the per-job
+        // workspaces, so the job workspace is `<base>/<job_id>`; the fallback is
         // `<home>/hive-workspaces`, resolved through the shared config-home
         // rules (`ZODER_HOME`/`dirs::home_dir`) so a relocated home is
         // honoured. A base that already ends in `hive-workspaces` is used as
@@ -1888,6 +1943,7 @@ impl ScratchManager {
         let workspace_root = match std::env::var("HIVE_WORKSPACE_ROOT")
             .ok()
             .or_else(|| std::env::var("ZODER_WORKSPACE_ROOT").ok())
+            .or_else(|| std::env::var("WORKSPACE_ROOT").ok())
             .map(PathBuf::from)
         {
             Some(base) => {
@@ -1978,11 +2034,14 @@ impl ScratchManager {
         Ok(report)
     }
 
-    /// Sweep only directories with dead leases (pid gone AND heartbeat
-    /// stale), honoring keep rules: dirty/unpushed git trees are moved to
-    /// .keep, clean pushed ones are disposed, trees whose git inspection
-    /// fails are kept, non-git trees have no unpushed work to protect so
-    /// they are disposed, and foreign-host leases stay untouched.
+    /// Update the CLI help text for --leases-only to clarify foreign-host behavior.
+    ///
+    /// Sweep only directories with dead leases, honoring keep rules:
+    /// dirty/unpushed git trees are moved to .keep, clean pushed ones are
+    /// disposed, trees whose git inspection fails are kept, non-git trees have
+    /// no unpushed work to protect so they are disposed. Foreign-host leases are
+    /// reaped on heartbeat staleness alone (3x the stale window), not pid
+    /// liveness, since a pid on another host says nothing about liveness here.
     pub fn sweep_leases_only(&self, dry_run: bool, older_than: Option<u64>) -> Result<SweepReport> {
         let mut report = SweepReport::default();
         if !self.root.exists() {
@@ -4653,12 +4712,16 @@ mod tests {
         git(&["remote", "add", "origin", &remote_arg]);
         git(&["push", "-u", "origin", "main"]);
 
-        // An UNPUSHED commit, then detach onto it. No branch points at it
-        // and no remote contains it.
+        // An UNPUSHED commit, then detach onto it. Delete or move the local
+        // branch so it does NOT point at the commit; otherwise the earlier
+        // `git log --branches` check would find it and the test would pass
+        // without exercising the `branch --remotes --contains HEAD` fallback.
         fs::write(work.join("extra.txt"), b"unpushed").unwrap();
         git(&["add", "extra.txt"]);
         git(&["commit", "-m", "unpushed work"]);
         git(&["checkout", "--detach", "HEAD"]);
+        // Move main back to the seed commit so no branch points at the unpushed commit.
+        git(&["branch", "-f", "main", "HEAD^"]);
 
         let manager = ScratchManager::with_full_config(root.clone(), 24, 600, 30);
         let reason = manager.inspect_tree_for_keep_for_tests(&work);

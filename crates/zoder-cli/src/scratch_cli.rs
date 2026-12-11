@@ -27,12 +27,13 @@ pub enum ScratchCommand {
         /// Override scratch root path
         #[arg(long)]
         root: Option<PathBuf>,
-        /// Only reap directories with a dead lease (pid gone AND heartbeat
-        /// stale). Skips trash completion and keep expiration. Useful for
-        /// reapers that want to clean up crashed runs without touching
-        /// completed or kept directories.
-        #[arg(long)]
-        leases_only: bool,
+    /// Only reap directories with a dead lease (local: pid gone AND heartbeat
+    /// stale; foreign host: heartbeat stale 3x the window, since a pid on
+    /// another host says nothing about liveness here). Skips trash completion
+    /// and keep expiration. Useful for reapers that want to clean up crashed
+    /// runs without touching completed or kept directories.
+    #[arg(long)]
+    leases_only: bool,
     },
     /// Show scratch status (volume tracking, runs, last operations)
     Status {
@@ -149,25 +150,10 @@ pub async fn run_scratch_command(command: ScratchCommand) -> Result<i32> {
     Ok(exit_code)
 }
 
-/// Get the scratch root directory
+/// Get the scratch root directory (delegates to the shared resolver so every
+/// subcommand agrees on the root, including the hive job workspace default).
 fn get_scratch_root() -> Result<PathBuf> {
-    // Environment override first (tests and operators point it at an
-    // on-disk workspace; `/tmp` is tmpfs on most hosts).
-    if let Ok(root) = std::env::var("ZODER_SCRATCH_ROOT") {
-        return Ok(PathBuf::from(root));
-    }
-
-    // The `[scratch]` config block: its `root` field (with `~` expanded)
-    // wins over the built-in default. An unparseable config falls through
-    // to the default rather than bricking the command.
-    if let Ok(config) = zoder_core::config::Config::load_unvalidated() {
-        if let Some(root) = config.scratch.root.as_deref() {
-            return zoder_core::scratch::expand_scratch_root(root);
-        }
-    }
-
-    // Default: ~/.zoder/scratch
-    Ok(zoder_core::config::Config::home().join("scratch"))
+    zoder_core::scratch::ScratchManager::resolve_cli_scratch_root()
 }
 
 /// Parse duration string (e.g., "24h", "7d", "30m")
@@ -813,30 +799,25 @@ enum RefuseNew {
     Keep,
 }
 
-/// Decide the `.refuse-new` action. The marker is an EMERGENCY-mode-only
-/// mechanism (per the documented protocol): emergency creates it below the
-/// target and removes it once space has recovered. No other level ever
-/// creates OR removes it — a normal or preemptive reap must not lift a block
-/// a previous emergency command placed. Unknown free space (`None`) changes
-/// nothing: a failed stats read must neither block scratch creation nor lift
-/// a block.
+/// Decide the `.refuse-new` action. The marker is created by emergency mode
+/// below the target and removed once space has recovered. Normal and preemptive
+/// reaps also remove the marker when free space has recovered (the recovery
+/// path), so a routine reap that frees space can unblock scratch creation.
+/// Unknown free space (`None`) changes nothing: a failed stats read must neither
+/// block scratch creation nor lift a block.
 fn refuse_new_action(
     level: &str,
     free_pct: Option<u32>,
     target_pct: u32,
     exists: bool,
 ) -> RefuseNew {
-    if level != "emergency" {
-        // Only emergency mode manages `.refuse-new`; every other level
-        // leaves the marker exactly as it is.
-        return RefuseNew::Keep;
-    }
     let Some(pct) = free_pct else {
         return RefuseNew::Keep;
     };
+    
     match (pct < target_pct, exists) {
-        (true, false) => RefuseNew::Create,
-        (false, true) => RefuseNew::Remove,
+        (true, false) if level == "emergency" => RefuseNew::Create,
+        (false, true) => RefuseNew::Remove,  // All levels remove when recovered
         _ => RefuseNew::Keep,
     }
 }
@@ -1276,14 +1257,12 @@ mod tests {
         assert_eq!(refuse_new_action("emergency", Some(10), 25, true), Keep);
         assert_eq!(refuse_new_action("emergency", Some(40), 25, true), Remove);
         assert_eq!(refuse_new_action("emergency", Some(40), 25, false), Keep);
-        // other levels NEVER create or remove `.refuse-new`: it is an
-        // emergency-only mechanism, so a normal/preemptive reap must not
-        // lift a block a previous emergency command placed.
+        // other levels: only create in emergency, but all levels remove when recovered
         assert_eq!(refuse_new_action("normal", Some(10), 25, false), Keep);
         assert_eq!(refuse_new_action("normal", Some(10), 25, true), Keep);
-        assert_eq!(refuse_new_action("normal", Some(40), 25, true), Keep);
+        assert_eq!(refuse_new_action("normal", Some(40), 25, true), Remove);
         assert_eq!(refuse_new_action("preemptive", Some(10), 25, false), Keep);
-        assert_eq!(refuse_new_action("preemptive", Some(40), 25, true), Keep);
+        assert_eq!(refuse_new_action("preemptive", Some(40), 25, true), Remove);
         // unknown free space changes nothing at any level
         for level in ["normal", "preemptive", "emergency"] {
             for exists in [false, true] {
@@ -1365,37 +1344,41 @@ mod tests {
     }
 
     #[test]
-    fn a_non_emergency_reap_never_removes_the_refuse_new_marker() {
-        // `.refuse-new` is an emergency-only mechanism: a normal or
-        // preemptive reap must leave a marker placed by a previous emergency
-        // command exactly as it is, even when free space has recovered.
+    fn non_emergency_reap_removes_refuse_new_when_space_recovers() {
+        // `.refuse-new` blocks scratch creation when free space is low. An
+        // emergency reap creates it; when space recovers, ANY reap level
+        // (normal, preemptive, or emergency) removes it so scratch creation
+        // can resume. This is the recovery path that prevents a permanent
+        // block after the disk fills and later frees up.
         let guard = temp_root();
         let root = guard.path().to_path_buf();
         let marker = root.join(".refuse-new");
         fs::write(&marker, "Created at 1000\n").unwrap();
 
-        // A normal reap with plenty of free space: the marker must survive.
+        // A normal reap with plenty of free space: removes the marker.
         let exit = execute_reap_command(&root, "normal", Some(0), None, None).unwrap();
         assert_eq!(exit, 0);
         assert!(
-            marker.exists(),
-            "a normal reap must not remove .refuse-new (emergency-only marker)"
+            !marker.exists(),
+            "a normal reap removes .refuse-new when space has recovered"
         );
 
-        // A preemptive reap: same, the marker must survive.
+        // Recreate the marker for the preemptive test.
+        fs::write(&marker, "Created at 2000\n").unwrap();
         let exit = execute_reap_command(&root, "preemptive", Some(0), None, None).unwrap();
         assert_eq!(exit, 0);
         assert!(
-            marker.exists(),
-            "a preemptive reap must not remove .refuse-new (emergency-only marker)"
+            !marker.exists(),
+            "a preemptive reap removes .refuse-new when space has recovered"
         );
 
-        // An emergency reap with recovered free space DOES remove it.
+        // Recreate the marker for the emergency test.
+        fs::write(&marker, "Created at 3000\n").unwrap();
         let exit = execute_reap_command(&root, "emergency", Some(0), None, None).unwrap();
         assert_eq!(exit, 0);
         assert!(
             !marker.exists(),
-            "an emergency reap removes .refuse-new once space recovers"
+            "an emergency reap removes .refuse-new when space has recovered"
         );
     }
 
