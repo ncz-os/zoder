@@ -2044,9 +2044,14 @@ impl ScratchManager {
                             // two keeps land in the same second, and merging
                             // into an existing entry would mix two runs'
                             // trees. Each iteration names a candidate and
-                            // attempts the rename; the atomic rename is the
-                            // authoritative gate, so an EEXIST race with
-                            // another writer simply advances to the next
+                            // attempts the rename; the rename is the
+                            // authoritative gate. On Linux a rename onto an
+                            // EXISTING entry fails: a non-empty destination
+                            // directory gives ENOTEMPTY, and an EMPTY
+                            // destination directory is silently overwritten
+                            // (which would merge the two trees), so the
+                            // collision is detected by the destination
+                            // existing at all and retried with the next
                             // candidate (bounded, so a hostile directory
                             // cannot spin forever). Only a cross-device error
                             // falls back to copy+remove; any other rename
@@ -2062,12 +2067,32 @@ impl ScratchManager {
                                 } else {
                                     format!("{}-{}", file_name, now + suffix)
                                 });
+                                // The destination must not exist before the
+                                // rename: an occupied name means a collision
+                                // (ENOTEMPTY for a non-empty directory, or a
+                                // silent overwrite for an empty one), so take
+                                // the next candidate. This check is advisory;
+                                // the rename below is still the gate, and an
+                                // ENOTEMPTY race simply advances the suffix.
+                                if dest.symlink_metadata().is_ok() {
+                                    if suffix >= MAX_KEEP_COLLISIONS {
+                                        return Err(anyhow!(
+                                            "too many .keep name collisions while moving {}",
+                                            path.display()
+                                        ));
+                                    }
+                                    suffix += 1;
+                                    continue;
+                                }
                                 match fs::rename(&path, &dest) {
                                     Ok(()) => break 'keep_move dest,
                                     Err(e)
-                                        if e.kind() == io::ErrorKind::AlreadyExists
+                                        if e.raw_os_error() == Some(libc::ENOTEMPTY)
                                             && suffix < MAX_KEEP_COLLISIONS =>
                                     {
+                                        // Raced with another writer: the
+                                        // candidate filled in between the
+                                        // check and the rename. Advance.
                                         suffix += 1;
                                         continue;
                                     }
@@ -2360,12 +2385,19 @@ impl ScratchManager {
             }
         };
 
-        // Reap the child on EVERY path (a timed-out or wait-failed child is
-        // killed; an exited child is already reaped by `try_wait`, and the
-        // extra `wait` is a no-op then), then join the readers: the pipes
-        // close when the child dies, so the joins finish promptly.
-        let _ = child.kill();
-        let _ = child.wait();
+        // Reap the child on EVERY path. A successfully exited child is
+        // already reaped by `try_wait`, so it is neither killed nor waited
+        // again (killing a reaped pid would be wrong if the pid were ever
+        // recycled). A timed-out or wait-failed child is still running:
+        // kill it, then `wait` to reap it. Either way the pipe readers end
+        // when the child dies, so the joins below finish promptly.
+        match outcome {
+            Outcome::Status(_) => {}
+            Outcome::Failed(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
         let stdout = stdout_thread
             .join()
             .map_err(|_| io::Error::other("git stdout reader thread panicked"))?;
@@ -4419,6 +4451,101 @@ mod tests {
         assert_eq!(real.dead_leases_disposed, 1);
         assert!(real.bytes_freed >= 4096);
         assert!(!run.exists(), "the dead run must have been disposed");
+    }
+
+    #[test]
+    fn test_sweep_leases_only_keeps_dirty_tree_without_merging_into_existing_keep() {
+        // Regression: a dead tree with uncommitted work must move into
+        // `.keep` under a UNIQUE name. When `.keep/<name>` already exists
+        // (a previous keep of the same directory name), renaming a
+        // directory onto it fails with EEXIST on Linux; the sweep must
+        // retry with a suffixed name instead of erroring or merging two
+        // runs' trees into one entry.
+        let mut env = EnvGuard::new();
+        let Some(temp_dir) = test_root(&mut env) else {
+            eprintln!("scratch test skipped: no non-tmpfs temp root available");
+            return;
+        };
+        let root = temp_dir.path().to_path_buf();
+        let run = root.join("dead-dirty");
+        fs::create_dir_all(&run).unwrap();
+
+        // A previous keep already occupies `.keep/dead-dirty` with content
+        // that MUST survive the new keep (no merge, no overwrite).
+        let keep_dir = root.join(".keep").join("dead-dirty");
+        fs::create_dir_all(&keep_dir).unwrap();
+        fs::write(keep_dir.join("old-entry"), b"previous keep").unwrap();
+
+        // A dead local lease whose tree has uncommitted content: the
+        // keep inspection must classify it as "uncommitted" so the sweep
+        // keeps it. A plain file is not a git tree, so make the tree a
+        // git repo with a dirty work tree.
+        let status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&run)
+            .args(["init", "-q"])
+            .status()
+            .expect("git must be available for this test");
+        assert!(status.success(), "git init must succeed");
+        fs::write(run.join("dirty-file"), b"uncommitted work").unwrap();
+
+        let lease = ScratchLease {
+            version: 1,
+            pid: 0,
+            host: ScratchDir::local_hostname(),
+            start_unix: now_unix().saturating_sub(7200),
+            heartbeat_unix: now_unix().saturating_sub(7200),
+            kept_unix: None,
+            job_id: None,
+            repo: None,
+            branch: None,
+            purpose: "dead-dirty".to_string(),
+            state: ScratchState::Running,
+            cap_bytes: 0,
+        };
+        write_lease_file(&run.join(".zoder-scratch.json"), &lease).unwrap();
+
+        let manager = ScratchManager::with_full_config(root.clone(), 24, 600, 30);
+        assert_eq!(
+            manager.inspect_tree_for_keep_for_tests(&run).as_deref(),
+            Some("uncommitted"),
+            "a dirty tree must be classified keep-worthy"
+        );
+
+        let report = manager.sweep_leases_only(false, None).unwrap();
+        assert_eq!(
+            report.dead_leases_disposed, 0,
+            "a dirty tree is kept, not disposed"
+        );
+        assert!(!run.exists(), "the kept tree must leave the root");
+
+        // The previous keep's content survived untouched, and the new keep
+        // landed under a DIFFERENT name (the collision retry path).
+        assert_eq!(
+            fs::read(keep_dir.join("old-entry")).unwrap(),
+            b"previous keep",
+            "the existing keep entry must not be merged or overwritten"
+        );
+        let kept_names: Vec<String> = fs::read_dir(root.join(".keep"))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            kept_names.iter().any(|n| n != "dead-dirty"),
+            "the new keep must use a distinct name, got {kept_names:?}"
+        );
+        let new_keep = kept_names
+            .iter()
+            .find(|n| n.as_str() != "dead-dirty")
+            .expect("a second keep entry must exist");
+        assert!(
+            root.join(".keep")
+                .join(new_keep)
+                .join("dirty-file")
+                .exists(),
+            "the kept tree's content must be preserved under the new name"
+        );
     }
 
     #[test]
