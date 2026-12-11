@@ -687,22 +687,54 @@ pub fn observed_reset_at(provider_id: &str) -> Option<DateTime<Utc>> {
 /// live `token_plan/remains` so the persisted reset time is machine-observed
 /// rather than grace-bound. Returns the recorded limit.
 ///
-/// This is best-effort by contract: any IO/parse failure still records the
-/// grace-bound limit so routing skips the wall, and the chat call's fallback
-/// is never blocked on the refresh.
+/// Best-effort in the NETWORK sense: an unreachable endpoint or an unparsable
+/// body still records the grace-bound limit so routing skips the wall, and
+/// the chat call's fallback is never blocked on the refresh (the fetch is
+/// awaited on the caller's runtime, bounded by `REMAINS_REFRESH_TIMEOUT`,
+/// never on a blocking thread). A FAILURE TO PERSIST is NOT swallowed: it is
+/// returned as `Err` so the caller's `if let Some` simply records nothing —
+/// the state on disk is unchanged and a later observation can retry — instead
+/// of silently reporting a limit that was never written.
+///
+/// The just-taken probe is ANCHORED AT the 429 (`now`), never after it: the
+/// endpoint is queried while handling the wall, so it cannot postdate the
+/// wall itself. A lagging refresh whose `Utc::now()` is a few milliseconds
+/// later must not be recorded with that later timestamp — doing so would let
+/// `ProviderQuotaState::is_exhausted_at` treat the probe as "newer evidence"
+/// and immediately discard the just-observed 429's grace (the exact fault the
+/// review flagged). Clamping the refresh to `now` keeps the probe contempor
+/// with the wall, so the 429 keeps its bounded grace.
 pub async fn observe_token_plan_limit(
     provider_id: &str,
     base_url: &str,
     auth: &Auth,
-) -> Option<TokenPlanLimit> {
+) -> anyhow::Result<Option<TokenPlanLimit>> {
     let now = Utc::now();
-    let path = state_path_or_default()?;
+    // A resolvable home dir is a precondition, not a best-effort step: when
+    // it cannot be resolved there is no store to persist to, so report it
+    // rather than silently dropping the observation.
+    let path = state_path_or_default()
+        .ok_or_else(|| anyhow::anyhow!("cannot resolve the quota state store path"))?;
     // Best-effort live refresh FIRST so the persisted limit can carry a
     // machine-observed reset time when the endpoint answers. It is awaited
     // on the caller's runtime (bounded by REMAINS_REFRESH_TIMEOUT), never on
     // a blocking thread.
     let refreshed = fetch_remains(base_url, auth).await;
+    // The probe ran WHILE handling the wall, so it cannot postdate it: clamp
+    // its timestamp to the 429 instant. `fetch_remains` stamps the row with
+    // `Utc::now()` a few milliseconds after the wall fired; recording it at
+    // that later instant would mark the probe "newer than the limit" and let
+    // `is_exhausted_at` discard the just-observed 429's grace when the
+    // counters still lag (show headroom). Clamping keeps it contemporaneous.
+    let refreshed = refreshed.map(|(remains, at)| (remains, at.min(now)));
 
+    // A FAILURE TO PERSIST is returned, never swallowed: `mutate_state_locked`
+    // failing (no writable home, an I/O error on the lock file or the state
+    // file) means the 429 was observed but NOT recorded, so the caller's
+    // `if let Some` must record nothing rather than being told a limit exists
+    // that routing will never see. The best-effort NETWORK refresh above is
+    // what stays silent — an unreachable endpoint still yields the
+    // grace-bound limit.
     let limit = mutate_state_locked(&path, |state| {
         if let Some((remains, at)) = &refreshed {
             state.record_remains(provider_id, remains.clone(), *at);
@@ -719,10 +751,8 @@ pub async fn observe_token_plan_limit(
         let limit = TokenPlanLimit::new(provider_id, now);
         state.record_limit(provider_id, limit.clone());
         Some(limit)
-    })
-    .ok()
-    .flatten();
-    limit
+    })?;
+    Ok(limit)
 }
 
 /// Atomically persist the state.
