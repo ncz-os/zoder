@@ -548,7 +548,10 @@ struct Completion {
     /// as a complete review.
     requested_model: String,
     /// The model that actually served the completion (verbatim from the
-    /// dispatch). Equals `requested_model` unless the provider substituted.
+    /// dispatch). Equals the response id the provider reported: `requested_model`
+    /// when the provider echoes the request, or its dated snapshot id
+    /// (e.g. `gpt-5.1-2025-11-13` for `gpt-5.1`) when the provider answers an
+    /// alias with the snapshot that served it.
     model: String,
     content: String,
     cost_usd: f64,
@@ -2997,7 +3000,7 @@ async fn dispatch_reviewer_for_model(
             None => msg,
         });
     }
-    let ledger_entry = Entry {
+    let mut ledger_entry = Entry {
         ts_utc: Utc::now(),
         provider: provider_cfg.id.clone(),
         model: model.to_string(),
@@ -3012,6 +3015,16 @@ async fn dispatch_reviewer_for_model(
         billing: Some(posture.as_str().to_string()),
         estimated_cost_usd: None,
     };
+    if zoder_core::hanzo::is_hanzo_provider(&provider_cfg.id, &provider_cfg.base_url) {
+        // Hanzo may serve a different model than the one requested. Record
+        // what the gateway says it served, and mark that claim unverified.
+        ledger_entry.tags.served_model_claimed = res
+            .telemetry
+            .served_model
+            .clone()
+            .or_else(|| res.telemetry.response_model.clone());
+        ledger_entry.tags.provider_identity_verified = Some(false);
+    }
     let health = crate::config_cache::health_store(&eng.cfg.health_path);
     // The reservation's reconcile is a flock + write + fsync: keep it off the
     // dispatch task (D5.9) and hand the updated store back.
@@ -3142,63 +3155,15 @@ fn same_model_or_dated_snapshot(requested: &str, served: &str) -> bool {
     if bytes.len() != 11 || bytes[0] != b'-' || bytes[5] != b'-' || bytes[8] != b'-' {
         return false;
     }
-    bytes[1..5].iter().all(|b| b.is_ascii_digit())
-        && bytes[6..8].iter().all(|b| b.is_ascii_digit())
-        && bytes[9..11].iter().all(|b| b.is_ascii_digit())
-}
-
-#[cfg(test)]
-mod same_model_tests {
-    use super::*;
-
-    /// The pure dated-snapshot rule, pinned directly: exact match, one
-    /// `-YYYY-MM-DD` suffix, and nothing else.
-    #[test]
-    fn same_model_or_dated_snapshot_is_exact() {
-        assert!(same_model_or_dated_snapshot("gpt-5.1", "gpt-5.1"));
-        assert!(same_model_or_dated_snapshot(
-            "gpt-5.1",
-            "gpt-5.1-2025-11-13"
-        ));
-        // Loose prefix matches are rejected: a smaller sibling model is a
-        // different model.
-        assert!(!same_model_or_dated_snapshot("gpt-5.1", "gpt-5.1-mini"));
-        assert!(!same_model_or_dated_snapshot("gpt-5.1", "gpt-5.10"));
-        assert!(!same_model_or_dated_snapshot("gpt-5.1", "gpt-5.1-"));
-        assert!(!same_model_or_dated_snapshot(
-            "gpt-5.1",
-            "gpt-5.1-2025-11-1"
-        ));
-        assert!(!same_model_or_dated_snapshot(
-            "gpt-5.1",
-            "gpt-5.1-2025-11-1x"
-        ));
-        assert!(!same_model_or_dated_snapshot("other", "gpt-5.1"));
-        assert!(!same_model_or_dated_snapshot("", "gpt-5.1-2025-11-13"));
+    for (i, b) in bytes.iter().enumerate() {
+        if i == 0 || i == 5 || i == 8 {
+            continue;
+        }
+        if !b.is_ascii_digit() {
+            return false;
+        }
     }
-
-    /// A dated snapshot receipt is not a substitution; a genuinely
-    /// different model still is.
-    #[test]
-    fn dated_snapshot_receipt_is_not_a_substitution() {
-        let snapshot = vec![json!({
-            "requested_model": "gpt-5.1",
-            "response_model": "gpt-5.1-2025-11-13",
-        })];
-        assert!(
-            !receipts_show_substitution(&snapshot),
-            "a dated snapshot is not a substitution"
-        );
-
-        let different = vec![json!({
-            "requested_model": "gpt-5.1",
-            "response_model": "claude-sonnet-4",
-        })];
-        assert!(
-            receipts_show_substitution(&different),
-            "a genuinely different model is a substitution"
-        );
-    }
+    true
 }
 
 #[cfg(test)]
@@ -3263,6 +3228,130 @@ mod reviewer_policy_tests {
                 .unwrap()
                 .failures,
             1
+        );
+    }
+
+    /// A provider that answers an alias request with its dated snapshot id
+    /// (OpenAI: request `gpt-5.1`, body `model: "gpt-5.1-2025-11-13"`) is
+    /// the SAME model, not a substitution. The rule is exact: the served
+    /// id must equal the requested id or the requested id plus one
+    /// `-YYYY-MM-DD` suffix — never a loose prefix match.
+    #[test]
+    fn dated_snapshot_suffix_satisfies_provenance() {
+        let provider = zoder_core::config::Provider {
+            id: "openai".into(),
+            engine_provider_ref: None,
+            base_url: "https://api.openai.com/v1".into(),
+            kind: "openai-chat".into(),
+            auth: zoder_core::config::Auth::None,
+            model_aliases: Vec::new(),
+            paid: true,
+            billing: BillingMode::Metered,
+            subscription: None,
+            serves: vec!["gpt-5.1".into()],
+            azure_api_version: None,
+            max_context_tokens: None,
+            overload_backoff_min_s: None,
+            first_token_timeout_s: None,
+            stream: None,
+            rate_limit_group: None,
+            max_concurrent: None,
+            max_requests_per_minute: None,
+        };
+        // Exact id still matches.
+        assert!(reviewer_provenance_matches(&provider, "gpt-5.1", "gpt-5.1"));
+        // Dated snapshot of the requested id matches.
+        assert!(reviewer_provenance_matches(
+            &provider,
+            "gpt-5.1",
+            "gpt-5.1-2025-11-13"
+        ));
+        // A different model that merely shares the prefix does NOT match.
+        assert!(!reviewer_provenance_matches(
+            &provider,
+            "gpt-5.1",
+            "gpt-5.1-mini"
+        ));
+        assert!(!reviewer_provenance_matches(
+            &provider,
+            "gpt-5.1",
+            "gpt-5.1-mini-2025-11-13"
+        ));
+        // A different dated model does NOT match.
+        assert!(!reviewer_provenance_matches(
+            &provider,
+            "gpt-5.1",
+            "gpt-5.2-2025-11-13"
+        ));
+        // Malformed date-like suffixes do NOT match (non-digits, wrong
+        // shape, missing dashes).
+        assert!(!reviewer_provenance_matches(
+            &provider,
+            "gpt-5.1",
+            "gpt-5.1-2025-1-13"
+        ));
+        assert!(!reviewer_provenance_matches(
+            &provider,
+            "gpt-5.1",
+            "gpt-5.1-latest"
+        ));
+        assert!(!reviewer_provenance_matches(
+            &provider,
+            "gpt-5.1",
+            "gpt-5.1-2025-11-130"
+        ));
+        assert!(!reviewer_provenance_matches(
+            &provider,
+            "gpt-5.1",
+            "other-model-2025-11-13"
+        ));
+    }
+
+    /// The pure dated-snapshot rule, pinned directly: exact match, one
+    /// `-YYYY-MM-DD` suffix, and nothing else.
+    #[test]
+    fn same_model_or_dated_snapshot_is_exact() {
+        assert!(same_model_or_dated_snapshot("gpt-5.1", "gpt-5.1"));
+        assert!(same_model_or_dated_snapshot(
+            "gpt-5.1",
+            "gpt-5.1-2025-11-13"
+        ));
+        // Loose prefix matches are rejected: a smaller sibling model is a
+        // different model.
+        assert!(!same_model_or_dated_snapshot("gpt-5.1", "gpt-5.1-mini"));
+        assert!(!same_model_or_dated_snapshot("gpt-5.1", "gpt-5.10"));
+        assert!(!same_model_or_dated_snapshot("gpt-5.1", "gpt-5.1-"));
+        assert!(!same_model_or_dated_snapshot(
+            "gpt-5.1",
+            "gpt-5.1-2025-11-1"
+        ));
+        assert!(!same_model_or_dated_snapshot(
+            "gpt-5.1",
+            "gpt-5.1-2025-11-1x"
+        ));
+        assert!(!same_model_or_dated_snapshot("gpt-5.1", "other"));
+        assert!(!same_model_or_dated_snapshot("", "gpt-5.1-2025-11-13"));
+    }
+
+    /// A dated snapshot receipt is not a substitution; a genuinely
+    /// different model still is.
+    #[test]
+    fn dated_snapshot_receipt_is_not_a_substitution() {
+        let snapshot = vec![json!({
+            "requested_model": "gpt-5.1",
+            "response_model": "gpt-5.1-2025-11-13",
+        })];
+        assert!(
+            !receipts_show_substitution(&snapshot),
+            "a dated snapshot of the requested id is the same model"
+        );
+        let substituted = vec![json!({
+            "requested_model": "gpt-5.1",
+            "response_model": "gpt-5.1-mini",
+        })];
+        assert!(
+            receipts_show_substitution(&substituted),
+            "a different model sharing the prefix is still a substitution"
         );
     }
 }
@@ -23834,6 +23923,98 @@ mod reviewer_chain_dispatch_tests {
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                 "model":"unexpected-model", "choices":[{"message":{"content":"approve"},"finish_reason":"stop"}]
             }))).mount(&server).await;
+        write_corpus(dir.path(), &["working-model/glm-5.1"]);
+        write_config(dir.path(), &server.uri(), "working-model/glm-5.1");
+        let cli = Cli::try_parse_from(["zoder", "exec", "--retries", "0"]).unwrap();
+        let result = complete_once(
+            &cli,
+            Some("working-model/glm-5.1"),
+            &[],
+            REVIEW_SYSTEM,
+            "diff",
+            2048,
+            None,
+        )
+        .await;
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("provenance mismatch"));
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+
+    /// OpenAI answers an alias request with the dated snapshot id that
+    /// served it (`"model": "…-2025-11-13"` in the body for a `gpt-5.1`-style
+    /// alias). That is the same model, not a substitution: the dispatch
+    /// must ACCEPT it, record the response id as the reviewer model in the
+    /// verdict, and still send the requested alias on the wire.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reviewer_accepts_dated_snapshot_and_records_response_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let _guard = HomeGuard::new(dir.path());
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/working/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "model": "working-model/glm-5.1-2025-11-13",
+                "choices": [{"message": {"content": "approve"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 5, "completion_tokens": 10, "total_tokens": 15},
+            })))
+            .mount(&server)
+            .await;
+        write_corpus(dir.path(), &["working-model/glm-5.1"]);
+        write_config(dir.path(), &server.uri(), "working-model/glm-5.1");
+        let cli = Cli::try_parse_from(["zoder", "exec", "--retries", "0"]).unwrap();
+        let c = complete_once(
+            &cli,
+            Some("working-model/glm-5.1"),
+            &[],
+            REVIEW_SYSTEM,
+            "diff",
+            2048,
+            None,
+        )
+        .await
+        .expect("a dated snapshot of the requested id must not fail provenance");
+        assert_eq!(
+            c.requested_model, "working-model/glm-5.1",
+            "the requested identity is preserved on the completion"
+        );
+        assert_eq!(
+            c.model, "working-model/glm-5.1-2025-11-13",
+            "the verdict records the response id that served the review"
+        );
+        assert!(
+            !receipts_show_substitution(&c.receipts),
+            "a dated snapshot receipt is not a substitution: {:?}",
+            c.receipts
+        );
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        let wire: serde_json::Value =
+            serde_json::from_slice(&requests[0].body).expect("wire body is JSON");
+        assert_eq!(
+            wire["model"], "working-model/glm-5.1",
+            "dispatch sends the requested alias, never the snapshot id"
+        );
+    }
+
+    /// A genuinely different model sharing the requested id's prefix is
+    /// still a substitution, even when it carries a dated suffix: a smaller
+    /// sibling (`…-mini-…`) must never satisfy the alias it was requested as.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reviewer_still_rejects_different_model_with_dated_suffix() {
+        let dir = tempfile::tempdir().unwrap();
+        let _guard = HomeGuard::new(dir.path());
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/working/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "model": "working-model/glm-5.1-mini-2025-11-13",
+                "choices": [{"message": {"content": "approve"}, "finish_reason": "stop"}],
+            })))
+            .mount(&server)
+            .await;
         write_corpus(dir.path(), &["working-model/glm-5.1"]);
         write_config(dir.path(), &server.uri(), "working-model/glm-5.1");
         let cli = Cli::try_parse_from(["zoder", "exec", "--retries", "0"]).unwrap();
