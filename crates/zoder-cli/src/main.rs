@@ -15,7 +15,6 @@ mod evals;
 mod exec_safety;
 mod failure;
 mod goose;
-mod hanzo_quota;
 mod jobs;
 mod master_prompt;
 mod mnemos;
@@ -28,7 +27,6 @@ mod review_context;
 mod review_diff;
 mod review_filter;
 mod reviewer_pool;
-mod scratch_cli;
 mod sop;
 mod telemetry;
 mod utilization;
@@ -206,8 +204,6 @@ fn finops_tags(
         tier: Some(cli.tier.clone()),
         cache_hit_ratio: cache_hit_ratio(prompt_tokens, cached_prompt_tokens),
         cache_hit_tokens: cached_prompt_tokens,
-        served_model_claimed: None,
-        provider_identity_verified: None,
     }
 }
 
@@ -1322,7 +1318,7 @@ enum Cmd {
     /// windows) via the provider's usage API, plus the last observed
     /// quota-wall state.
     Quota {
-        /// Provider to query: `minimax` or `hanzo`.
+        /// Provider to query (only `minimax` is supported today).
         #[arg(default_value = "minimax")]
         provider: String,
         /// Also print the locally estimated (ledger-based) window usage
@@ -1666,27 +1662,7 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
-    /// Manage the scratch directory space (create/dispose/keep/sweep).
-    ///
-    /// Scratch directories are bounded, leased, and swept: every run gets a
-    /// directory under the scratch root with a heartbeat lease, and the
-    /// sweeper reaps dead runs, finishes trash, and expires keeps. The
-    /// knobs (root, cap, keep TTL, stale window, sweep budget) come from the
-    /// `[scratch]` config block when present.
-    /// Manage the scratch directory space (list/usage/reap).
-    ///
-    /// Scratch directories are bounded, leased, and swept: every run gets a
-    /// directory under the scratch root with a heartbeat lease, and the
-    /// sweeper reaps dead runs, finishes trash, and expires keeps. The
-    /// knobs (root, cap, keep TTL, stale window, sweep budget) come from the
-    /// `[scratch]` config block when present.
-    Scratch {
-        #[command(subcommand)]
-        cmd: ScratchCommand,
-    },
 }
-
-use crate::scratch_cli::ScratchCommand;
 
 /// Subcommands for `zoder jobs …`. Each subcommand reuses the same
 /// state-dir resolution as `status`/`result`/`cancel` — the path is
@@ -2624,7 +2600,6 @@ impl RoutingContext {
         // chain falls through to the next configured route instead of
         // retrying into the wall.
         let ledger_choice = filter_token_plan_exhausted(cfg, model_id, ledger_choice, now);
-        let ledger_choice = filter_hanzo_exhausted(cfg, model_id, ledger_choice, now);
         let Some(store) = store else {
             return ledger_choice;
         };
@@ -2815,76 +2790,6 @@ fn filter_token_plan_exhausted<'a>(
             );
             Some(choice)
         }
-    }
-}
-
-/// Pick the next provider that serves `model_id` when `choice` is a Hanzo
-/// provider whose allowance is spent.
-///
-/// Candidates are every provider serving the model prefix, longest prefix
-/// first (the same ordering as `filter_token_plan_exhausted`). A candidate is
-/// skipped when it is itself an exhausted Hanzo provider. Returns `None` when
-/// `choice` is fine or when no usable sibling exists.
-fn hanzo_sibling_fallthrough<'a>(
-    providers: &'a [Provider],
-    model_id: &str,
-    choice: &Provider,
-    state: &zoder_core::hanzo::HanzoState,
-    now: chrono::DateTime<chrono::Utc>,
-) -> Option<&'a Provider> {
-    if !zoder_core::hanzo::provider_is_exhausted(choice, state, now) {
-        return None;
-    }
-    let prefix_len = |provider: &Provider| -> usize {
-        provider
-            .serves
-            .iter()
-            .filter(|prefix| !prefix.is_empty() && model_id.starts_with(prefix.as_str()))
-            .map(String::len)
-            .max()
-            .unwrap_or(0)
-    };
-    let mut matching: Vec<&Provider> = providers
-        .iter()
-        .filter(|provider| prefix_len(provider) > 0)
-        .collect();
-    matching.sort_by_key(|provider| std::cmp::Reverse(prefix_len(provider)));
-    matching
-        .into_iter()
-        .find(|provider| !zoder_core::hanzo::provider_is_exhausted(provider, state, now))
-}
-
-/// Skip a Hanzo provider whose allowance is spent, per the persisted
-/// `~/.zoder/hanzo-quota.json` state, so routing falls through to the next
-/// configured provider before any HTTP call. A non-Hanzo choice, a healthy
-/// Hanzo choice, or a spent Hanzo choice with no sibling is returned
-/// unchanged (the provider layer then surfaces the real 429).
-fn filter_hanzo_exhausted<'a>(
-    cfg: &'a Config,
-    model_id: &str,
-    choice: Option<&'a Provider>,
-    now: chrono::DateTime<chrono::Utc>,
-) -> Option<&'a Provider> {
-    let choice = choice?;
-    if !zoder_core::hanzo::is_hanzo_provider(&choice.id, &choice.base_url) {
-        return Some(choice);
-    }
-    let Some(path) = zoder_core::hanzo::default_state_path() else {
-        return Some(choice);
-    };
-    let state = zoder_core::hanzo::load_state(&path);
-    match hanzo_sibling_fallthrough(&cfg.providers, model_id, choice, &state, now) {
-        Some(next) => {
-            crate::oplog!(
-                "zoder",
-                "[zoder] skipping Hanzo provider '{}' (allowance spent, see \
-                     `zoder quota hanzo`); falling through to '{}'",
-                choice.id,
-                next.id
-            );
-            Some(next)
-        }
-        None => Some(choice),
     }
 }
 
@@ -3175,19 +3080,6 @@ async fn run() -> anyhow::Result<()> {
             json,
         }) => cmd_finops(sub, since.as_deref(), until.as_deref(), *window_days, *json).await,
         Some(Cmd::Providers) => cmd_providers(cli.json),
-        Some(Cmd::Scratch { cmd }) => {
-            // The scratch command channel reports its outcome as an exit
-            // code (0 done, 3 partial, 4 refused). The async command handler
-            // returns that code instead of terminating the process itself;
-            // the terminal `telemetry::exit` lives here, next to the other
-            // commands that end the process (see `cmd_gate`, `cmd_finops`),
-            // so the async runtime is not torn down from inside a handler.
-            let code = crate::scratch_cli::run_scratch_command(cmd.clone()).await?;
-            if code != 0 {
-                telemetry::exit(code);
-            }
-            Ok(())
-        }
         Some(Cmd::Config { validate }) => cmd_config(*validate),
         Some(Cmd::Init { profile, force }) => cmd_init(*profile, *force),
         Some(Cmd::Refresh { force }) => cmd_refresh(&cli, *force).await,
@@ -13783,54 +13675,6 @@ mod ledger_integrity_tests {
         assert_eq!(model_health.calls, 1);
     }
 
-    /// Policy reconciliation must persist routing health even when the
-    /// health path's parent directory does not exist yet (a fresh
-    /// `ZODER_HOME`): the store creates it instead of failing the turn
-    /// with "No such file or directory (os error 2)".
-    #[test]
-    fn reconcile_creates_a_missing_health_parent_dir() {
-        let dir = tempfile::tempdir().unwrap();
-        let ledger_path = dir.path().join("ledger.jsonl");
-        let health_path = dir.path().join("not-yet-here").join("health.json");
-        assert!(!health_path.parent().unwrap().exists());
-        let mut entry = test_entry();
-        let failure = paid_without_opt_in(
-            false,
-            false,
-            "agentic turn",
-            &entry.model,
-            true,
-            Some(entry.cost_usd),
-        )
-        .expect("known paid outcome without --allow-paid must be rejected");
-        entry.violation = Some(failure.clone());
-
-        let reservation = Ledger::new(&ledger_path).reserve_billable().unwrap();
-        let mut health = HealthStore::load(&health_path);
-        let result = reconcile_policy_checked_turn(
-            reservation,
-            &entry,
-            "agentic turn",
-            &mut health,
-            &entry.model,
-            Some(&failure),
-        );
-
-        assert!(
-            result.is_err(),
-            "the policy violation itself must still be returned as Err"
-        );
-        assert!(
-            !result
-                .unwrap_err()
-                .to_string()
-                .contains("failed to persist routing health"),
-            "a missing health parent dir must be created, not reported as a persist failure"
-        );
-        let persisted = HealthStore::load(&health_path);
-        assert_eq!(persisted.models.get(&entry.model).unwrap().failures, 1);
-    }
-
     #[test]
     fn free_provider_positive_reported_cost_is_not_a_paid_violation() {
         assert_eq!(
@@ -19624,22 +19468,12 @@ fn billing_label(b: BillingMode) -> &'static str {
 /// endpoint the operator gets a configuration error that names the setting to
 /// fill in instead of a failed request.
 fn select_quota_provider(providers: &[Provider]) -> anyhow::Result<&Provider> {
-    select_provider_naming(providers, "minimax", "MiniMax")
-}
-
-/// Pick the configured provider whose id or base URL names `needle` (lower
-/// case). `label` is the display name used in the configuration errors.
-fn select_provider_naming<'a>(
-    providers: &'a [Provider],
-    needle: &str,
-    label: &str,
-) -> anyhow::Result<&'a Provider> {
     let candidates: Vec<&Provider> = providers
         .iter()
         .filter(|p| {
             let id = p.id.to_ascii_lowercase();
             let url = p.base_url.to_ascii_lowercase();
-            (id.contains(needle) || url.contains(needle))
+            (id.contains("minimax") || url.contains("minimax"))
                 && !p
                     .base_url
                     .contains(zoder_core::config::PLACEHOLDER_PROVIDER_HOST)
@@ -19650,7 +19484,7 @@ fn select_provider_naming<'a>(
     }
     if let Some(p) = candidates.first() {
         anyhow::bail!(
-            "{label} provider {:?} has no endpoint configured: set its `base_url` to the API base \
+            "MiniMax provider {:?} has no endpoint configured: set its `base_url` to the API base \
              your provider publishes (the shipped template leaves it as the host-free {:?} \
              sentinel until you do)",
             p.id,
@@ -19658,9 +19492,8 @@ fn select_provider_naming<'a>(
         );
     }
     anyhow::bail!(
-        "no {label} provider configured (looked for a provider id or base_url \
-         naming '{needle}'; a provider whose base_url is still the unset placeholder is \
-         ignored); configure one in ~/.zoder/config.toml"
+        "no MiniMax provider configured (looked for a provider id or base_url \
+         naming 'minimax'); configure one in ~/.zoder/config.toml"
     )
 }
 
@@ -19678,19 +19511,16 @@ fn select_provider_naming<'a>(
 /// unrelated usable one, so it is excluded — when no shared identity is
 /// known, only the queried provider is updated.
 fn quota_refresh_sibling_ids(providers: &[Provider], queried: &Provider) -> Vec<String> {
-    // Resolve BOTH sides' credentials, never pattern-match the raw variant:
-    // `Auth::Env`/`Auth::ApiKeyHeader` resolve to the same bearer string a
-    // `Auth::Bearer` carries, so a sibling on the same subscription must match
-    // whichever variant it uses. Comparing resolved values keeps the match
-    // symmetric across all `Auth` variants. `None` (no resolvable credential)
-    // stays distinct from a present one, so two credential-less providers on
-    // the same base_url still share identity by base_url alone.
     let token = queried.auth.resolve();
     let shares_identity = |other: &Provider| -> bool {
         other.id != queried.id
             && zoder_core::minimax::is_minimax_provider_id(&other.id)
             && other.base_url == queried.base_url
-            && other.auth.resolve() == token
+            && match (&other.auth, token.as_deref()) {
+                (zoder_core::config::Auth::None, None) => true,
+                (zoder_core::config::Auth::Bearer { token }, Some(t)) => token == t,
+                _ => false,
+            }
     };
     std::iter::once(queried.id.clone())
         .chain(
@@ -19702,30 +19532,6 @@ fn quota_refresh_sibling_ids(providers: &[Provider], queried: &Provider) -> Vec<
         .collect()
 }
 
-/// `zoder quota hanzo` — the Hanzo plan allowance, tier and credit balance
-/// from the provider's own endpoints. Only the provider's credential and base
-/// URL are read from config; the token is never printed.
-async fn cmd_quota_hanzo(json: bool) -> anyhow::Result<()> {
-    let eng = Engine::load_config_only(None)?;
-    let p = select_provider_naming(&eng.cfg.providers, "hanzo", "Hanzo")?;
-    let token = match p.auth.resolve() {
-        Some(t) if !t.is_empty() => t,
-        _ => anyhow::bail!(
-            "Hanzo provider `{}` has no usable credential (auth resolves empty)",
-            p.id
-        ),
-    };
-    let state_path = zoder_core::hanzo::default_state_path();
-    hanzo_quota::run(hanzo_quota::Options {
-        base_url: &p.base_url,
-        token: &token,
-        json,
-        state_path: state_path.as_deref(),
-        retry_unit_ms: 1000,
-    })
-    .await
-}
-
 /// `zoder quota minimax` — live M Plan (Token Plan) quota via the provider's
 /// own usage API (`GET /v1/token_plan/remains`), plus the last observed
 /// quota-wall state persisted when the 429/2056 was hit.
@@ -19735,16 +19541,10 @@ async fn cmd_quota_hanzo(json: bool) -> anyhow::Result<()> {
 /// of 0 means the wall is up RIGHT NOW and routing skips the provider until
 /// the window resets (see `zoder health` / `zoder consult` for the skip).
 async fn cmd_quota(provider: &str, local: bool, json: bool) -> anyhow::Result<()> {
-    if provider.eq_ignore_ascii_case("hanzo") {
-        if local {
-            anyhow::bail!("`--local` is only available for `minimax`");
-        }
-        return cmd_quota_hanzo(json).await;
-    }
     if !provider.eq_ignore_ascii_case("minimax") {
         anyhow::bail!(
-            "zoder quota supports only `minimax` and `hanzo` today (other providers \
-             publish no plan-usage API); got `{provider}`"
+            "zoder quota supports only `minimax` today (other providers publish \
+             no plan-usage API); got `{provider}`"
         );
     }
     // Only the provider's credential and base URL are read: no routing, no
@@ -29142,218 +28942,6 @@ mod staleness_warning_tests {
 }
 
 #[cfg(test)]
-mod quota_provider_selection_tests {
-    use super::*;
-    use zoder_core::Provider;
-
-    fn mk(id: &str, base_url: &str) -> Provider {
-        Provider {
-            model_aliases: Vec::new(),
-            id: id.into(),
-            engine_provider_ref: None,
-            base_url: base_url.into(),
-            kind: "openai-chat".into(),
-            auth: zoder_core::Auth::None,
-            paid: false,
-            billing: BillingMode::Free,
-            subscription: None,
-            serves: Vec::new(),
-            azure_api_version: None,
-            max_context_tokens: None,
-            overload_backoff_min_s: None,
-            first_token_timeout_s: None,
-            stream: None,
-            rate_limit_group: None,
-            max_concurrent: None,
-            max_requests_per_minute: None,
-        }
-    }
-
-    #[test]
-    fn hanzo_is_found_by_id_or_by_base_url() {
-        let by_id = [
-            mk("other", "https://gw.example/v1"),
-            mk("Hanzo-free", "https://x.example/v1"),
-        ];
-        assert_eq!(
-            select_provider_naming(&by_id, "hanzo", "Hanzo").unwrap().id,
-            "Hanzo-free"
-        );
-        let by_url = [mk("zen", "https://api.hanzo.ai/v1")];
-        assert_eq!(
-            select_provider_naming(&by_url, "hanzo", "Hanzo")
-                .unwrap()
-                .id,
-            "zen"
-        );
-    }
-
-    #[test]
-    fn the_two_providers_are_never_confused() {
-        let both = [
-            mk("minimax", "https://api.minimax.io/v1"),
-            mk("hanzo", "https://api.hanzo.ai/v1"),
-        ];
-        assert_eq!(select_quota_provider(&both).unwrap().id, "minimax");
-        assert_eq!(
-            select_provider_naming(&both, "hanzo", "Hanzo").unwrap().id,
-            "hanzo"
-        );
-    }
-
-    #[test]
-    fn a_missing_provider_is_a_named_configuration_error() {
-        let only_minimax = [mk("minimax", "https://api.minimax.io/v1")];
-        let err = select_provider_naming(&only_minimax, "hanzo", "Hanzo")
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("no Hanzo provider configured"), "{err}");
-        assert!(err.contains("'hanzo'"), "{err}");
-        let err = select_quota_provider(&[]).unwrap_err().to_string();
-        assert!(err.contains("no MiniMax provider configured"), "{err}");
-        assert!(err.contains("'minimax'"), "{err}");
-    }
-
-    #[test]
-    fn a_placeholder_host_provider_is_not_selected() {
-        let placeholder = [mk(
-            "hanzo",
-            &format!(
-                "https://{}/v1",
-                zoder_core::config::PLACEHOLDER_PROVIDER_HOST
-            ),
-        )];
-        let err = select_provider_naming(&placeholder, "hanzo", "Hanzo")
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("no Hanzo provider configured"), "{err}");
-    }
-
-    #[tokio::test]
-    async fn quota_rejects_local_for_hanzo_and_unknown_providers() {
-        let err = cmd_quota("hanzo", true, false)
-            .await
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("--local"), "{err}");
-        let err = cmd_quota("nonesuch", false, false)
-            .await
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("`minimax` and `hanzo`"), "{err}");
-    }
-}
-
-#[cfg(test)]
-mod hanzo_fallthrough_tests {
-    use super::*;
-    use zoder_core::hanzo::HanzoState;
-
-    fn mk_provider(id: &str, base_url: &str, serves: &[&str]) -> Provider {
-        Provider {
-            model_aliases: Vec::new(),
-            id: id.into(),
-            engine_provider_ref: None,
-            base_url: base_url.into(),
-            kind: "openai-chat".into(),
-            auth: zoder_core::Auth::None,
-            paid: false,
-            billing: BillingMode::Free,
-            subscription: None,
-            serves: serves.iter().map(|s| s.to_string()).collect(),
-            azure_api_version: None,
-            max_context_tokens: None,
-            overload_backoff_min_s: None,
-            first_token_timeout_s: None,
-            stream: None,
-            rate_limit_group: None,
-            max_concurrent: None,
-            max_requests_per_minute: None,
-        }
-    }
-
-    fn spent(now: chrono::DateTime<chrono::Utc>) -> HanzoState {
-        let mut state = HanzoState::default();
-        state.record_rate_limit(now);
-        state
-    }
-
-    #[test]
-    fn spent_hanzo_falls_through_to_next_provider_serving_the_prefix() {
-        let now = chrono::Utc::now();
-        let providers = vec![
-            mk_provider("hanzo", "https://api.hanzo.ai/v1", &["zen-"]),
-            mk_provider("other", "https://gw.example/v1", &["zen-"]),
-        ];
-        let next =
-            hanzo_sibling_fallthrough(&providers, "zen-coder", &providers[0], &spent(now), now);
-        assert_eq!(next.map(|p| p.id.as_str()), Some("other"));
-    }
-
-    #[test]
-    fn healthy_hanzo_is_not_replaced() {
-        let now = chrono::Utc::now();
-        let providers = vec![
-            mk_provider("hanzo", "https://api.hanzo.ai/v1", &["zen-"]),
-            mk_provider("other", "https://gw.example/v1", &["zen-"]),
-        ];
-        let state = HanzoState::default();
-        assert!(
-            hanzo_sibling_fallthrough(&providers, "zen-coder", &providers[0], &state, now)
-                .is_none()
-        );
-    }
-
-    #[test]
-    fn spent_hanzo_without_a_sibling_stays_put() {
-        let now = chrono::Utc::now();
-        let providers = vec![
-            mk_provider("hanzo", "https://api.hanzo.ai/v1", &["zen-"]),
-            mk_provider("elsewhere", "https://gw.example/v1", &["gpt-"]),
-        ];
-        assert!(hanzo_sibling_fallthrough(
-            &providers,
-            "zen-coder",
-            &providers[0],
-            &spent(now),
-            now
-        )
-        .is_none());
-    }
-
-    #[test]
-    fn a_second_spent_hanzo_provider_is_skipped_and_longest_prefix_wins() {
-        let now = chrono::Utc::now();
-        let providers = vec![
-            mk_provider("hanzo", "https://api.hanzo.ai/v1", &["zen-"]),
-            mk_provider("hanzo-backup", "https://api.hanzo.ai/v1", &["zen-coder"]),
-            mk_provider("broad", "https://gw.example/v1", &["zen"]),
-            mk_provider("exact", "https://gw2.example/v1", &["zen-coder"]),
-        ];
-        let next =
-            hanzo_sibling_fallthrough(&providers, "zen-coder", &providers[0], &spent(now), now);
-        assert_eq!(next.map(|p| p.id.as_str()), Some("exact"));
-    }
-
-    #[test]
-    fn non_hanzo_choice_is_never_redirected() {
-        let now = chrono::Utc::now();
-        let providers = vec![
-            mk_provider("plain", "https://gw.example/v1", &["zen-"]),
-            mk_provider("other", "https://gw2.example/v1", &["zen-"]),
-        ];
-        assert!(hanzo_sibling_fallthrough(
-            &providers,
-            "zen-coder",
-            &providers[0],
-            &spent(now),
-            now
-        )
-        .is_none());
-    }
-}
-
-#[cfg(test)]
 mod quota_refresh_sibling_tests {
     use super::*;
     use zoder_core::config::{Auth, Provider};
@@ -29464,126 +29052,6 @@ mod quota_refresh_sibling_tests {
         assert!(
             !siblings.contains(&"minimax-cn".to_string()),
             "{siblings:?}"
-        );
-    }
-
-    /// Finding 3 (the review's medium-severity bug): a sibling whose credential
-    /// is environment-backed (`Auth::Env` / `Auth::ApiKeyHeader`) resolves to
-    /// the SAME bearer string a `Auth::Bearer` carries, so it must still match
-    /// and receive propagation. The old code pattern-matched only `Auth::None`
-    /// and `Auth::Bearer` and fell through to `_ => false` for every other
-    /// variant, silently excluding same-subscription env-backed siblings.
-    #[test]
-    fn env_backed_credentials_share_identity_with_inline_bearer() {
-        let base = "https://api.minimax.io";
-        // One guard holds the shared env lock for its whole lifetime and
-        // restores every variable on drop. Unique var names avoid colliding
-        // with the operator's live environment.
-        let mut env = zoder_test_support::EnvGuard::new();
-        env.set("ZODER_TEST_MINIMAX_SIBLING_KEY", "key-a")
-            .set("ZODER_TEST_MINIMAX_OTHER_KEY", "key-c");
-
-        // Queried uses an inline bearer; the sibling uses an env-backed
-        // credential resolving to the SAME value, so they share the plan.
-        let queried = provider(
-            "minimax-flash",
-            base,
-            Auth::Bearer {
-                token: "key-a".into(),
-            },
-        );
-        let env_sibling = provider(
-            "minimax-m3",
-            base,
-            Auth::Env {
-                var: "ZODER_TEST_MINIMAX_SIBLING_KEY".into(),
-            },
-        );
-        let header_sibling = provider(
-            "minimax-h",
-            base,
-            Auth::ApiKeyHeader {
-                header: "authorization".into(),
-                var: "ZODER_TEST_MINIMAX_SIBLING_KEY".into(),
-            },
-        );
-        // A different resolved credential is a different subscription.
-        let other_subscription = provider(
-            "minimax-alt",
-            base,
-            Auth::Env {
-                var: "ZODER_TEST_MINIMAX_OTHER_KEY".into(),
-            },
-        );
-
-        let siblings = quota_refresh_sibling_ids(
-            &[
-                queried.clone(),
-                env_sibling,
-                header_sibling,
-                other_subscription,
-            ],
-            &queried,
-        );
-        assert!(
-            siblings.contains(&"minimax-flash".to_string()),
-            "the queried provider is always updated: {siblings:?}"
-        );
-        assert!(
-            siblings.contains(&"minimax-m3".to_string()),
-            "an env-backed sibling resolving to the same key shares the subscription: {siblings:?}"
-        );
-        assert!(
-            siblings.contains(&"minimax-h".to_string()),
-            "an ApiKeyHeader sibling resolving to the same key shares the subscription: {siblings:?}"
-        );
-        assert!(
-            !siblings.contains(&"minimax-alt".to_string()),
-            "a different resolved credential is a different subscription: {siblings:?}"
-        );
-    }
-
-    /// Finding 3 (the asymmetric-`None` half): a `queried` whose auth is an
-    /// env-backed variant that resolves to NO credential (the env var is unset)
-    /// must NOT be treated as `Auth::None`. Before the fix, `token` resolved to
-    /// `None` and a sibling carrying a real inline `Auth::Bearer` would match
-    /// the `(Auth::None, None)` arm and be wrongly propagated to. Resolving
-    /// both sides keeps an unresolved credential distinct from `Auth::None`.
-    #[test]
-    fn unresolved_env_credential_is_not_treated_as_auth_none() {
-        let base = "https://api.minimax.io";
-        // Point at a var that is definitely unset (the guard restores it).
-        let mut env = zoder_test_support::EnvGuard::new();
-        env.unset("ZODER_TEST_MINIMAX_UNSET_KEY");
-        let queried = provider(
-            "minimax-flash",
-            base,
-            Auth::Env {
-                var: "ZODER_TEST_MINIMAX_UNSET_KEY".into(),
-            },
-        );
-        // A sibling with a real inline credential: it must NOT match the
-        // queried provider's unresolved (None) credential.
-        let bearer_sibling = provider(
-            "minimax-m3",
-            base,
-            Auth::Bearer {
-                token: "key-a".into(),
-            },
-        );
-        // A sibling that ALSO resolves to no credential (a genuinely
-        // credential-less provider) shares identity by base_url alone.
-        let none_sibling = provider("minimax-free", base, Auth::None);
-
-        let siblings =
-            quota_refresh_sibling_ids(&[queried.clone(), bearer_sibling, none_sibling], &queried);
-        assert!(
-            siblings.contains(&"minimax-free".to_string()),
-            "a genuinely credential-less sibling shares identity by base_url: {siblings:?}"
-        );
-        assert!(
-            !siblings.contains(&"minimax-m3".to_string()),
-            "an unresolved credential must not match a real bearer sibling: {siblings:?}"
         );
     }
 }
