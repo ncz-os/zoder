@@ -1657,9 +1657,10 @@ unbound, or missing imports:\n{context}"
     // unreachable — it only keeps the borrow checker happy without a second
     // error path for a state that cannot occur.
     let chunk_complete = !reviewer_report.chunks.is_empty()
-        && reviewer_report.chunks.iter().all(|c| {
-            c.structured && same_model_or_dated_snapshot(&c.requested_model, &c.served_model)
-        });
+        && reviewer_report
+            .chunks
+            .iter()
+            .all(|c| c.structured && c.served_model == c.requested_model);
     let reviewer_verdicts = vec![json!({
         "model": reviewer_report.served_model.clone().unwrap_or_default(),
         "verdict": review.verdict,
@@ -3070,11 +3071,7 @@ async fn dispatch_reviewer_for_model(
 
     Ok(Completion {
         requested_model: requested.to_string(),
-        model: res
-            .telemetry
-            .response_model
-            .clone()
-            .unwrap_or_else(|| model.to_string()),
+        model: model.to_string(),
         content: res.content,
         cost_usd: cost,
         chunks: 1,
@@ -3109,95 +3106,9 @@ fn reviewer_provenance_matches(
     served: &str,
 ) -> bool {
     requested == served
-        || same_model_or_dated_snapshot(requested, served)
         || provider.model_aliases.iter().any(|group| {
             group.iter().any(|id| id == requested) && group.iter().any(|id| id == served)
         })
-}
-
-/// True when `served` names the same model as `requested`, allowing a
-/// provider-published dated snapshot suffix (`<requested>-YYYY-MM-DD`).
-///
-/// OpenAI answers an alias request with the dated snapshot id that served
-/// it (e.g. request `gpt-5.1`, body `model: "gpt-5.1-2025-11-13"`). That is
-/// the same model, not a substitution, so the reviewer accepts it. The
-/// rule is exact: `served` must equal `requested` or `requested` plus one
-/// `-YYYY-MM-DD` suffix. A loose prefix match is NOT accepted —
-/// `gpt-5.1-mini` never satisfies `gpt-5.1`.
-fn same_model_or_dated_snapshot(requested: &str, served: &str) -> bool {
-    if requested == served {
-        return true;
-    }
-    let Some(suffix) = served.strip_prefix(requested) else {
-        return false;
-    };
-    // Exactly "-YYYY-MM-DD": 11 bytes, dashes at 0/5/8, digits elsewhere.
-    let bytes = suffix.as_bytes();
-    if bytes.len() != 11 {
-        return false;
-    }
-    // Check that bytes 0, 5, and 8 are hyphens
-    if bytes[0] != b'-' || bytes[5] != b'-' || bytes[8] != b'-' {
-        return false;
-    }
-    // Check that all other positions are ASCII digits
-    bytes[1..5].iter().all(|b| b.is_ascii_digit())
-        && bytes[6..8].iter().all(|b| b.is_ascii_digit())
-        && bytes[9..11].iter().all(|b| b.is_ascii_digit())
-}
-
-#[cfg(test)]
-mod same_model_tests {
-    use super::*;
-
-    /// The pure dated-snapshot rule, pinned directly: exact match, one
-    /// `-YYYY-MM-DD` suffix, and nothing else.
-    #[test]
-    fn same_model_or_dated_snapshot_is_exact() {
-        assert!(same_model_or_dated_snapshot("gpt-5.1", "gpt-5.1"));
-        assert!(same_model_or_dated_snapshot(
-            "gpt-5.1",
-            "gpt-5.1-2025-11-13"
-        ));
-        // Loose prefix matches are rejected: a smaller sibling model is a
-        // different model.
-        assert!(!same_model_or_dated_snapshot("gpt-5.1", "gpt-5.1-mini"));
-        assert!(!same_model_or_dated_snapshot("gpt-5.1", "gpt-5.10"));
-        assert!(!same_model_or_dated_snapshot("gpt-5.1", "gpt-5.1-"));
-        assert!(!same_model_or_dated_snapshot(
-            "gpt-5.1",
-            "gpt-5.1-2025-11-1"
-        ));
-        assert!(!same_model_or_dated_snapshot(
-            "gpt-5.1",
-            "gpt-5.1-2025-11-1x"
-        ));
-        assert!(!same_model_or_dated_snapshot("other", "gpt-5.1"));
-        assert!(!same_model_or_dated_snapshot("", "gpt-5.1-2025-11-13"));
-    }
-
-    /// A dated snapshot receipt is not a substitution; a genuinely
-    /// different model still is.
-    #[test]
-    fn dated_snapshot_receipt_is_not_a_substitution() {
-        let snapshot = vec![json!({
-            "requested_model": "gpt-5.1",
-            "response_model": "gpt-5.1-2025-11-13",
-        })];
-        assert!(
-            !receipts_show_substitution(&snapshot),
-            "a dated snapshot is not a substitution"
-        );
-
-        let different = vec![json!({
-            "requested_model": "gpt-5.1",
-            "response_model": "claude-sonnet-4",
-        })];
-        assert!(
-            receipts_show_substitution(&different),
-            "a genuinely different model is a substitution"
-        );
-    }
 }
 
 #[cfg(test)]
@@ -5841,20 +5752,14 @@ did not satisfy the review schema."
         let doubled = reviewer_retry_budget(completion.max_tokens);
         // The review's engine is already in hand (D5.2): re-reading it here
         // cost a second corpus load per exhausted chunk.
-        //
-        // Window bookkeeping keys off the REQUESTED id (the dispatch
-        // candidate), never the served response id: a provider that answers
-        // an alias with its dated snapshot must not lose the alias's
-        // configured window.
-        let requested = completion.requested_model.as_str();
         let provider_id = crate::RoutingContext::load(&eng.cfg).ok().and_then(|r| {
-            r.real_provider_for_model(&eng.cfg, requested)
+            r.real_provider_for_model(&eng.cfg, &completion.model)
                 .map(|p| p.id.clone())
         });
         let window = crate::context_opt::window_for(
             &eng.cfg,
             provider_id.as_deref().unwrap_or(""),
-            requested,
+            &completion.model,
             None,
         );
         window
@@ -5865,11 +5770,7 @@ did not satisfy the review schema."
     };
     let repaired = complete_once_tracked(
         cli,
-        // The repair re-asks the model that was REQUESTED (the dispatch
-        // candidate), not the served response id: routing, the allow-list,
-        // the corpus gate and the skip bookkeeping all key off the
-        // requested id, while only the verdict records the response id.
-        Some(completion.requested_model.as_str()),
+        Some(&completion.model),
         &[],
         author_models,
         &[],
@@ -6034,11 +5935,7 @@ async fn complete_chunk_zero(
         )
         .await?;
         let evidence = AttemptEvidence::from_completion(&outcome);
-        // Skip bookkeeping names the dispatch CANDIDATE (the requested id),
-        // never the served response id: a provider that answers an alias
-        // with its dated snapshot must still be skippable under the alias
-        // the chain actually holds.
-        let rejected_model = outcome.completion.requested_model.clone();
+        let rejected_model = outcome.completion.model.clone();
         let completion = outcome.completion;
         let (answered, evidence) = chunk_structured_review(
             cli,
@@ -6189,21 +6086,17 @@ async fn complete_review_chunks_with_concurrency(
         evidence.absorb(&outcome);
         // A first chunk served by a model the plan was NOT sized for re-plans
         // the WHOLE review for that model (once), then chunk 0 is replayed at
-        // the same index with the new chunk plan. Sizing keys off the
-        // REQUESTED id (the dispatch candidate), never the served response
-        // id: a dated snapshot serves the same model the plan was sized for.
+        // the same index with the new chunk plan.
         if !replanned {
             if let Some(planned) = planned_model.as_deref() {
-                if outcome.completion.requested_model != planned {
-                    if let Some((new_users, new_tokens)) =
-                        replan(&outcome.completion.requested_model)
-                    {
+                if outcome.completion.model != planned {
+                    if let Some((new_users, new_tokens)) = replan(&outcome.completion.model) {
                         if new_users != users || new_tokens != max_tokens {
                             if !cli.quiet {
                                 crate::oplog!(
                                     "zoder", "[zoder] reviewer {} served the first chunk instead of {planned}; \
                                      re-planning chunks for it ({} -> {} chunk(s))",
-                                    outcome.completion.requested_model,
+                                    outcome.completion.model,
                                     users.len(),
                                     new_users.len()
                                 );
@@ -7812,10 +7705,6 @@ fn exclusion_payload(report: &crate::review_diff::ExclusionReport) -> serde_json
 /// True when any reviewer receipt reports a served model that differs from the
 /// model requested for that call.
 ///
-/// A dated snapshot of the requested id (`gpt-5.1-2025-11-13` for
-/// `gpt-5.1`) is the same model, not a substitution — see
-/// [`same_model_or_dated_snapshot`].
-///
 /// The strict reviewer dispatch already fails a review on an explicit
 /// `served != model` mismatch, so this is normally `false`; it is surfaced in
 /// the review JSON as `substituted` because a consumer that asserts
@@ -7823,15 +7712,14 @@ fn exclusion_payload(report: &crate::review_diff::ExclusionReport) -> serde_json
 /// sibling campaign could not satisfy its substitution check — see F2 in the
 /// 2026-10-10 saver run log). A receipt without a reported response model
 /// (provider omitted it) is treated as not-substituted, matching the dispatch
-/// rule that only an explicit different id — not a dated snapshot of the
-/// requested id — is a substitution.
+/// rule that only an explicit different id is a substitution.
 fn receipts_show_substitution(receipts: &[serde_json::Value]) -> bool {
     receipts.iter().any(|r| {
         match (
             r.get("requested_model").and_then(serde_json::Value::as_str),
             r.get("response_model").and_then(serde_json::Value::as_str),
         ) {
-            (Some(req), Some(resp)) => !same_model_or_dated_snapshot(req, resp),
+            (Some(req), Some(resp)) => req != resp,
             _ => false,
         }
     })

@@ -703,49 +703,26 @@ pub async fn observe_token_plan_limit(
     // a blocking thread.
     let refreshed = fetch_remains(base_url, auth).await;
 
-    // Even if persistence fails, return the network-observed limit if available.
-    if let Some((remains, at)) = &refreshed {
-        // If the refresh shows exhaustion, create a limit with the reset time.
-        if let Some(reset) = remains.exhausted_until() {
-            let mut limit = TokenPlanLimit::new(provider_id, now);
-            limit.resets_at = Some(reset);
-            // Try to persist, but return the limit even if it fails.
-            let _ = mutate_state_locked(&path, |state| {
-                state.record_remains(provider_id, remains.clone(), *at);
-                state.record_limit(provider_id, limit.clone());
-            });
-            return Some(limit);
-        }
-        // If refresh succeeded but shows NO exhaustion, record the refresh
-        // but return the EXISTING limit (if any) rather than overwriting it.
-        let _ = mutate_state_locked(&path, |state| {
+    let limit = mutate_state_locked(&path, |state| {
+        if let Some((remains, at)) = &refreshed {
             state.record_remains(provider_id, remains.clone(), *at);
-        });
-        // Return the existing limit if we have one, otherwise None.
-        return mutate_state_locked(&path, |state| {
-            state.provider(provider_id).and_then(|p| p.limit.clone())
-        })
-        .ok()
-        .flatten();
-    }
-
-    // If no refresh data, try to get existing limit or create a basic one.
-    let existing = mutate_state_locked(&path, |state| {
-        state.provider(provider_id).and_then(|p| p.limit.clone())
+            // The wall just fired, so at least one window is full; when the
+            // endpoint's counters agree, anchor the limit to the
+            // machine-observed reset instead of the grace period.
+            if let Some(reset) = remains.exhausted_until() {
+                let mut limit = TokenPlanLimit::new(provider_id, now);
+                limit.resets_at = Some(reset);
+                state.record_limit(provider_id, limit);
+                return state.provider(provider_id).and_then(|p| p.limit.clone());
+            }
+        }
+        let limit = TokenPlanLimit::new(provider_id, now);
+        state.record_limit(provider_id, limit.clone());
+        Some(limit)
     })
     .ok()
     .flatten();
-
-    if let Some(limit) = existing {
-        return Some(limit);
-    }
-
-    // Otherwise, try to create and persist a basic limit.
-    let basic_limit = TokenPlanLimit::new(provider_id, now);
-    let _ = mutate_state_locked(&path, |state| {
-        state.record_limit(provider_id, basic_limit.clone());
-    });
-    Some(basic_limit)
+    limit
 }
 
 /// Atomically persist the state.
