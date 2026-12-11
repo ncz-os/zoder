@@ -3070,7 +3070,17 @@ async fn dispatch_reviewer_for_model(
 
     Ok(Completion {
         requested_model: requested.to_string(),
-        model: res.telemetry.response_model.clone(),
+        // The verdict names what actually served the review: a provider
+        // that answers an alias with its dated snapshot id (e.g. request
+        // `gpt-5.1`, body `model: "gpt-5.1-2025-11-13"`) is recorded under
+        // that response id. Dispatch, routing, ledger and health
+        // bookkeeping above all keep using the requested id; only the
+        // verdict identity follows the wire.
+        model: res
+            .telemetry
+            .response_model
+            .clone()
+            .unwrap_or_else(|| model.to_string()),
         content: res.content,
         cost_usd: cost,
         chunks: 1,

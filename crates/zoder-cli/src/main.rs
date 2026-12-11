@@ -205,6 +205,8 @@ fn finops_tags(
         tier: Some(cli.tier.clone()),
         cache_hit_ratio: cache_hit_ratio(prompt_tokens, cached_prompt_tokens),
         cache_hit_tokens: cached_prompt_tokens,
+        served_model_claimed: None,
+        provider_identity_verified: None,
     }
 }
 
