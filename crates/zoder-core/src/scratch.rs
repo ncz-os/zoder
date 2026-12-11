@@ -633,6 +633,16 @@ fn is_pid_alive(_pid: u32) -> Option<bool> {
 /// Conservative liveness used when deleting a directory would be unsafe:
 /// only a confirmed-dead pid is reaped. Unknown and non-Linux cases are
 /// treated as alive.
+///
+/// This is NOT a plain `!is_pid_alive`: it requires `is_pid_alive` to
+/// answer `Some(false)` (a confirmed-dead pid), so an ambiguous answer
+/// (`None` — permission error, non-Linux) is treated as alive and the
+/// lease is never reaped. PID reuse cannot cause a permanent leak here:
+/// a recycled pid belongs to a NEW process whose `/proc/<pid>/stat` reads
+/// as alive, which only DELAYS reaping that lease until the new process
+/// exits (the heartbeat of the dead lease is stale, and once the recycled
+/// pid dies the lease is reaped normally); it never reaps a live process's
+/// workspace, which is the safety property that matters.
 fn is_pid_confirmed_dead(pid: u32) -> bool {
     is_pid_alive(pid) == Some(false)
 }
@@ -2029,48 +2039,42 @@ impl ScratchManager {
                             let keep_dir = self.root.join(".keep");
                             fs::create_dir_all(&keep_dir)?;
 
-                            // Generate a unique destination to avoid EEXIST:
-                            // probe names until one is free (a single
-                            // timestamp suffix can still collide when two
-                            // keeps land in the same second, and a merge into
-                            // an existing entry would mix two runs' trees).
-                            // The probe is advisory: the authoritative
-                            // uniqueness gate is the rename below, which is
-                            // atomic and fails with EEXIST if another writer
-                            // claimed the name first; on that race we simply
-                            // take the next candidate.
+                            // One bounded loop owns BOTH uniqueness and the
+                            // move: a single timestamp suffix can collide when
+                            // two keeps land in the same second, and merging
+                            // into an existing entry would mix two runs'
+                            // trees. Each iteration names a candidate and
+                            // attempts the rename; the atomic rename is the
+                            // authoritative gate, so an EEXIST race with
+                            // another writer simply advances to the next
+                            // candidate (bounded, so a hostile directory
+                            // cannot spin forever). Only a cross-device error
+                            // falls back to copy+remove; any other rename
+                            // failure is a real error and never silently
+                            // copies a tree.
+                            const MAX_KEEP_COLLISIONS: u64 = 1024;
                             let name = path.file_name().unwrap();
-                            let mut dest = keep_dir.join(name);
+                            let file_name = name.to_string_lossy().into_owned();
                             let mut suffix = 0u64;
-                            while dest.exists() {
-                                let file_name = name.to_string_lossy();
-                                dest = keep_dir.join(format!("{}-{}", file_name, now + suffix));
-                                suffix += 1;
-                            }
-
-                            // Cross-filesystem safe move: try rename, fallback
-                            // to copy+remove. Only a cross-device error may
-                            // fall back: any other rename failure is a real
-                            // error and must not silently copy a tree. An
-                            // EEXIST from the atomic rename (the probe raced
-                            // another writer) retries with the next candidate
-                            // instead of merging into the occupied entry.
-                            loop {
+                            let dest = 'keep_move: loop {
+                                let dest = keep_dir.join(if suffix == 0 {
+                                    file_name.clone()
+                                } else {
+                                    format!("{}-{}", file_name, now + suffix)
+                                });
                                 match fs::rename(&path, &dest) {
-                                    Ok(()) => break,
-                                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                                    Ok(()) => break 'keep_move dest,
+                                    Err(e)
+                                        if e.kind() == io::ErrorKind::AlreadyExists
+                                            && suffix < MAX_KEEP_COLLISIONS =>
+                                    {
                                         suffix += 1;
-                                        let file_name = name.to_string_lossy();
-                                        dest = keep_dir.join(format!(
-                                            "{}-{}",
-                                            file_name,
-                                            now + suffix
-                                        ));
+                                        continue;
                                     }
                                     Err(e) if Self::is_cross_device_error(&e) => {
                                         Self::copy_dir_recursive(&path, &dest)?;
                                         ScratchDir::remove_dir_resumable(&path, None)?;
-                                        break;
+                                        break 'keep_move dest;
                                     }
                                     Err(e) => {
                                         return Err(anyhow!(e).context(format!(
@@ -2080,7 +2084,7 @@ impl ScratchManager {
                                         )));
                                     }
                                 }
-                            }
+                            };
 
                             // Update lease with kept_unix timestamp
                             let mut kept_lease = lease.clone();
@@ -2276,7 +2280,15 @@ impl ScratchManager {
             return Ok(Some("unpushed".to_string()));
         }
 
-        // Detached HEAD: does the checked-out commit exist on a remote?
+        // Detached HEAD: `git log --branches --tags` above lists commits
+        // reachable from local REFS, which excludes a detached HEAD, so the
+        // checked-out commit needs its own check. `git branch --remotes
+        // --contains HEAD` names every remote-tracking ref that contains the
+        // HEAD commit; empty output means NO remote knows this commit, i.e.
+        // the detached HEAD carries unpushed work. A non-empty result means
+        // the commit is already on a remote and is safe to dispose. Any
+        // failure of this command is an inspection error (keep the tree),
+        // never a silent "pushed".
         let head_on_remote = match Self::run_git_with_timeout(
             path,
             &["branch", "--remotes", "--contains", "HEAD"],
@@ -2833,9 +2845,12 @@ impl JobWorkspaceLease {
         // immediate instead of waiting out a 30 s sleep slice.
         self.stop_heartbeat();
 
-        // Use file lock to prevent race with heartbeat or other reapers
+        // Use file lock to prevent race with heartbeat or other reapers.
+        // Best-effort: a failed lock or write is not fatal, and the
+        // finalized flag is set either way (see below) so `Drop` never runs
+        // a second finalize.
         let lock_path = lock_path_for(&self.path);
-        let result = with_lease_lock(&lock_path, || {
+        let _ = with_lease_lock(&lock_path, || {
             let content = fs::read_to_string(&self.path)?;
             let mut lease = serde_json::from_str::<ScratchLease>(&content)?;
 
@@ -2867,10 +2882,11 @@ impl JobWorkspaceLease {
             Ok(())
         });
 
-        // Only mark as finalized if the lock-protected write succeeded
-        if result.is_ok() {
-            self.finalized.store(true, Ordering::SeqCst);
-        }
+        // Mark finalized on EVERY path once the heartbeat thread has been
+        // stopped and joined: the terminal-state write either succeeded or
+        // was best-effort-skipped, but either way no `Drop` guard may run a
+        // second `finalize` (which would try to stop/join the thread again).
+        self.finalized.store(true, Ordering::SeqCst);
     }
 
     /// The path of the lease file.
@@ -2883,18 +2899,12 @@ impl Drop for JobWorkspaceLease {
     fn drop(&mut self) {
         // A handle that goes away without `finalize` is an abnormal end:
         // record it as `failed` so a reaper never sees a `running` lease
-        // whose process is gone. `finalize` stops the heartbeat thread
-        // first (immediate condvar wake, never a 30 s sleep slice); calling
-        // it unconditionally is safe because a second `finalize` finds the
-        // terminal state on disk and skips the write, and `stop_heartbeat`
-        // is idempotent (`Option::take` makes the join a no-op).
+        // whose process is gone. `finalize` sets `finalized` and stops the
+        // heartbeat thread exactly once, so when it already ran there is
+        // nothing left to do here — no second finalize, no second join.
         if !self.finalized.load(Ordering::SeqCst) {
             self.finalize(ScratchOutcome::Failure, "drop guard");
         }
-        // Ensure the heartbeat thread is stopped and joined on EVERY path,
-        // including the already-finalized one (where `finalize` did it but
-        // a future caller might not have). Both operations are idempotent.
-        self.stop_heartbeat();
     }
 }
 
