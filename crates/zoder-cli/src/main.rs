@@ -1709,14 +1709,7 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
-    /// Manage the scratch directory space (create/dispose/keep/sweep).
-    ///
-    /// Scratch directories are bounded, leased, and swept: every run gets a
-    /// directory under the scratch root with a heartbeat lease, and the
-    /// sweeper reaps dead runs, finishes trash, and expires keeps. The
-    /// knobs (root, cap, keep TTL, stale window, sweep budget) come from the
-    /// `[scratch]` config block when present.
-    /// Manage the scratch directory space (list/usage/reap).
+    /// Manage the scratch directory space (ls/usage/reap/status/reap-command).
     ///
     /// Scratch directories are bounded, leased, and swept: every run gets a
     /// directory under the scratch root with a heartbeat lease, and the
