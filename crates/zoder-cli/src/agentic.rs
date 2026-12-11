@@ -548,7 +548,10 @@ struct Completion {
     /// as a complete review.
     requested_model: String,
     /// The model that actually served the completion (verbatim from the
-    /// dispatch). Equals `requested_model` unless the provider substituted.
+    /// dispatch). Equals the response id the provider reported: `requested_model`
+    /// when the provider echoes the request, or its dated snapshot id
+    /// (e.g. `gpt-5.1-2025-11-13` for `gpt-5.1`) when the provider answers an
+    /// alias with the snapshot that served it.
     model: String,
     content: String,
     cost_usd: f64,
@@ -1657,10 +1660,9 @@ unbound, or missing imports:\n{context}"
     // unreachable — it only keeps the borrow checker happy without a second
     // error path for a state that cannot occur.
     let chunk_complete = !reviewer_report.chunks.is_empty()
-        && reviewer_report
-            .chunks
-            .iter()
-            .all(|c| c.structured && c.served_model == c.requested_model);
+        && reviewer_report.chunks.iter().all(|c| {
+            c.structured && same_model_or_dated_snapshot(&c.requested_model, &c.served_model)
+        });
     let reviewer_verdicts = vec![json!({
         "model": reviewer_report.served_model.clone().unwrap_or_default(),
         "verdict": review.verdict,
@@ -2998,7 +3000,7 @@ async fn dispatch_reviewer_for_model(
             None => msg,
         });
     }
-    let ledger_entry = Entry {
+    let mut ledger_entry = Entry {
         ts_utc: Utc::now(),
         provider: provider_cfg.id.clone(),
         model: model.to_string(),
@@ -3013,6 +3015,16 @@ async fn dispatch_reviewer_for_model(
         billing: Some(posture.as_str().to_string()),
         estimated_cost_usd: None,
     };
+    if zoder_core::hanzo::is_hanzo_provider(&provider_cfg.id, &provider_cfg.base_url) {
+        // Hanzo may serve a different model than the one requested. Record
+        // what the gateway says it served, and mark that claim unverified.
+        ledger_entry.tags.served_model_claimed = res
+            .telemetry
+            .served_model
+            .clone()
+            .or_else(|| res.telemetry.response_model.clone());
+        ledger_entry.tags.provider_identity_verified = Some(false);
+    }
     let health = crate::config_cache::health_store(&eng.cfg.health_path);
     // The reservation's reconcile is a flock + write + fsync: keep it off the
     // dispatch task (D5.9) and hand the updated store back.
@@ -3071,7 +3083,17 @@ async fn dispatch_reviewer_for_model(
 
     Ok(Completion {
         requested_model: requested.to_string(),
-        model: model.to_string(),
+        // The verdict names what actually served the review: a provider
+        // that answers an alias with its dated snapshot id (e.g. request
+        // `gpt-5.1`, body `model: "gpt-5.1-2025-11-13"`) is recorded under
+        // that response id. Dispatch, routing, ledger and health
+        // bookkeeping above all keep using the requested id; only the
+        // verdict identity follows the wire.
+        model: res
+            .telemetry
+            .response_model
+            .clone()
+            .unwrap_or_else(|| model.to_string()),
         content: res.content,
         cost_usd: cost,
         chunks: 1,
@@ -3106,9 +3128,42 @@ fn reviewer_provenance_matches(
     served: &str,
 ) -> bool {
     requested == served
+        || same_model_or_dated_snapshot(requested, served)
         || provider.model_aliases.iter().any(|group| {
             group.iter().any(|id| id == requested) && group.iter().any(|id| id == served)
         })
+}
+
+/// True when `served` names the same model as `requested`, allowing a
+/// provider-published dated snapshot suffix (`<requested>-YYYY-MM-DD`).
+///
+/// OpenAI answers an alias request with the dated snapshot id that served
+/// it (e.g. request `gpt-5.1`, body `model: "gpt-5.1-2025-11-13"`). That is
+/// the same model, not a substitution, so the reviewer accepts it. The
+/// rule is exact: `served` must equal `requested` or `requested` plus one
+/// `-YYYY-MM-DD` suffix. A loose prefix match is NOT accepted —
+/// `gpt-5.1-mini` never satisfies `gpt-5.1`.
+fn same_model_or_dated_snapshot(requested: &str, served: &str) -> bool {
+    if requested == served {
+        return true;
+    }
+    let Some(suffix) = served.strip_prefix(requested) else {
+        return false;
+    };
+    // Exactly "-YYYY-MM-DD": 11 bytes, dashes at 0/5/8, digits elsewhere.
+    let bytes = suffix.as_bytes();
+    if bytes.len() != 11 || bytes[0] != b'-' || bytes[5] != b'-' || bytes[8] != b'-' {
+        return false;
+    }
+    for (i, b) in bytes.iter().enumerate() {
+        if i == 0 || i == 5 || i == 8 {
+            continue;
+        }
+        if !b.is_ascii_digit() {
+            return false;
+        }
+    }
+    true
 }
 
 #[cfg(test)]
@@ -3173,6 +3228,130 @@ mod reviewer_policy_tests {
                 .unwrap()
                 .failures,
             1
+        );
+    }
+
+    /// A provider that answers an alias request with its dated snapshot id
+    /// (OpenAI: request `gpt-5.1`, body `model: "gpt-5.1-2025-11-13"`) is
+    /// the SAME model, not a substitution. The rule is exact: the served
+    /// id must equal the requested id or the requested id plus one
+    /// `-YYYY-MM-DD` suffix — never a loose prefix match.
+    #[test]
+    fn dated_snapshot_suffix_satisfies_provenance() {
+        let provider = zoder_core::config::Provider {
+            id: "openai".into(),
+            engine_provider_ref: None,
+            base_url: "https://api.openai.com/v1".into(),
+            kind: "openai-chat".into(),
+            auth: zoder_core::config::Auth::None,
+            model_aliases: Vec::new(),
+            paid: true,
+            billing: BillingMode::Metered,
+            subscription: None,
+            serves: vec!["gpt-5.1".into()],
+            azure_api_version: None,
+            max_context_tokens: None,
+            overload_backoff_min_s: None,
+            first_token_timeout_s: None,
+            stream: None,
+            rate_limit_group: None,
+            max_concurrent: None,
+            max_requests_per_minute: None,
+        };
+        // Exact id still matches.
+        assert!(reviewer_provenance_matches(&provider, "gpt-5.1", "gpt-5.1"));
+        // Dated snapshot of the requested id matches.
+        assert!(reviewer_provenance_matches(
+            &provider,
+            "gpt-5.1",
+            "gpt-5.1-2025-11-13"
+        ));
+        // A different model that merely shares the prefix does NOT match.
+        assert!(!reviewer_provenance_matches(
+            &provider,
+            "gpt-5.1",
+            "gpt-5.1-mini"
+        ));
+        assert!(!reviewer_provenance_matches(
+            &provider,
+            "gpt-5.1",
+            "gpt-5.1-mini-2025-11-13"
+        ));
+        // A different dated model does NOT match.
+        assert!(!reviewer_provenance_matches(
+            &provider,
+            "gpt-5.1",
+            "gpt-5.2-2025-11-13"
+        ));
+        // Malformed date-like suffixes do NOT match (non-digits, wrong
+        // shape, missing dashes).
+        assert!(!reviewer_provenance_matches(
+            &provider,
+            "gpt-5.1",
+            "gpt-5.1-2025-1-13"
+        ));
+        assert!(!reviewer_provenance_matches(
+            &provider,
+            "gpt-5.1",
+            "gpt-5.1-latest"
+        ));
+        assert!(!reviewer_provenance_matches(
+            &provider,
+            "gpt-5.1",
+            "gpt-5.1-2025-11-130"
+        ));
+        assert!(!reviewer_provenance_matches(
+            &provider,
+            "gpt-5.1",
+            "other-model-2025-11-13"
+        ));
+    }
+
+    /// The pure dated-snapshot rule, pinned directly: exact match, one
+    /// `-YYYY-MM-DD` suffix, and nothing else.
+    #[test]
+    fn same_model_or_dated_snapshot_is_exact() {
+        assert!(same_model_or_dated_snapshot("gpt-5.1", "gpt-5.1"));
+        assert!(same_model_or_dated_snapshot(
+            "gpt-5.1",
+            "gpt-5.1-2025-11-13"
+        ));
+        // Loose prefix matches are rejected: a smaller sibling model is a
+        // different model.
+        assert!(!same_model_or_dated_snapshot("gpt-5.1", "gpt-5.1-mini"));
+        assert!(!same_model_or_dated_snapshot("gpt-5.1", "gpt-5.10"));
+        assert!(!same_model_or_dated_snapshot("gpt-5.1", "gpt-5.1-"));
+        assert!(!same_model_or_dated_snapshot(
+            "gpt-5.1",
+            "gpt-5.1-2025-11-1"
+        ));
+        assert!(!same_model_or_dated_snapshot(
+            "gpt-5.1",
+            "gpt-5.1-2025-11-1x"
+        ));
+        assert!(!same_model_or_dated_snapshot("gpt-5.1", "other"));
+        assert!(!same_model_or_dated_snapshot("", "gpt-5.1-2025-11-13"));
+    }
+
+    /// A dated snapshot receipt is not a substitution; a genuinely
+    /// different model still is.
+    #[test]
+    fn dated_snapshot_receipt_is_not_a_substitution() {
+        let snapshot = vec![json!({
+            "requested_model": "gpt-5.1",
+            "response_model": "gpt-5.1-2025-11-13",
+        })];
+        assert!(
+            !receipts_show_substitution(&snapshot),
+            "a dated snapshot of the requested id is the same model"
+        );
+        let substituted = vec![json!({
+            "requested_model": "gpt-5.1",
+            "response_model": "gpt-5.1-mini",
+        })];
+        assert!(
+            receipts_show_substitution(&substituted),
+            "a different model sharing the prefix is still a substitution"
         );
     }
 }
@@ -5752,14 +5931,20 @@ did not satisfy the review schema."
         let doubled = reviewer_retry_budget(completion.max_tokens);
         // The review's engine is already in hand (D5.2): re-reading it here
         // cost a second corpus load per exhausted chunk.
+        //
+        // Window bookkeeping keys off the REQUESTED id (the dispatch
+        // candidate), never the served response id: a provider that answers
+        // an alias with its dated snapshot must not lose the alias's
+        // configured window.
+        let requested = completion.requested_model.as_str();
         let provider_id = crate::RoutingContext::load(&eng.cfg).ok().and_then(|r| {
-            r.real_provider_for_model(&eng.cfg, &completion.model)
+            r.real_provider_for_model(&eng.cfg, requested)
                 .map(|p| p.id.clone())
         });
         let window = crate::context_opt::window_for(
             &eng.cfg,
             provider_id.as_deref().unwrap_or(""),
-            &completion.model,
+            requested,
             None,
         );
         window
@@ -5770,7 +5955,11 @@ did not satisfy the review schema."
     };
     let repaired = complete_once_tracked(
         cli,
-        Some(&completion.model),
+        // The repair re-asks the model that was REQUESTED (the dispatch
+        // candidate), not the served response id: routing, the allow-list,
+        // the corpus gate and the skip bookkeeping all key off the
+        // requested id, while only the verdict records the response id.
+        Some(completion.requested_model.as_str()),
         &[],
         author_models,
         &[],
@@ -5935,7 +6124,11 @@ async fn complete_chunk_zero(
         )
         .await?;
         let evidence = AttemptEvidence::from_completion(&outcome);
-        let rejected_model = outcome.completion.model.clone();
+        // Skip bookkeeping names the dispatch CANDIDATE (the requested id),
+        // never the served response id: a provider that answers an alias
+        // with its dated snapshot must still be skippable under the alias
+        // the chain actually holds.
+        let rejected_model = outcome.completion.requested_model.clone();
         let completion = outcome.completion;
         let (answered, evidence) = chunk_structured_review(
             cli,
@@ -6086,17 +6279,21 @@ async fn complete_review_chunks_with_concurrency(
         evidence.absorb(&outcome);
         // A first chunk served by a model the plan was NOT sized for re-plans
         // the WHOLE review for that model (once), then chunk 0 is replayed at
-        // the same index with the new chunk plan.
+        // the same index with the new chunk plan. Sizing keys off the
+        // REQUESTED id (the dispatch candidate), never the served response
+        // id: a dated snapshot serves the same model the plan was sized for.
         if !replanned {
             if let Some(planned) = planned_model.as_deref() {
-                if outcome.completion.model != planned {
-                    if let Some((new_users, new_tokens)) = replan(&outcome.completion.model) {
+                if outcome.completion.requested_model != planned {
+                    if let Some((new_users, new_tokens)) =
+                        replan(&outcome.completion.requested_model)
+                    {
                         if new_users != users || new_tokens != max_tokens {
                             if !cli.quiet {
                                 crate::oplog!(
                                     "zoder", "[zoder] reviewer {} served the first chunk instead of {planned}; \
                                      re-planning chunks for it ({} -> {} chunk(s))",
-                                    outcome.completion.model,
+                                    outcome.completion.requested_model,
                                     users.len(),
                                     new_users.len()
                                 );
@@ -6408,6 +6605,14 @@ pub(crate) async fn cmd_review(
         return Ok(());
     }
 
+    if let Some(watchdog) = crate::runtime_watchdog::current_watchdog() {
+        watchdog.note_task(if adversarial {
+            "adversarial-review"
+        } else {
+            "review"
+        });
+        watchdog.note_phase("review", 0);
+    }
     let (label, diff) = build_diff(&cwd, scope, base.as_deref())?;
     let label = empty_branch_label(&cwd, scope, base.as_deref(), &label, &diff);
     // D4.4: `zoder review` refused nothing about a truncated diff — only the
@@ -7705,6 +7910,10 @@ fn exclusion_payload(report: &crate::review_diff::ExclusionReport) -> serde_json
 /// True when any reviewer receipt reports a served model that differs from the
 /// model requested for that call.
 ///
+/// A dated snapshot of the requested id (`gpt-5.1-2025-11-13` for
+/// `gpt-5.1`) is the same model, not a substitution — see
+/// [`same_model_or_dated_snapshot`].
+///
 /// The strict reviewer dispatch already fails a review on an explicit
 /// `served != model` mismatch, so this is normally `false`; it is surfaced in
 /// the review JSON as `substituted` because a consumer that asserts
@@ -7712,14 +7921,15 @@ fn exclusion_payload(report: &crate::review_diff::ExclusionReport) -> serde_json
 /// sibling campaign could not satisfy its substitution check — see F2 in the
 /// 2026-10-10 saver run log). A receipt without a reported response model
 /// (provider omitted it) is treated as not-substituted, matching the dispatch
-/// rule that only an explicit different id is a substitution.
+/// rule that only an explicit different id — not a dated snapshot of the
+/// requested id — is a substitution.
 fn receipts_show_substitution(receipts: &[serde_json::Value]) -> bool {
     receipts.iter().any(|r| {
         match (
             r.get("requested_model").and_then(serde_json::Value::as_str),
             r.get("response_model").and_then(serde_json::Value::as_str),
         ) {
-            (Some(req), Some(resp)) => req != resp,
+            (Some(req), Some(resp)) => !same_model_or_dated_snapshot(req, resp),
             _ => false,
         }
     })
@@ -8565,7 +8775,16 @@ pub(crate) async fn no_progress_watchdog_with_tool_state_and_limit<F: std::futur
             tokio::select! {
                 result = &mut future => return Ok(result),
                 _ = tokio::time::sleep(remaining) => return Err(()),
-                _ = activity.notified() => { last_activity = tokio::time::Instant::now(); }
+                _ = activity.notified() => {
+                    last_activity = tokio::time::Instant::now();
+                    // Provider/tool activity is progress for the run as a
+                    // whole too: refresh the process-wide runtime/idle
+                    // watchdog's clock so a reviewer or check phase that
+                    // produces no agent events is not read as idle.
+                    if let Some(watchdog) = crate::runtime_watchdog::current_watchdog() {
+                        watchdog.notify_activity();
+                    }
+                }
             }
         }
     }
@@ -10952,20 +11171,29 @@ impl RunHeartbeat {
         }
     }
 
-    /// Record the phase the loop is in. Cheap: no I/O.
+    /// Record the phase the loop is in. Cheap: no I/O. The phase transition is
+    /// also recorded as watchdog activity: the runtime/idle idle clock must not
+    /// read a phase boundary (review, check, the next iteration) as silence.
     pub(crate) fn set_phase(&mut self, phase: &str, iteration: usize) {
         self.phase = phase.to_string();
         self.iteration = iteration;
+        if let Some(watchdog) = crate::runtime_watchdog::current_watchdog() {
+            watchdog.note_phase(phase, iteration);
+        }
     }
 
     /// Record a session id and its state. Re-recording an id updates it in
-    /// place, so `run.json` never lists a session twice.
+    /// place, so `run.json` never lists a session twice. A session transition
+    /// is progress, so it also resets the watchdog's idle clock.
     pub(crate) fn note_session(&mut self, id: &str, state: &str) {
         if let Some(slot) = self.session_states.iter_mut().find(|(sid, _)| sid == id) {
             slot.1 = state.to_string();
         } else {
             self.session_states
                 .push((id.to_string(), state.to_string()));
+        }
+        if let Some(watchdog) = crate::runtime_watchdog::current_watchdog() {
+            watchdog.note_session(id, state);
         }
     }
 
@@ -11410,6 +11638,10 @@ async fn cmd_loop_run(
     )));
     if heartbeat_enabled {
         run_state.lock().unwrap_or_else(|e| e.into_inner()).write();
+    }
+    if let Some(watchdog) = crate::runtime_watchdog::current_watchdog() {
+        watchdog.note_task("loop");
+        watchdog.note_phase(LOOP_PHASE_STARTING, 0);
     }
     // Final `run.json` and ticker shutdown are guaranteed on EVERY exit path
     // from here on, including the `?`/`bail!` ones inside the iteration body.
@@ -12038,6 +12270,14 @@ pick a faster model with `-m` for the loop. Preserving partial edits and continu
                         .unwrap_or_else(|e| e.into_inner())
                         .set_phase(LOOP_PHASE_CHECK, i);
                     let t0 = std::time::Instant::now();
+                    // The check is a subprocess that can run for tens of
+                    // minutes with no agent events: its own phase transition
+                    // (above, via `note_phase`) and the activity observed
+                    // around it keep the idle watchdog from reading a long but
+                    // healthy `--check` as silence.
+                    if let Some(watchdog) = crate::runtime_watchdog::current_watchdog() {
+                        watchdog.notify_activity();
+                    }
                     let (ok, tail) = run_check_watched(
                         cwd,
                         c,
@@ -12046,6 +12286,9 @@ pick a faster model with `-m` for the loop. Preserving partial edits and continu
                         &exec_safety_policy,
                     )
                     .await;
+                    if let Some(watchdog) = crate::runtime_watchdog::current_watchdog() {
+                        watchdog.notify_activity();
+                    }
                     if !ok && tail.contains("killed after ") && tail.contains("(loop timeout)") {
                         check_timed_out = true;
                         if !cli.quiet {
@@ -23680,6 +23923,98 @@ mod reviewer_chain_dispatch_tests {
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                 "model":"unexpected-model", "choices":[{"message":{"content":"approve"},"finish_reason":"stop"}]
             }))).mount(&server).await;
+        write_corpus(dir.path(), &["working-model/glm-5.1"]);
+        write_config(dir.path(), &server.uri(), "working-model/glm-5.1");
+        let cli = Cli::try_parse_from(["zoder", "exec", "--retries", "0"]).unwrap();
+        let result = complete_once(
+            &cli,
+            Some("working-model/glm-5.1"),
+            &[],
+            REVIEW_SYSTEM,
+            "diff",
+            2048,
+            None,
+        )
+        .await;
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("provenance mismatch"));
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+
+    /// OpenAI answers an alias request with the dated snapshot id that
+    /// served it (`"model": "…-2025-11-13"` in the body for a `gpt-5.1`-style
+    /// alias). That is the same model, not a substitution: the dispatch
+    /// must ACCEPT it, record the response id as the reviewer model in the
+    /// verdict, and still send the requested alias on the wire.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reviewer_accepts_dated_snapshot_and_records_response_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let _guard = HomeGuard::new(dir.path());
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/working/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "model": "working-model/glm-5.1-2025-11-13",
+                "choices": [{"message": {"content": "approve"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 5, "completion_tokens": 10, "total_tokens": 15},
+            })))
+            .mount(&server)
+            .await;
+        write_corpus(dir.path(), &["working-model/glm-5.1"]);
+        write_config(dir.path(), &server.uri(), "working-model/glm-5.1");
+        let cli = Cli::try_parse_from(["zoder", "exec", "--retries", "0"]).unwrap();
+        let c = complete_once(
+            &cli,
+            Some("working-model/glm-5.1"),
+            &[],
+            REVIEW_SYSTEM,
+            "diff",
+            2048,
+            None,
+        )
+        .await
+        .expect("a dated snapshot of the requested id must not fail provenance");
+        assert_eq!(
+            c.requested_model, "working-model/glm-5.1",
+            "the requested identity is preserved on the completion"
+        );
+        assert_eq!(
+            c.model, "working-model/glm-5.1-2025-11-13",
+            "the verdict records the response id that served the review"
+        );
+        assert!(
+            !receipts_show_substitution(&c.receipts),
+            "a dated snapshot receipt is not a substitution: {:?}",
+            c.receipts
+        );
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        let wire: serde_json::Value =
+            serde_json::from_slice(&requests[0].body).expect("wire body is JSON");
+        assert_eq!(
+            wire["model"], "working-model/glm-5.1",
+            "dispatch sends the requested alias, never the snapshot id"
+        );
+    }
+
+    /// A genuinely different model sharing the requested id's prefix is
+    /// still a substitution, even when it carries a dated suffix: a smaller
+    /// sibling (`…-mini-…`) must never satisfy the alias it was requested as.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reviewer_still_rejects_different_model_with_dated_suffix() {
+        let dir = tempfile::tempdir().unwrap();
+        let _guard = HomeGuard::new(dir.path());
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/working/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "model": "working-model/glm-5.1-mini-2025-11-13",
+                "choices": [{"message": {"content": "approve"}, "finish_reason": "stop"}],
+            })))
+            .mount(&server)
+            .await;
         write_corpus(dir.path(), &["working-model/glm-5.1"]);
         write_config(dir.path(), &server.uri(), "working-model/glm-5.1");
         let cli = Cli::try_parse_from(["zoder", "exec", "--retries", "0"]).unwrap();

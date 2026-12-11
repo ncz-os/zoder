@@ -213,3 +213,109 @@ no fleet addresses, no keys.
   members. A reviewer pool primary must not be an author route, and
   the secondary pool must contain neither the primary nor any author
   route (`agentic.rs` reviewer-pool setup).
+
+## Scratch Management
+
+Automatic scratch directory management prevents leaked work directories from completed runs.
+
+### Configuration
+
+```toml
+[scratch]
+# Root directory for scratch spaces (default: ~/.zoder/scratch)
+# Must not be on tmpfs or inside a git work tree
+root = "~/.zoder/scratch"
+
+# Maximum bytes per run before abort (0 = unlimited, default: 0)
+# Fleet deployments typically set 20 GiB (21474836480)
+cap_bytes = 0
+
+# Hours to keep failed runs with uncommitted work (default: 24)
+keep_failed_hours = 24
+
+# Seconds before a lease is considered stale (default: 600)
+stale_after_s = 600
+
+# Backend: "auto" (detect), "plain"/"dir", or "btrfs" (default: auto)
+backend = "auto"
+
+# Sweep time budget in seconds (default: 30)
+sweep_budget_s = 30
+```
+
+### Environment Variables
+
+- `ZODER_SCRATCH_ROOT`: Override scratch root directory
+- `HIVE_JOB_ID` or `ZODER_JOB_ID`: Job identifier for lease tracking
+
+### CLI Commands
+
+```bash
+# List active scratch directories
+zoder scratch ls [--json]
+
+# Show usage statistics
+zoder scratch usage
+
+# Reap old scratch directories
+zoder scratch reap [--dry-run] [--older-than DUR] [--root PATH]
+```
+
+### Behavior
+
+> **Scope note (round 2):** the `zoder scratch` CLI (`ls`/`usage`/`reap`), the `[scratch]` config
+> block, and the `ScratchDir`/`ScratchManager` library are implemented and covered by the tests
+> listed below. Wiring creation and disposal into the `loop`/`exec` run entry points, and writing
+> the scratch block into the run ledger, is delivered by a later job. Until then no production run
+> path constructs a `ScratchDir`; only the tests and the `reap` CLI exercise the module. The
+> bullets below describe the implemented library behavior, not yet a live run-completion hook.
+
+1. **Automatic Cleanup (library)**: A `ScratchDir` handle renames its directory into `.trash` when
+   `dispose` is called; the removal finishes in the background. The run entry points are not wired
+   yet (see the scope note above).
+2. **Keep on Failure**: A failed run with uncommitted work can be kept under `.keep` for
+   `keep_failed_hours`; keeps age from the moment they were kept.
+3. **Lease Tracking**: Each scratch dir has a lease file with pid, heartbeat, and state.
+4. **Dead Lease Sweeping**: Stale leases (pid gone AND heartbeat old) are automatically reaped.
+   Foreign-host leases (a root shared between machines) are NEVER reaped by local pid liveness;
+   they are only reaped when their heartbeat is stale far beyond the window (3x the stale
+   window), the one signal a shared root can safely act on.
+5. **Crash Safety**: Atomic rename to trash ensures instant disposal even with large directories.
+   Lease read-modify-write cycles run under an exclusive `flock` on a `.lock` companion file, so
+   the heartbeat thread, manual heartbeats, and state transitions can never interleave. A failed
+   transition rolls its claim back so a retry repeats the filesystem step instead of reporting a
+   false success.
+6. **tmpfs Rejection**: Scratch roots on tmpfs/ramfs are refused to prevent data loss. The root
+   is validated BEFORE any directory is created (a not-yet-created root is checked against its
+   nearest existing ancestor), so a refused root never leaves a partial directory behind. The
+   directory name is `<id>-<purpose>`, so id and purpose must each be a single safe path segment
+   (no `/`, `..`, or leading dot).
+7. **Heartbeat Lifecycle**: The heartbeat thread waits on a condvar (no polling), wakes
+   immediately when the handle settles, and its final read-modify-write completes under the
+   lease flock before the terminal state is recorded. A dropped handle records a FAILURE, never
+   a success.
+8. **Keep TTL**: Keeps age from the moment they were KEPT (`kept_unix` in the lease), not from
+   when the run started; a long run kept at the end is not reaped immediately.
+
+### Backend
+
+`[scratch] backend` is honored: `auto` (the default) selects the btrfs subvolume backend when the
+root sits on btrfs and the `btrfs` binary is present, otherwise plain directories; `plain` (alias
+`dir`) and `btrfs` force a backend. An unknown value is a configuration error.
+
+### Ledger Integration (library, later job wires the run path)
+
+`ScratchDir::ledger_entry` returns the fields of one scratch directory for a run ledger. The
+`loop`/`exec` entry points do not yet insert this into the ledger; a later job does. The shape it
+emits is:
+
+```json
+{
+  "dir": "/home/user/.zoder/scratch/abc123-build",
+  "backend": "plain",
+  "peak_bytes": 1073741824,
+  "disposed_ms": 125,
+  "disposition": "success"
+}
+```
+

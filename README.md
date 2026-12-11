@@ -150,9 +150,147 @@ zoder report
 | `zoder sessions` | List saved multi-turn sessions. |
 | `zoder config` | Show / validate configuration + corpus. |
 | `zoder completions` | Shell completions (bash/zsh/fish/powershell/elvish). |
+| `zoder scratch` | Manage scratch directories (list, usage, reap, status). |
 
 Everything is **local-first**: routing, the ledger, health, and reports work on
 your workstation with no service to stand up.
+
+### Hive scratch channel (protocol v1)
+
+Zoder integrates with Hive for automated scratch space management. The scratch
+channel consists of three parts:
+
+**1. Status tracking (zoder → Hive)**
+
+Zoder maintains `<scratch_root>/.status.json` with volume statistics, active
+runs, and last operations. In this tree the file is written by the CLI: each
+`zoder scratch reap-command` refreshes it before and after sweeping, and
+`zoder scratch status` recomputes it on read. There is no background heartbeat
+publisher here yet, so the file is not refreshed on a 15-second timer; it
+reflects the last `reap-command`/`status` invocation.
+
+Schema:
+```json
+{
+  "v": 1,
+  "updated_at": 1234567890,
+  "root": "/path/to/scratch",
+  "fs": "ext4",
+  "backend": "plain",
+  "total_bytes": 1000000000,
+  "free_bytes": 500000000,
+  "used_pct": 50.0,
+  "inodes_used_pct": 30.0,
+  "runs": [
+    {
+      "job_id": "job123",
+      "purpose": "build",
+      "bytes": 1000000,
+      "state": "running",
+      "age_s": 3600
+    }
+  ],
+  "run_bytes": 1000000,
+  "trash_bytes": 500000,
+  "keep_bytes": 200000,
+  "last_sweep": {
+    "at": 1234567000,
+    "freed_bytes": 1500000,
+    "reaped": 3,
+    "budget_exhausted": false
+  },
+  "last_command": {
+    "id": "cmd-uuid",
+    "at": 1234567100,
+    "level": "normal",
+    "freed_bytes": 1000000,
+    "status": "done",
+    "detail": "Sweep completed"
+  }
+}
+```
+
+**2. Command execution (Hive → zoder)**
+
+Hive can request scratch reaping by writing commands to
+`<scratch_root>/.commands/<id>.json`, following the same schema the CLI's
+`--command-id` path uses. In this tree there is no long-running poller that
+watches `.commands/`; the `CommandWatcher` (`check_new_commands` /
+`mark_done`) and the `.commands/` layout are provided for a worker to drive,
+and the CLI executes one command per `reap-command` invocation. Commands
+specify intensity levels:
+
+- **normal**: Finish `.trash`, expire `.keep`, sweep dead leases
+- **preemptive**: Normal plus finish aged `.trash` entries older than the
+  threshold in one pass (they are aged from the moment they were disposed)
+- **emergency**: Preemptive plus create `.refuse-new` to block new scratch
+  dirs while free space stays below `target_free_pct`, and remove it once
+  space recovers
+
+Command schema:
+```json
+{
+  "id": "550e8400-e29b-41d4-a716-446655440000",
+  "requested_at": 1234567890,
+  "level": "preemptive",
+  "target_free_pct": 25,
+  "older_than_s": 7200
+}
+```
+
+**3. CLI commands**
+
+```bash
+# Show scratch status (volume, runs, last operations)
+zoder scratch status
+zoder scratch status --json
+
+# Execute reap at specified intensity level
+zoder scratch reap-command --level normal
+zoder scratch reap-command --level preemptive --target-free-pct 30
+zoder scratch reap-command --level emergency --command-id abc123
+
+# Traditional sweep (backwards compatible)
+zoder scratch reap --dry-run
+zoder scratch reap --older-than 24h
+
+# Only reap directories with a dead lease (local: pid gone AND heartbeat stale;
+# foreign host: heartbeat stale 3x the window). Skips trash completion and keep
+# expiration. Useful for reapers that want to clean up crashed runs without
+# touching completed or kept directories.
+zoder scratch reap --leases-only
+zoder scratch reap --leases-only --dry-run
+```
+
+**Safety guarantees:**
+
+- Never deletes uncommitted or unpushed work at any level (stays in `.keep`)
+- Emergency mode creates `.refuse-new` to block new scratch creation until
+  free space recovers. Once space recovers, any reap level (normal, preemptive,
+  or emergency) removes the marker so scratch creation can resume.
+- A `--command-id` is executed at most once: if the status file's
+  `last_command.id` matches, the CLI skips the sweep and reports the original
+  status and exit code (0 done, 3 partial, 4 refused). This remembers the most
+  recent id only; a newer command overwrites that slot, so an older id is not
+  separately remembered.
+- Malformed command files are skipped with a warning and are not recorded as
+  failed. A malformed sibling lease never aborts a status refresh, and a
+  failed status refresh does not stop the honored id from being saved.
+- `CommandWatcher` history is kept in `.commands/done/` (last 50 entries) when
+  a caller drives `mark_done`; the CLI itself does not move command files.
+
+**Configuration:**
+
+The `[scratch]` config block controls defaults:
+```toml
+[scratch]
+root = "~/.zoder/scratch"  # or absolute path
+cap_bytes = 0              # unlimited (0) or per-run cap
+keep_failed_hours = 24     # keep TTL for failed runs
+stale_after_s = 600        # lease staleness window
+backend = "auto"           # auto, plain, or btrfs
+sweep_budget_s = 30        # sweep time budget
+```
 
 ### What a loop/rescue leaves running (and what it cleans up)
 

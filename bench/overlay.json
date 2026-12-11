@@ -1,4 +1,16 @@
 {
+ "amazon-ergo-1-0": {
+  "agentic_score": 0.339,
+  "capability": {
+   "terminal_bench": {
+    "acc": 33.94,
+    "date": "2026-12-01",
+    "harness": "mini-swe-agent",
+    "source": "terminal-bench"
+   }
+  },
+  "w_swe": 0.67
+ },
  "beam-1-0": {
   "agentic_score": 0.064,
   "capability": {
@@ -12,20 +24,20 @@
   "w_swe": 0.532
  },
  "beam-1-0-501b-a23b": {
-  "agentic_score": 0.402,
-  "arena_coding_elo": 1437.3,
-  "arena_webdev_elo": 1437.3,
+  "agentic_score": 0.401,
+  "arena_coding_elo": 1437.2,
+  "arena_webdev_elo": 1437.2,
   "preference": {
    "arena_agent": {
-    "rank": 61,
-    "score": -0.0954,
+    "rank": 67,
+    "score": -0.108,
     "source": "arena.ai"
    },
    "arena_webdev": {
-    "rank": 96,
-    "rating": 1437.3,
+    "rank": 99,
+    "rating": 1437.2,
     "source": "arena.ai",
-    "votes": 2482
+    "votes": 2449
    }
   },
   "w_swe": 0.781
@@ -75,9 +87,9 @@
   "w_swe": 0.825
  },
  "claude-fable-5": {
-  "agentic_score": 0.707,
-  "arena_coding_elo": 1625.8,
-  "arena_webdev_elo": 1625.8,
+  "agentic_score": 0.716,
+  "arena_coding_elo": 1624.9,
+  "arena_webdev_elo": 1624.9,
   "capability": {
    "swe_verified": {
     "acc": 95.0,
@@ -94,23 +106,23 @@
   },
   "preference": {
    "arena_agent": {
-    "rank": 22,
-    "score": 0.0609,
+    "rank": 20,
+    "score": 0.0778,
     "source": "arena.ai"
    },
    "arena_webdev": {
-    "rank": 33,
-    "rating": 1625.8,
+    "rank": 34,
+    "rating": 1624.9,
     "source": "arena.ai",
-    "votes": 16844
+    "votes": 16711
    }
   },
-  "w_swe": 0.938
+  "w_swe": 0.937
  },
  "claude-fable-5-1": {
-  "agentic_score": 0.697,
-  "arena_coding_elo": 1741.8,
-  "arena_webdev_elo": 1741.8,
+  "agentic_score": 0.72,
+  "arena_coding_elo": 1742.0,
+  "arena_webdev_elo": 1742.0,
   "capability": {
    "terminal_bench": {
     "acc": 57.58,
@@ -121,23 +133,23 @@
   },
   "preference": {
    "arena_agent": {
-    "rank": 10,
-    "score": 0.1315,
+    "rank": 8,
+    "score": 0.1717,
     "source": "arena.ai"
    },
    "arena_webdev": {
     "rank": 11,
-    "rating": 1741.8,
+    "rating": 1742.0,
     "source": "arena.ai",
-    "votes": 10805
+    "votes": 11391
    }
   },
   "w_swe": 1.0
  },
  "claude-fable-5-2": {
   "agentic_score": 0.777,
-  "arena_coding_elo": 1821.7,
-  "arena_webdev_elo": 1821.7,
+  "arena_coding_elo": 1817.9,
+  "arena_webdev_elo": 1817.9,
   "capability": {
    "terminal_bench": {
     "acc": 65.76,
@@ -149,22 +161,22 @@
   "preference": {
    "arena_agent": {
     "rank": 1,
-    "score": 0.2744,
+    "score": 0.3341,
     "source": "arena.ai"
    },
    "arena_webdev": {
-    "rank": 1,
-    "rating": 1821.7,
+    "rank": 2,
+    "rating": 1817.9,
     "source": "arena.ai",
-    "votes": 2159
+    "votes": 2712
    }
   },
   "w_swe": 1.0
  },
  "claude-haiku-4-5": {
-  "agentic_score": 0.588,
-  "arena_coding_elo": 1330.1,
-  "arena_webdev_elo": 1330.1,
+  "agentic_score": 0.587,
+  "arena_coding_elo": 1329.9,
+  "arena_webdev_elo": 1329.9,
   "capability": {
    "swe_verified": {
     "acc": 66.6,
@@ -175,18 +187,18 @@
   },
   "preference": {
    "arena_webdev": {
-    "rank": 138,
-    "rating": 1330.1,
+    "rank": 141,
+    "rating": 1329.9,
     "source": "arena.ai",
-    "votes": 28706
+    "votes": 28598
    }
   },
   "w_swe": 0.833
  },
  "claude-haiku-5-5": {
-  "agentic_score": 0.466,
-  "arena_coding_elo": 1594.7,
-  "arena_webdev_elo": 1594.7,
+  "agentic_score": 0.467,
+  "arena_coding_elo": 1593.4,
+  "arena_webdev_elo": 1593.4,
   "capability": {
    "terminal_bench": {
     "acc": 40.0,
@@ -197,18 +209,18 @@
   },
   "preference": {
    "arena_agent": {
-    "rank": 38,
-    "score": -0.0042,
+    "rank": 34,
+    "score": 0.0018,
     "source": "arena.ai"
    },
    "arena_webdev": {
-    "rank": 44,
-    "rating": 1594.7,
+    "rank": 45,
+    "rating": 1593.4,
     "source": "arena.ai",
-    "votes": 8776
+    "votes": 10052
    }
   },
-  "w_swe": 0.912
+  "w_swe": 0.911
  },
  "claude-opus-4": {
   "agentic_score": 0.72,
@@ -223,22 +235,22 @@
  },
  "claude-opus-4-1": {
   "agentic_score": 0.484,
-  "arena_coding_elo": 1390.2,
-  "arena_webdev_elo": 1390.2,
+  "arena_coding_elo": 1390.5,
+  "arena_webdev_elo": 1390.5,
   "preference": {
    "arena_webdev": {
-    "rank": 116,
-    "rating": 1390.2,
+    "rank": 119,
+    "rating": 1390.5,
     "source": "arena.ai",
-    "votes": 6879
+    "votes": 6874
    }
   },
   "w_swe": 0.742
  },
  "claude-opus-4-5": {
   "agentic_score": 0.734,
-  "arena_coding_elo": 1493.7,
-  "arena_webdev_elo": 1493.7,
+  "arena_coding_elo": 1493.5,
+  "arena_webdev_elo": 1493.5,
   "capability": {
    "swe_verified": {
     "acc": 76.4,
@@ -249,18 +261,18 @@
   },
   "preference": {
    "arena_webdev": {
-    "rank": 77,
-    "rating": 1493.7,
+    "rank": 80,
+    "rating": 1493.5,
     "source": "arena.ai",
-    "votes": 10959
+    "votes": 10943
    }
   },
   "w_swe": 0.882
  },
  "claude-opus-4-6": {
   "agentic_score": 0.771,
-  "arena_coding_elo": 1546.4,
-  "arena_webdev_elo": 1546.4,
+  "arena_coding_elo": 1546.5,
+  "arena_webdev_elo": 1546.5,
   "capability": {
    "swe_verified": {
     "acc": 78.2,
@@ -271,18 +283,18 @@
   },
   "preference": {
    "arena_webdev": {
-    "rank": 59,
-    "rating": 1546.4,
+    "rank": 62,
+    "rating": 1546.5,
     "source": "arena.ai",
-    "votes": 19016
+    "votes": 18914
    }
   },
   "w_swe": 0.891
  },
  "claude-opus-4-7": {
   "agentic_score": 0.804,
-  "arena_coding_elo": 1557.4,
-  "arena_webdev_elo": 1557.4,
+  "arena_coding_elo": 1557.5,
+  "arena_webdev_elo": 1557.5,
   "capability": {
    "swe_verified": {
     "acc": 82.0,
@@ -293,18 +305,18 @@
   },
   "preference": {
    "arena_webdev": {
-    "rank": 55,
-    "rating": 1557.4,
+    "rank": 58,
+    "rating": 1557.5,
     "source": "arena.ai",
-    "votes": 17544
+    "votes": 17423
    }
   },
   "w_swe": 0.91
  },
  "claude-opus-4-8": {
   "agentic_score": 0.616,
-  "arena_coding_elo": 1555.6,
-  "arena_webdev_elo": 1555.6,
+  "arena_coding_elo": 1555.3,
+  "arena_webdev_elo": 1555.3,
   "capability": {
    "swe_verified": {
     "acc": 88.6,
@@ -321,16 +333,16 @@
   },
   "preference": {
    "arena_webdev": {
-    "rank": 57,
-    "rating": 1555.6,
+    "rank": 60,
+    "rating": 1555.3,
     "source": "arena.ai",
-    "votes": 17912
+    "votes": 17801
    }
   },
-  "w_swe": 0.88
+  "w_swe": 0.879
  },
  "claude-opus-5": {
-  "agentic_score": 0.769,
+  "agentic_score": 0.779,
   "arena_coding_elo": 1691.6,
   "arena_webdev_elo": 1691.6,
   "capability": {
@@ -349,23 +361,23 @@
   },
   "preference": {
    "arena_agent": {
-    "rank": 20,
-    "score": 0.0617,
+    "rank": 19,
+    "score": 0.0786,
     "source": "arena.ai"
    },
    "arena_webdev": {
     "rank": 15,
     "rating": 1691.6,
     "source": "arena.ai",
-    "votes": 19435
+    "votes": 19298
    }
   },
   "w_swe": 0.993
  },
  "claude-opus-5-5": {
   "agentic_score": 0.777,
-  "arena_coding_elo": 1820.4,
-  "arena_webdev_elo": 1820.4,
+  "arena_coding_elo": 1817.9,
+  "arena_webdev_elo": 1817.9,
   "capability": {
    "terminal_bench": {
     "acc": 65.76,
@@ -377,14 +389,14 @@
   "preference": {
    "arena_agent": {
     "rank": 2,
-    "score": 0.1912,
+    "score": 0.2471,
     "source": "arena.ai"
    },
    "arena_webdev": {
-    "rank": 2,
-    "rating": 1820.4,
+    "rank": 1,
+    "rating": 1817.9,
     "source": "arena.ai",
-    "votes": 5121
+    "votes": 5737
    }
   },
   "w_swe": 1.0
@@ -414,18 +426,18 @@
   },
   "preference": {
    "arena_webdev": {
-    "rank": 115,
+    "rank": 118,
     "rating": 1393.8,
     "source": "arena.ai",
-    "votes": 13158
+    "votes": 13138
    }
   },
   "w_swe": 0.85
  },
  "claude-sonnet-4-6": {
   "agentic_score": 0.754,
-  "arena_coding_elo": 1522.0,
-  "arena_webdev_elo": 1522.0,
+  "arena_coding_elo": 1522.2,
+  "arena_webdev_elo": 1522.2,
   "capability": {
    "swe_verified": {
     "acc": 77.4,
@@ -436,18 +448,18 @@
   },
   "preference": {
    "arena_webdev": {
-    "rank": 67,
-    "rating": 1522.0,
+    "rank": 69,
+    "rating": 1522.2,
     "source": "arena.ai",
-    "votes": 22515
+    "votes": 22388
    }
   },
   "w_swe": 0.887
  },
  "claude-sonnet-5": {
-  "agentic_score": 0.485,
-  "arena_coding_elo": 1539.4,
-  "arena_webdev_elo": 1539.4,
+  "agentic_score": 0.488,
+  "arena_coding_elo": 1539.7,
+  "arena_webdev_elo": 1539.7,
   "capability": {
    "swe_verified": {
     "acc": 79.6,
@@ -464,23 +476,23 @@
   },
   "preference": {
    "arena_agent": {
-    "rank": 32,
-    "score": 0.0065,
+    "rank": 31,
+    "score": 0.0112,
     "source": "arena.ai"
    },
    "arena_webdev": {
-    "rank": 61,
-    "rating": 1539.4,
+    "rank": 64,
+    "rating": 1539.7,
     "source": "arena.ai",
-    "votes": 16656
+    "votes": 16554
    }
   },
   "w_swe": 0.866
  },
  "claude-sonnet-5-5": {
-  "agentic_score": 0.75,
-  "arena_coding_elo": 1772.6,
-  "arena_webdev_elo": 1772.6,
+  "agentic_score": 0.766,
+  "arena_coding_elo": 1772.2,
+  "arena_webdev_elo": 1772.2,
   "capability": {
    "terminal_bench": {
     "acc": 63.94,
@@ -491,15 +503,15 @@
   },
   "preference": {
    "arena_agent": {
-    "rank": 5,
-    "score": 0.1521,
+    "rank": 6,
+    "score": 0.1805,
     "source": "arena.ai"
    },
    "arena_webdev": {
     "rank": 3,
-    "rating": 1772.6,
+    "rating": 1772.2,
     "source": "arena.ai",
-    "votes": 6973
+    "votes": 7715
    }
   },
   "w_swe": 1.0
@@ -617,9 +629,9 @@
   "w_swe": 0.776
  },
  "deepseek-v3-2": {
-  "agentic_score": 0.658,
-  "arena_coding_elo": 1362.8,
-  "arena_webdev_elo": 1362.8,
+  "agentic_score": 0.657,
+  "arena_coding_elo": 1362.4,
+  "arena_webdev_elo": 1362.4,
   "capability": {
    "aider_polyglot": {
     "acc": 74.2,
@@ -629,10 +641,10 @@
   },
   "preference": {
    "arena_webdev": {
-    "rank": 125,
-    "rating": 1362.8,
+    "rank": 128,
+    "rating": 1362.4,
     "source": "arena.ai",
-    "votes": 6870
+    "votes": 6858
    }
   },
   "w_swe": 0.871
@@ -650,9 +662,9 @@
   "w_swe": 0.838
  },
  "deepseek-v4": {
-  "agentic_score": 0.536,
-  "arena_coding_elo": 1581.4,
-  "arena_webdev_elo": 1581.4,
+  "agentic_score": 0.483,
+  "arena_coding_elo": 1581.2,
+  "arena_webdev_elo": 1581.2,
   "capability": {
    "scale_seal": {
     "acc": 27.15,
@@ -672,19 +684,24 @@
    }
   },
   "preference": {
+   "arena_agent": {
+    "rank": 49,
+    "score": -0.0266,
+    "source": "arena.ai"
+   },
    "arena_webdev": {
-    "rank": 50,
-    "rating": 1581.4,
+    "rank": 52,
+    "rating": 1581.2,
     "source": "arena.ai",
-    "votes": 4592
+    "votes": 4570
    }
   },
   "w_swe": 0.901
  },
  "deepseek-v4-1-flash": {
-  "agentic_score": 0.487,
-  "arena_coding_elo": 1658.6,
-  "arena_webdev_elo": 1658.6,
+  "agentic_score": 0.484,
+  "arena_coding_elo": 1660.4,
+  "arena_webdev_elo": 1660.4,
   "capability": {
    "terminal_bench": {
     "acc": 38.48,
@@ -695,23 +712,23 @@
   },
   "preference": {
    "arena_agent": {
-    "rank": 31,
-    "score": 0.0068,
+    "rank": 35,
+    "score": 0.0013,
     "source": "arena.ai"
    },
    "arena_webdev": {
-    "rank": 22,
-    "rating": 1658.6,
+    "rank": 23,
+    "rating": 1660.4,
     "source": "arena.ai",
-    "votes": 18638
+    "votes": 21418
    }
   },
-  "w_swe": 0.965
+  "w_swe": 0.967
  },
  "deepseek-v4-flash": {
-  "agentic_score": 0.864,
-  "arena_coding_elo": 1582.0,
-  "arena_webdev_elo": 1582.0,
+  "agentic_score": 0.865,
+  "arena_coding_elo": 1582.1,
+  "arena_webdev_elo": 1582.1,
   "capability": {
    "swe_verified": {
     "acc": 88.8,
@@ -722,18 +739,18 @@
   },
   "preference": {
    "arena_webdev": {
-    "rank": 48,
-    "rating": 1582.0,
+    "rank": 51,
+    "rating": 1582.1,
     "source": "arena.ai",
-    "votes": 4798
+    "votes": 4777
    }
   },
   "w_swe": 0.944
  },
  "devstral": {
   "agentic_score": 0.454,
-  "arena_coding_elo": 1071.9,
-  "arena_webdev_elo": 1071.9,
+  "arena_coding_elo": 1072.0,
+  "arena_webdev_elo": 1072.0,
   "capability": {
    "swe_verified": {
     "acc": 62.8,
@@ -744,27 +761,27 @@
   },
   "preference": {
    "arena_webdev": {
-    "rank": 162,
-    "rating": 1071.9,
+    "rank": 165,
+    "rating": 1072.0,
     "source": "arena.ai",
-    "votes": 834
+    "votes": 833
    }
   },
   "w_swe": 0.814
  },
  "devstral-2": {
   "agentic_score": 0.159,
-  "arena_coding_elo": 1195.5,
-  "arena_webdev_elo": 1195.5,
+  "arena_coding_elo": 1195.2,
+  "arena_webdev_elo": 1195.2,
   "preference": {
    "arena_webdev": {
-    "rank": 157,
-    "rating": 1195.5,
+    "rank": 160,
+    "rating": 1195.2,
     "source": "arena.ai",
-    "votes": 1176
+    "votes": 1175
    }
   },
-  "w_swe": 0.58
+  "w_swe": 0.579
  },
  "ember-1": {
   "agentic_score": 0.218,
@@ -777,6 +794,39 @@
    }
   },
   "w_swe": 0.609
+ },
+ "ergo": {
+  "agentic_score": 0.616,
+  "arena_coding_elo": 1617.1,
+  "arena_webdev_elo": 1617.1,
+  "preference": {
+   "arena_agent": {
+    "rank": 39,
+    "score": -0.0015,
+    "source": "arena.ai"
+   },
+   "arena_webdev": {
+    "rank": 39,
+    "rating": 1617.1,
+    "source": "arena.ai",
+    "votes": 1152
+   }
+  },
+  "w_swe": 0.931
+ },
+ "ernie-5-5-flash": {
+  "agentic_score": 0.855,
+  "arena_coding_elo": 1613.0,
+  "arena_webdev_elo": 1613.0,
+  "preference": {
+   "arena_webdev": {
+    "rank": 41,
+    "rating": 1613.0,
+    "source": "arena.ai",
+    "votes": 1374
+   }
+  },
+  "w_swe": 0.927
  },
  "fable-5": {
   "agentic_score": 0.556,
@@ -843,9 +893,9 @@
   "w_swe": 0.678
  },
  "gemini-2-5": {
-  "agentic_score": 0.451,
-  "arena_coding_elo": 1226.5,
-  "arena_webdev_elo": 1226.5,
+  "agentic_score": 0.452,
+  "arena_coding_elo": 1226.7,
+  "arena_webdev_elo": 1226.7,
   "capability": {
    "swe_verified": {
     "acc": 54.4,
@@ -856,10 +906,10 @@
   },
   "preference": {
    "arena_webdev": {
-    "rank": 155,
-    "rating": 1226.5,
+    "rank": 158,
+    "rating": 1226.7,
     "source": "arena.ai",
-    "votes": 2705
+    "votes": 2704
    }
   },
   "w_swe": 0.772
@@ -921,8 +971,8 @@
  },
  "gemini-3": {
   "agentic_score": 0.71,
-  "arena_coding_elo": 1441.1,
-  "arena_webdev_elo": 1441.1,
+  "arena_coding_elo": 1441.2,
+  "arena_webdev_elo": 1441.2,
   "capability": {
    "swe_verified": {
     "acc": 76.4,
@@ -933,18 +983,18 @@
   },
   "preference": {
    "arena_webdev": {
-    "rank": 93,
-    "rating": 1441.1,
+    "rank": 96,
+    "rating": 1441.2,
     "source": "arena.ai",
-    "votes": 13953
+    "votes": 13936
    }
   },
   "w_swe": 0.882
  },
  "gemini-3-1": {
   "agentic_score": 0.394,
-  "arena_coding_elo": 1446.4,
-  "arena_webdev_elo": 1446.4,
+  "arena_coding_elo": 1446.7,
+  "arena_webdev_elo": 1446.7,
   "capability": {
    "scale_seal": {
     "acc": 33.81,
@@ -965,15 +1015,15 @@
   },
   "preference": {
    "arena_agent": {
-    "rank": 52,
-    "score": -0.0561,
+    "rank": 58,
+    "score": -0.0609,
     "source": "arena.ai"
    },
    "arena_webdev": {
-    "rank": 91,
-    "rating": 1446.4,
+    "rank": 94,
+    "rating": 1446.7,
     "source": "arena.ai",
-    "votes": 23798
+    "votes": 23680
    }
   },
   "w_swe": 0.789
@@ -992,18 +1042,18 @@
   },
   "preference": {
    "arena_webdev": {
-    "rank": 148,
+    "rank": 151,
     "rating": 1255.8,
     "source": "arena.ai",
-    "votes": 14229
+    "votes": 14160
    }
   },
   "w_swe": 0.814
  },
  "gemini-3-5-flash": {
   "agentic_score": 0.754,
-  "arena_coding_elo": 1499.9,
-  "arena_webdev_elo": 1499.9,
+  "arena_coding_elo": 1499.7,
+  "arena_webdev_elo": 1499.7,
   "capability": {
    "swe_verified": {
     "acc": 78.8,
@@ -1014,18 +1064,18 @@
   },
   "preference": {
    "arena_webdev": {
-    "rank": 76,
-    "rating": 1499.9,
+    "rank": 79,
+    "rating": 1499.7,
     "source": "arena.ai",
-    "votes": 9120
+    "votes": 9067
    }
   },
   "w_swe": 0.894
  },
  "gemini-3-5-flash-lite": {
-  "agentic_score": 0.697,
-  "arena_coding_elo": 1434.5,
-  "arena_webdev_elo": 1434.5,
+  "agentic_score": 0.696,
+  "arena_coding_elo": 1434.4,
+  "arena_webdev_elo": 1434.4,
   "capability": {
    "swe_verified": {
     "acc": 75.0,
@@ -1036,18 +1086,18 @@
   },
   "preference": {
    "arena_webdev": {
-    "rank": 101,
-    "rating": 1434.5,
+    "rank": 104,
+    "rating": 1434.4,
     "source": "arena.ai",
-    "votes": 231
+    "votes": 229
    }
   },
   "w_swe": 0.875
  },
  "gemini-3-6-flash": {
   "agentic_score": 0.778,
-  "arena_coding_elo": 1538.0,
-  "arena_webdev_elo": 1538.0,
+  "arena_coding_elo": 1537.8,
+  "arena_webdev_elo": 1537.8,
   "capability": {
    "swe_verified": {
     "acc": 79.6,
@@ -1058,18 +1108,18 @@
   },
   "preference": {
    "arena_webdev": {
-    "rank": 62,
-    "rating": 1538.0,
+    "rank": 65,
+    "rating": 1537.8,
     "source": "arena.ai",
-    "votes": 8454
+    "votes": 8414
    }
   },
   "w_swe": 0.898
  },
  "gemini-3-7-flash": {
   "agentic_score": 0.507,
-  "arena_coding_elo": 1588.7,
-  "arena_webdev_elo": 1588.7,
+  "arena_coding_elo": 1588.5,
+  "arena_webdev_elo": 1588.5,
   "capability": {
    "swe_verified": {
     "acc": 80.8,
@@ -1086,23 +1136,23 @@
   },
   "preference": {
    "arena_agent": {
-    "rank": 46,
-    "score": -0.0313,
+    "rank": 53,
+    "score": -0.0404,
     "source": "arena.ai"
    },
    "arena_webdev": {
-    "rank": 46,
-    "rating": 1588.7,
+    "rank": 47,
+    "rating": 1588.5,
     "source": "arena.ai",
-    "votes": 14472
+    "votes": 14364
    }
   },
   "w_swe": 0.907
  },
  "gemini-3-8-flash": {
-  "agentic_score": 0.528,
-  "arena_coding_elo": 1584.3,
-  "arena_webdev_elo": 1584.3,
+  "agentic_score": 0.53,
+  "arena_coding_elo": 1584.1,
+  "arena_webdev_elo": 1584.1,
   "capability": {
    "scale_seal": {
     "acc": 48.5,
@@ -1123,23 +1173,23 @@
   },
   "preference": {
    "arena_agent": {
-    "rank": 26,
-    "score": 0.0154,
+    "rank": 28,
+    "score": 0.0196,
     "source": "arena.ai"
    },
    "arena_webdev": {
-    "rank": 47,
-    "rating": 1584.3,
+    "rank": 50,
+    "rating": 1584.1,
     "source": "arena.ai",
-    "votes": 15356
+    "votes": 16189
    }
   },
-  "w_swe": 0.904
+  "w_swe": 0.903
  },
  "gemini-3-flash": {
   "agentic_score": 0.538,
-  "arena_coding_elo": 1440.4,
-  "arena_webdev_elo": 1440.4,
+  "arena_coding_elo": 1440.2,
+  "arena_webdev_elo": 1440.2,
   "capability": {
    "scale_seal": {
     "acc": 30.3,
@@ -1154,18 +1204,18 @@
   },
   "preference": {
    "arena_webdev": {
-    "rank": 94,
-    "rating": 1440.4,
+    "rank": 97,
+    "rating": 1440.2,
     "source": "arena.ai",
-    "votes": 10796
+    "votes": 10781
    }
   },
   "w_swe": 0.784
  },
  "gemini-4-argon": {
-  "agentic_score": 0.66,
-  "arena_coding_elo": 1682.1,
-  "arena_webdev_elo": 1682.1,
+  "agentic_score": 0.675,
+  "arena_coding_elo": 1680.8,
+  "arena_webdev_elo": 1680.8,
   "capability": {
    "terminal_bench": {
     "acc": 55.45,
@@ -1176,23 +1226,23 @@
   },
   "preference": {
    "arena_agent": {
-    "rank": 14,
-    "score": 0.1025,
+    "rank": 13,
+    "score": 0.1308,
     "source": "arena.ai"
    },
    "arena_webdev": {
     "rank": 18,
-    "rating": 1682.1,
+    "rating": 1680.8,
     "source": "arena.ai",
-    "votes": 6227
+    "votes": 7076
    }
   },
-  "w_swe": 0.985
+  "w_swe": 0.984
  },
  "gemini-4-carbon": {
-  "agentic_score": 0.759,
-  "arena_coding_elo": 1769.0,
-  "arena_webdev_elo": 1769.0,
+  "agentic_score": 0.77,
+  "arena_coding_elo": 1759.2,
+  "arena_webdev_elo": 1759.2,
   "capability": {
    "terminal_bench": {
     "acc": 64.55,
@@ -1204,22 +1254,22 @@
   "preference": {
    "arena_agent": {
     "rank": 4,
-    "score": 0.1613,
+    "score": 0.2042,
     "source": "arena.ai"
    },
    "arena_webdev": {
-    "rank": 4,
-    "rating": 1769.0,
+    "rank": 6,
+    "rating": 1759.2,
     "source": "arena.ai",
-    "votes": 2091
+    "votes": 3931
    }
   },
   "w_swe": 1.0
  },
  "gemini-4-hydrogen": {
-  "agentic_score": 0.692,
-  "arena_coding_elo": 1701.4,
-  "arena_webdev_elo": 1701.4,
+  "agentic_score": 0.706,
+  "arena_coding_elo": 1700.7,
+  "arena_webdev_elo": 1700.7,
   "capability": {
    "terminal_bench": {
     "acc": 56.36,
@@ -1231,22 +1281,22 @@
   "preference": {
    "arena_agent": {
     "rank": 9,
-    "score": 0.1359,
+    "score": 0.1616,
     "source": "arena.ai"
    },
    "arena_webdev": {
     "rank": 14,
-    "rating": 1701.4,
+    "rating": 1700.7,
     "source": "arena.ai",
-    "votes": 2012
+    "votes": 3358
    }
   },
   "w_swe": 1.0
  },
  "gemini-4-neon": {
   "agentic_score": 0.748,
-  "arena_coding_elo": 1765.3,
-  "arena_webdev_elo": 1765.3,
+  "arena_coding_elo": 1758.6,
+  "arena_webdev_elo": 1758.6,
   "capability": {
    "terminal_bench": {
     "acc": 61.21,
@@ -1258,14 +1308,14 @@
   "preference": {
    "arena_agent": {
     "rank": 3,
-    "score": 0.1829,
+    "score": 0.2131,
     "source": "arena.ai"
    },
    "arena_webdev": {
-    "rank": 5,
-    "rating": 1765.3,
+    "rank": 7,
+    "rating": 1758.6,
     "source": "arena.ai",
-    "votes": 2308
+    "votes": 3678
    }
   },
   "w_swe": 1.0
@@ -1282,32 +1332,32 @@
   "w_swe": 0.524
  },
  "gemma-4-26b-a4b": {
-  "agentic_score": 0.429,
-  "arena_coding_elo": 1357.6,
-  "arena_webdev_elo": 1357.6,
+  "agentic_score": 0.43,
+  "arena_coding_elo": 1357.8,
+  "arena_webdev_elo": 1357.8,
   "preference": {
    "arena_webdev": {
-    "rank": 128,
-    "rating": 1357.6,
+    "rank": 131,
+    "rating": 1357.8,
     "source": "arena.ai",
-    "votes": 1487
+    "votes": 1484
    }
   },
   "w_swe": 0.715
  },
  "gemma-4-31b": {
-  "agentic_score": 0.451,
-  "arena_coding_elo": 1370.6,
-  "arena_webdev_elo": 1370.6,
+  "agentic_score": 0.452,
+  "arena_coding_elo": 1371.0,
+  "arena_webdev_elo": 1371.0,
   "preference": {
    "arena_webdev": {
-    "rank": 123,
-    "rating": 1370.6,
+    "rank": 125,
+    "rating": 1371.0,
     "source": "arena.ai",
-    "votes": 16532
+    "votes": 16417
    }
   },
-  "w_swe": 0.725
+  "w_swe": 0.726
  },
  "glm-4-6": {
   "agentic_score": 0.403,
@@ -1315,18 +1365,18 @@
   "arena_webdev_elo": 1342.0,
   "preference": {
    "arena_webdev": {
-    "rank": 134,
+    "rank": 137,
     "rating": 1342.0,
     "source": "arena.ai",
-    "votes": 6718
+    "votes": 6712
    }
   },
   "w_swe": 0.702
  },
  "glm-4-7": {
   "agentic_score": 0.657,
-  "arena_coding_elo": 1436.0,
-  "arena_webdev_elo": 1436.0,
+  "arena_coding_elo": 1435.8,
+  "arena_webdev_elo": 1435.8,
   "capability": {
    "swe_verified": {
     "acc": 69.4,
@@ -1337,18 +1387,18 @@
   },
   "preference": {
    "arena_webdev": {
-    "rank": 98,
-    "rating": 1436.0,
+    "rank": 101,
+    "rating": 1435.8,
     "source": "arena.ai",
-    "votes": 3988
+    "votes": 3980
    }
   },
   "w_swe": 0.847
  },
  "glm-5": {
   "agentic_score": 0.517,
-  "arena_coding_elo": 1434.8,
-  "arena_webdev_elo": 1434.8,
+  "arena_coding_elo": 1435.0,
+  "arena_webdev_elo": 1435.0,
   "capability": {
    "scale_seal": {
     "acc": 28.74,
@@ -1363,10 +1413,10 @@
   },
   "preference": {
    "arena_webdev": {
-    "rank": 100,
-    "rating": 1434.8,
+    "rank": 102,
+    "rating": 1435.0,
     "source": "arena.ai",
-    "votes": 7429
+    "votes": 7410
    }
   },
   "w_swe": 0.779
@@ -1385,18 +1435,18 @@
   },
   "preference": {
    "arena_webdev": {
-    "rank": 74,
+    "rank": 77,
     "rating": 1508.1,
     "source": "arena.ai",
-    "votes": 10497
+    "votes": 10441
    }
   },
   "w_swe": 0.882
  },
  "glm-5-2": {
-  "agentic_score": 0.623,
-  "arena_coding_elo": 1607.4,
-  "arena_webdev_elo": 1607.4,
+  "agentic_score": 0.624,
+  "arena_coding_elo": 1607.7,
+  "arena_webdev_elo": 1607.7,
   "capability": {
    "scale_seal": {
     "acc": 43.99,
@@ -1411,23 +1461,23 @@
   },
   "preference": {
    "arena_agent": {
-    "rank": 37,
-    "score": -0.0036,
+    "rank": 45,
+    "score": -0.0133,
     "source": "arena.ai"
    },
    "arena_webdev": {
     "rank": 43,
-    "rating": 1607.4,
+    "rating": 1607.7,
     "source": "arena.ai",
-    "votes": 17818
+    "votes": 17693
    }
   },
   "w_swe": 0.923
  },
  "glm-5-3": {
-  "agentic_score": 0.663,
-  "arena_coding_elo": 1623.0,
-  "arena_webdev_elo": 1623.0,
+  "agentic_score": 0.662,
+  "arena_coding_elo": 1622.5,
+  "arena_webdev_elo": 1622.5,
   "capability": {
    "swe_verified": {
     "acc": 95.4,
@@ -1444,23 +1494,23 @@
   },
   "preference": {
    "arena_agent": {
-    "rank": 35,
-    "score": 0.0019,
+    "rank": 41,
+    "score": -0.0045,
     "source": "arena.ai"
    },
    "arena_webdev": {
-    "rank": 34,
-    "rating": 1623.0,
+    "rank": 36,
+    "rating": 1622.5,
     "source": "arena.ai",
-    "votes": 13948
+    "votes": 14735
    }
   },
-  "w_swe": 0.936
+  "w_swe": 0.935
  },
  "glm-5-3-flash": {
-  "agentic_score": 0.632,
-  "arena_coding_elo": 1611.1,
-  "arena_webdev_elo": 1611.1,
+  "agentic_score": 0.633,
+  "arena_coding_elo": 1612.5,
+  "arena_webdev_elo": 1612.5,
   "capability": {
    "swe_verified": {
     "acc": 92.0,
@@ -1477,18 +1527,45 @@
   },
   "preference": {
    "arena_agent": {
-    "rank": 47,
-    "score": -0.0378,
+    "rank": 55,
+    "score": -0.0525,
     "source": "arena.ai"
    },
    "arena_webdev": {
-    "rank": 40,
-    "rating": 1611.1,
+    "rank": 42,
+    "rating": 1612.5,
     "source": "arena.ai",
-    "votes": 25005
+    "votes": 25761
    }
   },
-  "w_swe": 0.926
+  "w_swe": 0.927
+ },
+ "glm-5-4": {
+  "agentic_score": 0.551,
+  "arena_coding_elo": 1691.1,
+  "arena_webdev_elo": 1691.1,
+  "capability": {
+   "terminal_bench": {
+    "acc": 44.24,
+    "date": "2026-12-02",
+    "harness": "Claude Code",
+    "source": "terminal-bench"
+   }
+  },
+  "preference": {
+   "arena_agent": {
+    "rank": 27,
+    "score": 0.0301,
+    "source": "arena.ai"
+   },
+   "arena_webdev": {
+    "rank": 16,
+    "rating": 1691.1,
+    "source": "arena.ai",
+    "votes": 1601
+   }
+  },
+  "w_swe": 0.993
  },
  "gpt-4-1": {
   "agentic_score": 0.524,
@@ -1557,9 +1634,9 @@
   "w_swe": 0.518
  },
  "gpt-5": {
-  "agentic_score": 0.783,
-  "arena_coding_elo": 1417.6,
-  "arena_webdev_elo": 1417.6,
+  "agentic_score": 0.782,
+  "arena_coding_elo": 1417.4,
+  "arena_webdev_elo": 1417.4,
   "capability": {
    "aider_polyglot": {
     "acc": 88.0,
@@ -1569,24 +1646,24 @@
   },
   "preference": {
    "arena_webdev": {
-    "rank": 104,
-    "rating": 1417.6,
+    "rank": 107,
+    "rating": 1417.4,
     "source": "arena.ai",
-    "votes": 3076
+    "votes": 3073
    }
   },
   "w_swe": 0.94
  },
  "gpt-5-1": {
-  "agentic_score": 0.496,
-  "arena_coding_elo": 1397.4,
-  "arena_webdev_elo": 1397.4,
+  "agentic_score": 0.495,
+  "arena_coding_elo": 1397.2,
+  "arena_webdev_elo": 1397.2,
   "preference": {
    "arena_webdev": {
-    "rank": 114,
-    "rating": 1397.4,
+    "rank": 117,
+    "rating": 1397.2,
     "source": "arena.ai",
-    "votes": 4876
+    "votes": 4874
    }
   },
   "w_swe": 0.748
@@ -1605,8 +1682,8 @@
  },
  "gpt-5-2": {
   "agentic_score": 0.671,
-  "arena_coding_elo": 1418.9,
-  "arena_webdev_elo": 1418.9,
+  "arena_coding_elo": 1419.0,
+  "arena_webdev_elo": 1419.0,
   "capability": {
    "swe_verified": {
     "acc": 72.4,
@@ -1617,8 +1694,8 @@
   },
   "preference": {
    "arena_webdev": {
-    "rank": 103,
-    "rating": 1418.9,
+    "rank": 106,
+    "rating": 1419.0,
     "source": "arena.ai",
     "votes": 1074
    }
@@ -1651,8 +1728,8 @@
  },
  "gpt-5-3": {
   "agentic_score": 0.561,
-  "arena_coding_elo": 1406.0,
-  "arena_webdev_elo": 1406.0,
+  "arena_coding_elo": 1406.2,
+  "arena_webdev_elo": 1406.2,
   "capability": {
    "scale_seal": {
     "acc": 37.99,
@@ -1667,16 +1744,16 @@
   },
   "preference": {
    "arena_webdev": {
-    "rank": 107,
-    "rating": 1406.0,
+    "rank": 110,
+    "rating": 1406.2,
     "source": "arena.ai",
-    "votes": 2630
+    "votes": 2632
    }
   },
   "w_swe": 0.79
  },
  "gpt-5-4": {
-  "agentic_score": 0.334,
+  "agentic_score": 0.301,
   "arena_coding_elo": 1461.6,
   "arena_webdev_elo": 1461.6,
   "capability": {
@@ -1692,11 +1769,16 @@
    }
   },
   "preference": {
+   "arena_agent": {
+    "rank": 47,
+    "score": -0.0145,
+    "source": "arena.ai"
+   },
    "arena_webdev": {
-    "rank": 88,
+    "rank": 91,
     "rating": 1461.6,
     "source": "arena.ai",
-    "votes": 1336
+    "votes": 1335
    }
   },
   "w_swe": 0.801
@@ -1738,9 +1820,9 @@
   "w_swe": 0.849
  },
  "gpt-5-5": {
-  "agentic_score": 0.653,
-  "arena_coding_elo": 1512.6,
-  "arena_webdev_elo": 1512.6,
+  "agentic_score": 0.588,
+  "arena_coding_elo": 1512.4,
+  "arena_webdev_elo": 1512.4,
   "capability": {
    "scale_seal": {
     "acc": 45.43,
@@ -1754,11 +1836,16 @@
    }
   },
   "preference": {
+   "arena_agent": {
+    "rank": 43,
+    "score": -0.005,
+    "source": "arena.ai"
+   },
    "arena_webdev": {
-    "rank": 72,
-    "rating": 1512.6,
+    "rank": 75,
+    "rating": 1512.4,
     "source": "arena.ai",
-    "votes": 15339
+    "votes": 15218
    }
   },
   "w_swe": 0.844
@@ -1776,9 +1863,9 @@
   "w_swe": 0.881
  },
  "gpt-5-6-luna": {
-  "agentic_score": 0.593,
-  "arena_coding_elo": 1519.2,
-  "arena_webdev_elo": 1519.2,
+  "agentic_score": 0.534,
+  "arena_coding_elo": 1519.5,
+  "arena_webdev_elo": 1519.5,
   "capability": {
    "swe_verified": {
     "acc": 93.0,
@@ -1794,17 +1881,22 @@
    }
   },
   "preference": {
+   "arena_agent": {
+    "rank": 54,
+    "score": -0.0512,
+    "source": "arena.ai"
+   },
    "arena_webdev": {
-    "rank": 69,
-    "rating": 1519.2,
+    "rank": 72,
+    "rating": 1519.5,
     "source": "arena.ai",
-    "votes": 12115
+    "votes": 12048
    }
   },
-  "w_swe": 0.849
+  "w_swe": 0.85
  },
  "gpt-5-6-sol": {
-  "agentic_score": 0.626,
+  "agentic_score": 0.631,
   "arena_coding_elo": 1615.8,
   "arena_webdev_elo": 1615.8,
   "capability": {
@@ -1827,23 +1919,23 @@
   },
   "preference": {
    "arena_agent": {
-    "rank": 25,
-    "score": 0.0345,
+    "rank": 26,
+    "score": 0.0441,
     "source": "arena.ai"
    },
    "arena_webdev": {
-    "rank": 39,
+    "rank": 40,
     "rating": 1615.8,
     "source": "arena.ai",
-    "votes": 18750
+    "votes": 18615
    }
   },
   "w_swe": 0.93
  },
  "gpt-5-6-terra": {
   "agentic_score": 0.555,
-  "arena_coding_elo": 1520.5,
-  "arena_webdev_elo": 1520.5,
+  "arena_coding_elo": 1520.4,
+  "arena_webdev_elo": 1520.4,
   "capability": {
    "swe_verified": {
     "acc": 95.4,
@@ -1860,15 +1952,15 @@
   },
   "preference": {
    "arena_agent": {
-    "rank": 44,
-    "score": -0.0259,
+    "rank": 51,
+    "score": -0.037,
     "source": "arena.ai"
    },
    "arena_webdev": {
-    "rank": 68,
-    "rating": 1520.5,
+    "rank": 71,
+    "rating": 1520.4,
     "source": "arena.ai",
-    "votes": 15347
+    "votes": 15221
    }
   },
   "w_swe": 0.85
@@ -1886,9 +1978,9 @@
   "w_swe": 0.804
  },
  "gpt-6-1-sol": {
-  "agentic_score": 0.707,
-  "arena_coding_elo": 1744.7,
-  "arena_webdev_elo": 1744.7,
+  "agentic_score": 0.722,
+  "arena_coding_elo": 1747.0,
+  "arena_webdev_elo": 1747.0,
   "capability": {
    "terminal_bench": {
     "acc": 60.91,
@@ -1899,23 +1991,23 @@
   },
   "preference": {
    "arena_agent": {
-    "rank": 12,
-    "score": 0.1102,
+    "rank": 10,
+    "score": 0.1372,
     "source": "arena.ai"
    },
    "arena_webdev": {
     "rank": 10,
-    "rating": 1744.7,
+    "rating": 1747.0,
     "source": "arena.ai",
-    "votes": 6737
+    "votes": 7341
    }
   },
   "w_swe": 1.0
  },
  "gpt-6-1-terra": {
-  "agentic_score": 0.649,
-  "arena_coding_elo": 1686.3,
-  "arena_webdev_elo": 1686.3,
+  "agentic_score": 0.666,
+  "arena_coding_elo": 1690.5,
+  "arena_webdev_elo": 1690.5,
   "capability": {
    "terminal_bench": {
     "acc": 53.33,
@@ -1926,23 +2018,23 @@
   },
   "preference": {
    "arena_agent": {
-    "rank": 13,
-    "score": 0.1045,
+    "rank": 12,
+    "score": 0.1311,
     "source": "arena.ai"
    },
    "arena_webdev": {
-    "rank": 16,
-    "rating": 1686.3,
+    "rank": 17,
+    "rating": 1690.5,
     "source": "arena.ai",
-    "votes": 5462
+    "votes": 6282
    }
   },
-  "w_swe": 0.989
+  "w_swe": 0.992
  },
  "gpt-6-2-astra": {
-  "agentic_score": 0.731,
-  "arena_coding_elo": 1760.7,
-  "arena_webdev_elo": 1760.7,
+  "agentic_score": 0.729,
+  "arena_coding_elo": 1771.3,
+  "arena_webdev_elo": 1771.3,
   "capability": {
    "terminal_bench": {
     "acc": 62.12,
@@ -1953,23 +2045,23 @@
   },
   "preference": {
    "arena_agent": {
-    "rank": 7,
-    "score": 0.1391,
+    "rank": 11,
+    "score": 0.1355,
     "source": "arena.ai"
    },
    "arena_webdev": {
-    "rank": 7,
-    "rating": 1760.7,
+    "rank": 4,
+    "rating": 1771.3,
     "source": "arena.ai",
-    "votes": 2170
+    "votes": 3167
    }
   },
   "w_swe": 1.0
  },
  "gpt-6-2-sol": {
   "agentic_score": 0.713,
-  "arena_coding_elo": 1754.8,
-  "arena_webdev_elo": 1754.8,
+  "arena_coding_elo": 1752.3,
+  "arena_webdev_elo": 1752.3,
   "capability": {
    "terminal_bench": {
     "acc": 61.52,
@@ -1980,23 +2072,23 @@
   },
   "preference": {
    "arena_agent": {
-    "rank": 11,
-    "score": 0.1128,
+    "rank": 14,
+    "score": 0.1135,
     "source": "arena.ai"
    },
    "arena_webdev": {
     "rank": 8,
-    "rating": 1754.8,
+    "rating": 1752.3,
     "source": "arena.ai",
-    "votes": 2336
+    "votes": 3230
    }
   },
   "w_swe": 1.0
  },
  "gpt-6-astra": {
-  "agentic_score": 0.72,
-  "arena_coding_elo": 1763.6,
-  "arena_webdev_elo": 1763.6,
+  "agentic_score": 0.738,
+  "arena_coding_elo": 1763.2,
+  "arena_webdev_elo": 1763.2,
   "capability": {
    "scale_seal": {
     "acc": 59.14,
@@ -2011,23 +2103,23 @@
   },
   "preference": {
    "arena_agent": {
-    "rank": 6,
-    "score": 0.1464,
+    "rank": 5,
+    "score": 0.1812,
     "source": "arena.ai"
    },
    "arena_webdev": {
-    "rank": 6,
-    "rating": 1763.6,
+    "rank": 5,
+    "rating": 1763.2,
     "source": "arena.ai",
-    "votes": 9541
+    "votes": 10294
    }
   },
   "w_swe": 1.0
  },
  "gpt-6-luna": {
-  "agentic_score": 0.3,
-  "arena_coding_elo": 1578.7,
-  "arena_webdev_elo": 1578.7,
+  "agentic_score": 0.297,
+  "arena_coding_elo": 1577.6,
+  "arena_webdev_elo": 1577.6,
   "capability": {
    "terminal_bench": {
     "acc": 15.15,
@@ -2038,23 +2130,23 @@
   },
   "preference": {
    "arena_agent": {
-    "rank": 34,
-    "score": 0.0033,
+    "rank": 38,
+    "score": -0.0012,
     "source": "arena.ai"
    },
    "arena_webdev": {
-    "rank": 51,
-    "rating": 1578.7,
+    "rank": 53,
+    "rating": 1577.6,
     "source": "arena.ai",
-    "votes": 32623
+    "votes": 33725
    }
   },
-  "w_swe": 0.899
+  "w_swe": 0.898
  },
  "gpt-6-sol": {
-  "agentic_score": 0.602,
-  "arena_coding_elo": 1674.5,
-  "arena_webdev_elo": 1674.5,
+  "agentic_score": 0.608,
+  "arena_coding_elo": 1674.0,
+  "arena_webdev_elo": 1674.0,
   "capability": {
    "terminal_bench": {
     "acc": 50.3,
@@ -2065,18 +2157,18 @@
   },
   "preference": {
    "arena_agent": {
-    "rank": 19,
-    "score": 0.0646,
+    "rank": 21,
+    "score": 0.0751,
     "source": "arena.ai"
    },
    "arena_webdev": {
-    "rank": 19,
-    "rating": 1674.5,
+    "rank": 20,
+    "rating": 1674.0,
     "source": "arena.ai",
-    "votes": 8574
+    "votes": 9279
    }
   },
-  "w_swe": 0.979
+  "w_swe": 0.978
  },
  "gpt-oss-120b": {
   "agentic_score": 0.377,
@@ -2096,18 +2188,18 @@
   "w_swe": 0.689
  },
  "granite-4-1-8b": {
-  "agentic_score": 0.155,
-  "arena_coding_elo": 1192.8,
-  "arena_webdev_elo": 1192.8,
+  "agentic_score": 0.156,
+  "arena_coding_elo": 1193.8,
+  "arena_webdev_elo": 1193.8,
   "preference": {
    "arena_webdev": {
-    "rank": 158,
-    "rating": 1192.8,
+    "rank": 161,
+    "rating": 1193.8,
     "source": "arena.ai",
-    "votes": 1759
+    "votes": 1742
    }
   },
-  "w_swe": 0.577
+  "w_swe": 0.578
  },
  "grok-3": {
   "agentic_score": 0.533,
@@ -2122,8 +2214,8 @@
  },
  "grok-4": {
   "agentic_score": 0.523,
-  "arena_coding_elo": 1158.5,
-  "arena_webdev_elo": 1158.5,
+  "arena_coding_elo": 1158.2,
+  "arena_webdev_elo": 1158.2,
   "capability": {
    "aider_polyglot": {
     "acc": 79.6,
@@ -2139,8 +2231,8 @@
   },
   "preference": {
    "arena_webdev": {
-    "rank": 161,
-    "rating": 1158.5,
+    "rank": 164,
+    "rating": 1158.2,
     "source": "arena.ai",
     "votes": 741
    }
@@ -2153,10 +2245,10 @@
   "arena_webdev_elo": 1241.6,
   "preference": {
    "arena_webdev": {
-    "rank": 152,
+    "rank": 155,
     "rating": 1241.6,
     "source": "arena.ai",
-    "votes": 5449
+    "votes": 5446
    }
   },
   "w_swe": 0.618
@@ -2174,15 +2266,15 @@
   "w_swe": 0.707
  },
  "grok-4-20": {
-  "agentic_score": 0.46,
-  "arena_coding_elo": 1376.3,
-  "arena_webdev_elo": 1376.3,
+  "agentic_score": 0.461,
+  "arena_coding_elo": 1376.5,
+  "arena_webdev_elo": 1376.5,
   "preference": {
    "arena_webdev": {
-    "rank": 121,
-    "rating": 1376.3,
+    "rank": 124,
+    "rating": 1376.5,
     "source": "arena.ai",
-    "votes": 15240
+    "votes": 15165
    }
   },
   "w_swe": 0.73
@@ -2201,8 +2293,8 @@
  },
  "grok-4-3": {
   "agentic_score": 0.635,
-  "arena_coding_elo": 1357.4,
-  "arena_webdev_elo": 1357.4,
+  "arena_coding_elo": 1357.5,
+  "arena_webdev_elo": 1357.5,
   "capability": {
    "swe_verified": {
     "acc": 71.4,
@@ -2213,18 +2305,18 @@
   },
   "preference": {
    "arena_webdev": {
-    "rank": 129,
-    "rating": 1357.4,
+    "rank": 132,
+    "rating": 1357.5,
     "source": "arena.ai",
-    "votes": 14652
+    "votes": 14570
    }
   },
   "w_swe": 0.857
  },
  "grok-4-5": {
   "agentic_score": 0.567,
-  "arena_coding_elo": 1552.4,
-  "arena_webdev_elo": 1552.4,
+  "arena_coding_elo": 1552.3,
+  "arena_webdev_elo": 1552.3,
   "capability": {
    "swe_verified": {
     "acc": 86.6,
@@ -2241,18 +2333,18 @@
   },
   "preference": {
    "arena_webdev": {
-    "rank": 58,
-    "rating": 1552.4,
+    "rank": 61,
+    "rating": 1552.3,
     "source": "arena.ai",
-    "votes": 10737
+    "votes": 10667
    }
   },
   "w_swe": 0.877
  },
  "grok-4-6": {
   "agentic_score": 0.591,
-  "arena_coding_elo": 1618.1,
-  "arena_webdev_elo": 1618.1,
+  "arena_coding_elo": 1618.7,
+  "arena_webdev_elo": 1618.7,
   "capability": {
    "swe_verified": {
     "acc": 95.6,
@@ -2269,23 +2361,23 @@
   },
   "preference": {
    "arena_agent": {
-    "rank": 40,
-    "score": -0.0051,
+    "rank": 37,
+    "score": -0.0002,
     "source": "arena.ai"
    },
    "arena_webdev": {
     "rank": 38,
-    "rating": 1618.1,
+    "rating": 1618.7,
     "source": "arena.ai",
-    "votes": 12088
+    "votes": 12002
    }
   },
   "w_swe": 0.932
  },
  "grok-4-7": {
-  "agentic_score": 0.484,
-  "arena_coding_elo": 1639.0,
-  "arena_webdev_elo": 1639.0,
+  "agentic_score": 0.486,
+  "arena_coding_elo": 1640.7,
+  "arena_webdev_elo": 1640.7,
   "capability": {
    "terminal_bench": {
     "acc": 38.79,
@@ -2296,18 +2388,18 @@
   },
   "preference": {
    "arena_agent": {
-    "rank": 28,
-    "score": 0.0128,
+    "rank": 29,
+    "score": 0.0149,
     "source": "arena.ai"
    },
    "arena_webdev": {
     "rank": 29,
-    "rating": 1639.0,
+    "rating": 1640.7,
     "source": "arena.ai",
-    "votes": 9526
+    "votes": 10240
    }
   },
-  "w_swe": 0.949
+  "w_swe": 0.951
  },
  "grok-4-fast-reasoning": {
   "agentic_score": 0.454,
@@ -2327,7 +2419,7 @@
   "arena_webdev_elo": 1165.8,
   "preference": {
    "arena_webdev": {
-    "rank": 160,
+    "rank": 163,
     "rating": 1165.8,
     "source": "arena.ai",
     "votes": 780
@@ -2336,28 +2428,28 @@
   "w_swe": 0.555
  },
  "hy3": {
-  "agentic_score": 0.484,
-  "arena_coding_elo": 1506.3,
-  "arena_webdev_elo": 1506.3,
+  "agentic_score": 0.485,
+  "arena_coding_elo": 1507.6,
+  "arena_webdev_elo": 1507.6,
   "preference": {
    "arena_agent": {
-    "rank": 57,
-    "score": -0.087,
+    "rank": 63,
+    "score": -0.0952,
     "source": "arena.ai"
    },
    "arena_webdev": {
-    "rank": 75,
-    "rating": 1506.3,
+    "rank": 78,
+    "rating": 1507.6,
     "source": "arena.ai",
-    "votes": 7680
+    "votes": 7868
    }
   },
-  "w_swe": 0.839
+  "w_swe": 0.84
  },
  "hy4": {
-  "agentic_score": 0.509,
-  "arena_coding_elo": 1650.1,
-  "arena_webdev_elo": 1650.1,
+  "agentic_score": 0.515,
+  "arena_coding_elo": 1657.0,
+  "arena_webdev_elo": 1657.0,
   "capability": {
    "terminal_bench": {
     "acc": 37.88,
@@ -2368,18 +2460,18 @@
   },
   "preference": {
    "arena_agent": {
-    "rank": 21,
-    "score": 0.0609,
+    "rank": 23,
+    "score": 0.0663,
     "source": "arena.ai"
    },
    "arena_webdev": {
-    "rank": 26,
-    "rating": 1650.1,
+    "rank": 25,
+    "rating": 1657.0,
     "source": "arena.ai",
-    "votes": 2909
+    "votes": 5012
    }
   },
-  "w_swe": 0.958
+  "w_swe": 0.964
  },
  "hy4-flash": {
   "agentic_score": 0.118,
@@ -2395,8 +2487,8 @@
  },
  "inkling": {
   "agentic_score": 0.383,
-  "arena_coding_elo": 1414.0,
-  "arena_webdev_elo": 1414.0,
+  "arena_coding_elo": 1414.2,
+  "arena_webdev_elo": 1414.2,
   "capability": {
    "swe_verified": {
     "acc": 77.6,
@@ -2413,61 +2505,61 @@
   },
   "preference": {
    "arena_agent": {
-    "rank": 68,
-    "score": -0.1854,
+    "rank": 76,
+    "score": -0.2324,
     "source": "arena.ai"
    },
    "arena_webdev": {
-    "rank": 105,
-    "rating": 1414.0,
+    "rank": 108,
+    "rating": 1414.2,
     "source": "arena.ai",
-    "votes": 17046
+    "votes": 16947
    }
   },
   "w_swe": 0.762
  },
  "inkling-2": {
-  "agentic_score": 0.547,
-  "arena_coding_elo": 1559.8,
-  "arena_webdev_elo": 1559.8,
+  "agentic_score": 0.548,
+  "arena_coding_elo": 1560.0,
+  "arena_webdev_elo": 1560.0,
   "preference": {
    "arena_agent": {
-    "rank": 55,
-    "score": -0.0774,
+    "rank": 64,
+    "score": -0.0979,
     "source": "arena.ai"
    },
    "arena_webdev": {
-    "rank": 54,
-    "rating": 1559.8,
+    "rank": 57,
+    "rating": 1560.0,
     "source": "arena.ai",
-    "votes": 1312
+    "votes": 2261
    }
   },
   "w_swe": 0.883
  },
  "inkling-2-small": {
-  "agentic_score": 0.667,
-  "arena_coding_elo": 1642.1,
-  "arena_webdev_elo": 1642.1,
+  "agentic_score": 0.648,
+  "arena_coding_elo": 1639.9,
+  "arena_webdev_elo": 1639.9,
   "preference": {
    "arena_agent": {
-    "rank": 27,
-    "score": 0.0136,
+    "rank": 33,
+    "score": 0.0033,
     "source": "arena.ai"
    },
    "arena_webdev": {
-    "rank": 28,
-    "rating": 1642.1,
+    "rank": 30,
+    "rating": 1639.9,
     "source": "arena.ai",
-    "votes": 1214
+    "votes": 1231
    }
   },
-  "w_swe": 0.952
+  "w_swe": 0.95
  },
  "inkling-small": {
   "agentic_score": 0.691,
-  "arena_coding_elo": 1407.5,
-  "arena_webdev_elo": 1407.5,
+  "arena_coding_elo": 1407.8,
+  "arena_webdev_elo": 1407.8,
   "capability": {
    "swe_verified": {
     "acc": 82.2,
@@ -2484,15 +2576,15 @@
   },
   "preference": {
    "arena_agent": {
-    "rank": 67,
-    "score": -0.1817,
+    "rank": 77,
+    "score": -0.2325,
     "source": "arena.ai"
    },
    "arena_webdev": {
-    "rank": 106,
-    "rating": 1407.5,
+    "rank": 109,
+    "rating": 1407.8,
     "source": "arena.ai",
-    "votes": 5193
+    "votes": 5147
    }
   },
   "w_swe": 0.933
@@ -2511,14 +2603,14 @@
  },
  "kat-coder-pro-v1": {
   "agentic_score": 0.262,
-  "arena_coding_elo": 1257.4,
-  "arena_webdev_elo": 1257.4,
+  "arena_coding_elo": 1257.0,
+  "arena_webdev_elo": 1257.0,
   "preference": {
    "arena_webdev": {
-    "rank": 147,
-    "rating": 1257.4,
+    "rank": 150,
+    "rating": 1257.0,
     "source": "arena.ai",
-    "votes": 1494
+    "votes": 1495
    }
   },
   "w_swe": 0.631
@@ -2542,18 +2634,18 @@
   },
   "preference": {
    "arena_webdev": {
-    "rank": 140,
+    "rank": 143,
     "rating": 1321.8,
     "source": "arena.ai",
-    "votes": 12989
+    "votes": 12976
    }
   },
   "w_swe": 0.798
  },
  "kimi-k2-5": {
   "agentic_score": 0.502,
-  "arena_coding_elo": 1436.3,
-  "arena_webdev_elo": 1436.3,
+  "arena_coding_elo": 1436.5,
+  "arena_webdev_elo": 1436.5,
   "capability": {
    "scale_seal": {
     "acc": 25.77,
@@ -2568,18 +2660,18 @@
   },
   "preference": {
    "arena_webdev": {
-    "rank": 97,
-    "rating": 1436.3,
+    "rank": 100,
+    "rating": 1436.5,
     "source": "arena.ai",
-    "votes": 19769
+    "votes": 19698
    }
   },
   "w_swe": 0.78
  },
  "kimi-k2-6": {
   "agentic_score": 0.74,
-  "arena_coding_elo": 1508.8,
-  "arena_webdev_elo": 1508.8,
+  "arena_coding_elo": 1509.0,
+  "arena_webdev_elo": 1509.0,
   "capability": {
    "swe_verified": {
     "acc": 76.2,
@@ -2590,18 +2682,18 @@
   },
   "preference": {
    "arena_webdev": {
-    "rank": 73,
-    "rating": 1508.8,
+    "rank": 76,
+    "rating": 1509.0,
     "source": "arena.ai",
-    "votes": 9993
+    "votes": 9954
    }
   },
   "w_swe": 0.881
  },
  "kimi-k2-7-code": {
   "agentic_score": 0.738,
-  "arena_coding_elo": 1475.0,
-  "arena_webdev_elo": 1475.0,
+  "arena_coding_elo": 1474.8,
+  "arena_webdev_elo": 1474.8,
   "capability": {
    "swe_verified": {
     "acc": 78.2,
@@ -2612,18 +2704,18 @@
   },
   "preference": {
    "arena_webdev": {
-    "rank": 84,
-    "rating": 1475.0,
+    "rank": 87,
+    "rating": 1474.8,
     "source": "arena.ai",
-    "votes": 4868
+    "votes": 4834
    }
   },
   "w_swe": 0.891
  },
  "kimi-k3": {
-  "agentic_score": 0.611,
-  "arena_coding_elo": 1658.4,
-  "arena_webdev_elo": 1658.4,
+  "agentic_score": 0.612,
+  "arena_coding_elo": 1659.7,
+  "arena_webdev_elo": 1659.7,
   "capability": {
    "swe_verified": {
     "acc": 93.4,
@@ -2640,23 +2732,23 @@
   },
   "preference": {
    "arena_agent": {
-    "rank": 36,
-    "score": -0.0015,
+    "rank": 42,
+    "score": -0.0049,
     "source": "arena.ai"
    },
    "arena_webdev": {
-    "rank": 23,
-    "rating": 1658.4,
+    "rank": 24,
+    "rating": 1659.7,
     "source": "arena.ai",
-    "votes": 23561
+    "votes": 24131
    }
   },
-  "w_swe": 0.965
+  "w_swe": 0.966
  },
  "kimi-k3-1": {
-  "agentic_score": 0.653,
-  "arena_coding_elo": 1682.9,
-  "arena_webdev_elo": 1682.9,
+  "agentic_score": 0.655,
+  "arena_coding_elo": 1680.7,
+  "arena_webdev_elo": 1680.7,
   "capability": {
    "terminal_bench": {
     "acc": 59.7,
@@ -2667,23 +2759,23 @@
   },
   "preference": {
    "arena_agent": {
-    "rank": 24,
-    "score": 0.0392,
+    "rank": 25,
+    "score": 0.0458,
     "source": "arena.ai"
    },
    "arena_webdev": {
-    "rank": 17,
-    "rating": 1682.9,
+    "rank": 19,
+    "rating": 1680.7,
     "source": "arena.ai",
-    "votes": 6207
+    "votes": 6921
    }
   },
-  "w_swe": 0.986
+  "w_swe": 0.984
  },
  "laguna-m-1": {
   "agentic_score": 0.532,
-  "arena_coding_elo": 1349.9,
-  "arena_webdev_elo": 1349.9,
+  "arena_coding_elo": 1350.6,
+  "arena_webdev_elo": 1350.6,
   "capability": {
    "swe_verified": {
     "acc": 57.6,
@@ -2694,18 +2786,18 @@
   },
   "preference": {
    "arena_webdev": {
-    "rank": 132,
-    "rating": 1349.9,
+    "rank": 135,
+    "rating": 1350.6,
     "source": "arena.ai",
-    "votes": 5292
+    "votes": 5249
    }
   },
   "w_swe": 0.788
  },
  "laguna-xs-2": {
   "agentic_score": 0.493,
-  "arena_coding_elo": 1304.0,
-  "arena_webdev_elo": 1304.0,
+  "arena_coding_elo": 1303.0,
+  "arena_webdev_elo": 1303.0,
   "capability": {
    "swe_verified": {
     "acc": 55.2,
@@ -2716,10 +2808,10 @@
   },
   "preference": {
    "arena_webdev": {
-    "rank": 141,
-    "rating": 1304.0,
+    "rank": 144,
+    "rating": 1303.0,
     "source": "arena.ai",
-    "votes": 4152
+    "votes": 4111
    }
   },
   "w_swe": 0.776
@@ -2749,36 +2841,36 @@
  },
  "mercury-2": {
   "agentic_score": 0.116,
-  "arena_coding_elo": 1169.6,
-  "arena_webdev_elo": 1169.6,
+  "arena_coding_elo": 1169.8,
+  "arena_webdev_elo": 1169.8,
   "preference": {
    "arena_webdev": {
-    "rank": 159,
-    "rating": 1169.6,
+    "rank": 162,
+    "rating": 1169.8,
     "source": "arena.ai",
-    "votes": 939
+    "votes": 936
    }
   },
   "w_swe": 0.558
  },
  "mimo-v2": {
   "agentic_score": 0.558,
-  "arena_coding_elo": 1434.8,
-  "arena_webdev_elo": 1434.8,
+  "arena_coding_elo": 1434.7,
+  "arena_webdev_elo": 1434.7,
   "preference": {
    "arena_webdev": {
-    "rank": 99,
-    "rating": 1434.8,
+    "rank": 103,
+    "rating": 1434.7,
     "source": "arena.ai",
-    "votes": 7172
+    "votes": 7152
    }
   },
   "w_swe": 0.779
  },
  "mimo-v2-5": {
-  "agentic_score": 0.71,
-  "arena_coding_elo": 1479.3,
-  "arena_webdev_elo": 1479.3,
+  "agentic_score": 0.639,
+  "arena_coding_elo": 1479.2,
+  "arena_webdev_elo": 1479.2,
   "capability": {
    "swe_verified": {
     "acc": 74.0,
@@ -2788,19 +2880,24 @@
    }
   },
   "preference": {
+   "arena_agent": {
+    "rank": 71,
+    "score": -0.1344,
+    "source": "arena.ai"
+   },
    "arena_webdev": {
-    "rank": 83,
-    "rating": 1479.3,
+    "rank": 86,
+    "rating": 1479.2,
     "source": "arena.ai",
-    "votes": 21915
+    "votes": 21823
    }
   },
   "w_swe": 0.87
  },
  "mimo-v2-6": {
-  "agentic_score": 0.399,
-  "arena_coding_elo": 1622.5,
-  "arena_webdev_elo": 1622.5,
+  "agentic_score": 0.394,
+  "arena_coding_elo": 1624.4,
+  "arena_webdev_elo": 1624.4,
   "capability": {
    "terminal_bench": {
     "acc": 26.97,
@@ -2811,23 +2908,23 @@
   },
   "preference": {
    "arena_agent": {
-    "rank": 30,
-    "score": 0.0105,
+    "rank": 36,
+    "score": 0.0012,
     "source": "arena.ai"
    },
    "arena_webdev": {
     "rank": 35,
-    "rating": 1622.5,
+    "rating": 1624.4,
     "source": "arena.ai",
-    "votes": 10521
+    "votes": 11403
    }
   },
-  "w_swe": 0.935
+  "w_swe": 0.937
  },
  "mimo-v2-6-flash": {
   "agentic_score": 0.328,
-  "arena_coding_elo": 1637.2,
-  "arena_webdev_elo": 1637.2,
+  "arena_coding_elo": 1637.7,
+  "arena_webdev_elo": 1637.7,
   "capability": {
    "terminal_bench": {
     "acc": 16.06,
@@ -2838,43 +2935,43 @@
   },
   "preference": {
    "arena_agent": {
-    "rank": 43,
-    "score": -0.0191,
+    "rank": 48,
+    "score": -0.0207,
     "source": "arena.ai"
    },
    "arena_webdev": {
-    "rank": 30,
-    "rating": 1637.2,
+    "rank": 31,
+    "rating": 1637.7,
     "source": "arena.ai",
-    "votes": 10215
+    "votes": 10979
    }
   },
   "w_swe": 0.948
  },
  "mimo-v2-flash": {
-  "agentic_score": 0.386,
-  "arena_coding_elo": 1331.7,
-  "arena_webdev_elo": 1331.7,
+  "agentic_score": 0.385,
+  "arena_coding_elo": 1331.3,
+  "arena_webdev_elo": 1331.3,
   "preference": {
    "arena_webdev": {
-    "rank": 137,
-    "rating": 1331.7,
+    "rank": 140,
+    "rating": 1331.3,
     "source": "arena.ai",
-    "votes": 5646
+    "votes": 5628
    }
   },
   "w_swe": 0.693
  },
  "minimax-m2": {
-  "agentic_score": 0.332,
-  "arena_coding_elo": 1299.0,
-  "arena_webdev_elo": 1299.0,
+  "agentic_score": 0.331,
+  "arena_coding_elo": 1298.8,
+  "arena_webdev_elo": 1298.8,
   "preference": {
    "arena_webdev": {
-    "rank": 142,
-    "rating": 1299.0,
+    "rank": 145,
+    "rating": 1298.8,
     "source": "arena.ai",
-    "votes": 6654
+    "votes": 6648
    }
   },
   "w_swe": 0.666
@@ -2893,18 +2990,18 @@
   },
   "preference": {
    "arena_webdev": {
-    "rank": 120,
+    "rank": 123,
     "rating": 1384.0,
     "source": "arena.ai",
-    "votes": 7596
+    "votes": 7588
    }
   },
   "w_swe": 0.874
  },
  "minimax-m2-5": {
   "agentic_score": 0.471,
-  "arena_coding_elo": 1385.8,
-  "arena_webdev_elo": 1385.8,
+  "arena_coding_elo": 1386.0,
+  "arena_webdev_elo": 1386.0,
   "capability": {
    "scale_seal": {
     "acc": 19.52,
@@ -2919,18 +3016,18 @@
   },
   "preference": {
    "arena_webdev": {
-    "rank": 117,
-    "rating": 1385.8,
+    "rank": 120,
+    "rating": 1386.0,
     "source": "arena.ai",
-    "votes": 7588
+    "votes": 7572
    }
   },
   "w_swe": 0.738
  },
  "minimax-m2-7": {
   "agentic_score": 0.671,
-  "arena_coding_elo": 1397.9,
-  "arena_webdev_elo": 1397.9,
+  "arena_coding_elo": 1398.4,
+  "arena_webdev_elo": 1398.4,
   "capability": {
    "swe_verified": {
     "acc": 73.8,
@@ -2941,18 +3038,18 @@
   },
   "preference": {
    "arena_webdev": {
-    "rank": 113,
-    "rating": 1397.9,
+    "rank": 115,
+    "rating": 1398.4,
     "source": "arena.ai",
-    "votes": 15670
+    "votes": 15610
    }
   },
   "w_swe": 0.869
  },
  "minimax-m3": {
   "agentic_score": 0.428,
-  "arena_coding_elo": 1484.2,
-  "arena_webdev_elo": 1484.2,
+  "arena_coding_elo": 1483.9,
+  "arena_webdev_elo": 1483.9,
   "capability": {
    "swe_verified": {
     "acc": 75.0,
@@ -2969,37 +3066,48 @@
   },
   "preference": {
    "arena_agent": {
-    "rank": 62,
-    "score": -0.1045,
+    "rank": 70,
+    "score": -0.13,
     "source": "arena.ai"
    },
    "arena_webdev": {
-    "rank": 81,
-    "rating": 1484.2,
+    "rank": 84,
+    "rating": 1483.9,
     "source": "arena.ai",
-    "votes": 20926
+    "votes": 20785
    }
   },
   "w_swe": 0.82
  },
  "minimax-m3-1-flash": {
-  "agentic_score": 0.573,
-  "arena_coding_elo": 1581.6,
-  "arena_webdev_elo": 1581.6,
+  "agentic_score": 0.577,
+  "arena_coding_elo": 1584.4,
+  "arena_webdev_elo": 1584.4,
   "preference": {
    "arena_agent": {
-    "rank": 48,
-    "score": -0.0397,
+    "rank": 56,
+    "score": -0.0568,
     "source": "arena.ai"
    },
    "arena_webdev": {
     "rank": 49,
-    "rating": 1581.6,
+    "rating": 1584.4,
     "source": "arena.ai",
-    "votes": 6187
+    "votes": 6981
    }
   },
-  "w_swe": 0.901
+  "w_swe": 0.904
+ },
+ "minimax-m4": {
+  "agentic_score": 0.519,
+  "preference": {
+   "arena_agent": {
+    "rank": 17,
+    "score": 0.0935,
+    "source": "arena.ai"
+   }
+  },
+  "w_swe": 0.76
  },
  "mistral-large": {
   "agentic_score": 0.414,
@@ -3014,23 +3122,23 @@
   "w_swe": 0.707
  },
  "mistral-large-3": {
-  "agentic_score": 0.221,
-  "arena_coding_elo": 1232.6,
-  "arena_webdev_elo": 1232.6,
+  "agentic_score": 0.222,
+  "arena_coding_elo": 1233.0,
+  "arena_webdev_elo": 1233.0,
   "preference": {
    "arena_webdev": {
-    "rank": 154,
-    "rating": 1232.6,
+    "rank": 157,
+    "rating": 1233.0,
     "source": "arena.ai",
-    "votes": 822
+    "votes": 821
    }
   },
-  "w_swe": 0.61
+  "w_swe": 0.611
  },
  "mistral-large-4": {
-  "agentic_score": 0.376,
-  "arena_coding_elo": 1572.4,
-  "arena_webdev_elo": 1572.4,
+  "agentic_score": 0.375,
+  "arena_coding_elo": 1569.9,
+  "arena_webdev_elo": 1569.9,
   "capability": {
    "terminal_bench": {
     "acc": 27.58,
@@ -3041,23 +3149,23 @@
   },
   "preference": {
    "arena_agent": {
-    "rank": 53,
-    "score": -0.0624,
+    "rank": 62,
+    "score": -0.0869,
     "source": "arena.ai"
    },
    "arena_webdev": {
-    "rank": 52,
-    "rating": 1572.4,
+    "rank": 55,
+    "rating": 1569.9,
     "source": "arena.ai",
-    "votes": 2950
+    "votes": 3727
    }
   },
-  "w_swe": 0.894
+  "w_swe": 0.892
  },
  "mistral-medium-3-5": {
-  "agentic_score": 0.5,
-  "arena_coding_elo": 1263.2,
-  "arena_webdev_elo": 1263.2,
+  "agentic_score": 0.499,
+  "arena_coding_elo": 1262.9,
+  "arena_webdev_elo": 1262.9,
   "capability": {
    "swe_verified": {
     "acc": 66.4,
@@ -3068,23 +3176,23 @@
   },
   "preference": {
    "arena_agent": {
-    "rank": 64,
-    "score": -0.1432,
+    "rank": 73,
+    "score": -0.1617,
     "source": "arena.ai"
    },
    "arena_webdev": {
-    "rank": 146,
-    "rating": 1263.2,
+    "rank": 149,
+    "rating": 1262.9,
     "source": "arena.ai",
-    "votes": 2274
+    "votes": 2262
    }
   },
   "w_swe": 0.832
  },
  "muse-ember": {
-  "agentic_score": 0.41,
-  "arena_coding_elo": 1607.5,
-  "arena_webdev_elo": 1607.5,
+  "agentic_score": 0.401,
+  "arena_coding_elo": 1584.5,
+  "arena_webdev_elo": 1584.5,
   "capability": {
    "terminal_bench": {
     "acc": 30.61,
@@ -3095,32 +3203,32 @@
   },
   "preference": {
    "arena_agent": {
-    "rank": 42,
-    "score": -0.0104,
+    "rank": 40,
+    "score": -0.004,
     "source": "arena.ai"
    },
    "arena_webdev": {
-    "rank": 42,
-    "rating": 1607.5,
+    "rank": 48,
+    "rating": 1584.5,
     "source": "arena.ai",
-    "votes": 1318
+    "votes": 8816
    }
   },
-  "w_swe": 0.923
+  "w_swe": 0.904
  },
  "muse-glimmer": {
-  "agentic_score": 0.422,
-  "arena_coding_elo": 1353.0,
-  "arena_webdev_elo": 1353.0,
+  "agentic_score": 0.421,
+  "arena_coding_elo": 1352.6,
+  "arena_webdev_elo": 1352.6,
   "preference": {
    "arena_webdev": {
-    "rank": 131,
-    "rating": 1353.0,
+    "rank": 134,
+    "rating": 1352.6,
     "source": "arena.ai",
-    "votes": 1622
+    "votes": 1609
    }
   },
-  "w_swe": 0.711
+  "w_swe": 0.71
  },
  "muse-spark": {
   "agentic_score": 0.51,
@@ -3140,8 +3248,8 @@
  },
  "muse-spark-1-1": {
   "agentic_score": 0.586,
-  "arena_coding_elo": 1541.3,
-  "arena_webdev_elo": 1541.3,
+  "arena_coding_elo": 1541.6,
+  "arena_webdev_elo": 1541.6,
   "capability": {
    "scale_seal": {
     "acc": 41.84,
@@ -3156,23 +3264,23 @@
   },
   "preference": {
    "arena_agent": {
-    "rank": 59,
-    "score": -0.0908,
+    "rank": 69,
+    "score": -0.1214,
     "source": "arena.ai"
    },
    "arena_webdev": {
-    "rank": 60,
-    "rating": 1541.3,
+    "rank": 63,
+    "rating": 1541.6,
     "source": "arena.ai",
-    "votes": 7795
+    "votes": 7750
    }
   },
   "w_swe": 0.868
  },
  "muse-spark-1-2": {
   "agentic_score": 0.743,
-  "arena_coding_elo": 1533.0,
-  "arena_webdev_elo": 1533.0,
+  "arena_coding_elo": 1533.4,
+  "arena_webdev_elo": 1533.4,
   "capability": {
    "swe_verified": {
     "acc": 86.6,
@@ -3183,23 +3291,23 @@
   },
   "preference": {
    "arena_agent": {
-    "rank": 58,
-    "score": -0.0876,
+    "rank": 68,
+    "score": -0.1201,
     "source": "arena.ai"
    },
    "arena_webdev": {
-    "rank": 65,
-    "rating": 1533.0,
+    "rank": 68,
+    "rating": 1533.4,
     "source": "arena.ai",
-    "votes": 2112
+    "votes": 2094
    }
   },
   "w_swe": 0.933
  },
  "muse-spark-1-3": {
-  "agentic_score": 0.334,
-  "arena_coding_elo": 1652.3,
-  "arena_webdev_elo": 1652.3,
+  "agentic_score": 0.332,
+  "arena_coding_elo": 1651.2,
+  "arena_webdev_elo": 1651.2,
   "capability": {
    "terminal_bench": {
     "acc": 14.85,
@@ -3210,37 +3318,37 @@
   },
   "preference": {
    "arena_agent": {
-    "rank": 29,
-    "score": 0.0128,
+    "rank": 30,
+    "score": 0.0112,
     "source": "arena.ai"
    },
    "arena_webdev": {
-    "rank": 25,
-    "rating": 1652.3,
+    "rank": 27,
+    "rating": 1651.2,
     "source": "arena.ai",
-    "votes": 13627
+    "votes": 14450
    }
   },
-  "w_swe": 0.96
+  "w_swe": 0.959
  },
  "muse-spark-open": {
-  "agentic_score": 0.712,
-  "arena_coding_elo": 1527.0,
-  "arena_webdev_elo": 1527.0,
+  "agentic_score": 0.703,
+  "arena_coding_elo": 1522.1,
+  "arena_webdev_elo": 1522.1,
   "preference": {
    "arena_webdev": {
-    "rank": 66,
-    "rating": 1527.0,
+    "rank": 70,
+    "rating": 1522.1,
     "source": "arena.ai",
-    "votes": 2038
+    "votes": 2181
    }
   },
-  "w_swe": 0.856
+  "w_swe": 0.852
  },
  "muse-wonder": {
-  "agentic_score": 0.535,
-  "arena_coding_elo": 1645.9,
-  "arena_webdev_elo": 1645.9,
+  "agentic_score": 0.534,
+  "arena_coding_elo": 1644.5,
+  "arena_webdev_elo": 1644.5,
   "capability": {
    "terminal_bench": {
     "acc": 46.97,
@@ -3251,34 +3359,34 @@
   },
   "preference": {
    "arena_agent": {
-    "rank": 33,
-    "score": 0.0036,
+    "rank": 32,
+    "score": 0.0035,
     "source": "arena.ai"
    },
    "arena_webdev": {
-    "rank": 27,
-    "rating": 1645.9,
+    "rank": 28,
+    "rating": 1644.5,
     "source": "arena.ai",
-    "votes": 6833
+    "votes": 7659
    }
   },
-  "w_swe": 0.955
+  "w_swe": 0.954
  },
  "muse-wonder-full": {
-  "agentic_score": 0.842,
+  "agentic_score": 0.871,
   "arena_coding_elo": 1723.5,
   "arena_webdev_elo": 1723.5,
   "preference": {
    "arena_agent": {
     "rank": 16,
-    "score": 0.0804,
+    "score": 0.099,
     "source": "arena.ai"
    },
    "arena_webdev": {
     "rank": 12,
     "rating": 1723.5,
     "source": "arena.ai",
-    "votes": 2049
+    "votes": 2019
    }
   },
   "w_swe": 1.0
@@ -3299,8 +3407,8 @@
   "agentic_score": 0.0,
   "preference": {
    "arena_agent": {
-    "rank": 65,
-    "score": -0.1656,
+    "rank": 75,
+    "score": -0.23,
     "source": "arena.ai"
    }
   },
@@ -3330,23 +3438,23 @@
   "w_swe": 0.764
  },
  "nvidia-nemotron-3-5-super-vl-120b-a12b": {
-  "agentic_score": 0.357,
-  "arena_coding_elo": 1400.0,
-  "arena_webdev_elo": 1400.0,
+  "agentic_score": 0.36,
+  "arena_coding_elo": 1402.2,
+  "arena_webdev_elo": 1402.2,
   "preference": {
    "arena_agent": {
-    "rank": 66,
-    "score": -0.1769,
+    "rank": 74,
+    "score": -0.202,
     "source": "arena.ai"
    },
    "arena_webdev": {
-    "rank": 109,
-    "rating": 1400.0,
+    "rank": 112,
+    "rating": 1402.2,
     "source": "arena.ai",
-    "votes": 6477
+    "votes": 7269
    }
   },
-  "w_swe": 0.75
+  "w_swe": 0.752
  },
  "o1-2024-12-17": {
   "agentic_score": 0.617,
@@ -3526,27 +3634,27 @@
   "arena_webdev_elo": 1360.4,
   "preference": {
    "arena_webdev": {
-    "rank": 126,
+    "rank": 129,
     "rating": 1360.4,
     "source": "arena.ai",
-    "votes": 8195
+    "votes": 8171
    }
   },
   "w_swe": 0.717
  },
  "qwen3-5-27b": {
-  "agentic_score": 0.428,
-  "arena_coding_elo": 1357.1,
-  "arena_webdev_elo": 1357.1,
+  "agentic_score": 0.429,
+  "arena_coding_elo": 1357.4,
+  "arena_webdev_elo": 1357.4,
   "preference": {
    "arena_webdev": {
-    "rank": 130,
-    "rating": 1357.1,
+    "rank": 133,
+    "rating": 1357.4,
     "source": "arena.ai",
-    "votes": 7745
+    "votes": 7712
    }
   },
-  "w_swe": 0.714
+  "w_swe": 0.715
  },
  "qwen3-5-35b-a3b": {
   "agentic_score": 0.256,
@@ -3554,7 +3662,7 @@
   "arena_webdev_elo": 1253.4,
   "preference": {
    "arena_webdev": {
-    "rank": 149,
+    "rank": 152,
     "rating": 1253.4,
     "source": "arena.ai",
     "votes": 1610
@@ -3564,22 +3672,22 @@
  },
  "qwen3-5-397b-a17b": {
   "agentic_score": 0.5,
-  "arena_coding_elo": 1399.9,
-  "arena_webdev_elo": 1399.9,
+  "arena_coding_elo": 1400.2,
+  "arena_webdev_elo": 1400.2,
   "preference": {
    "arena_webdev": {
-    "rank": 110,
-    "rating": 1399.9,
+    "rank": 113,
+    "rating": 1400.2,
     "source": "arena.ai",
-    "votes": 20805
+    "votes": 20707
    }
   },
   "w_swe": 0.75
  },
  "qwen3-5-flash": {
-  "agentic_score": 0.532,
-  "arena_coding_elo": 1243.5,
-  "arena_webdev_elo": 1243.5,
+  "agentic_score": 0.531,
+  "arena_coding_elo": 1243.1,
+  "arena_webdev_elo": 1243.1,
   "capability": {
    "swe_verified": {
     "acc": 64.4,
@@ -3590,10 +3698,10 @@
   },
   "preference": {
    "arena_webdev": {
-    "rank": 150,
-    "rating": 1243.5,
+    "rank": 154,
+    "rating": 1243.1,
     "source": "arena.ai",
-    "votes": 1321
+    "votes": 1322
    }
   },
   "w_swe": 0.822
@@ -3612,8 +3720,8 @@
  },
  "qwen3-6": {
   "agentic_score": 0.702,
-  "arena_coding_elo": 1481.2,
-  "arena_webdev_elo": 1481.2,
+  "arena_coding_elo": 1481.7,
+  "arena_webdev_elo": 1481.7,
   "capability": {
    "swe_verified": {
     "acc": 72.8,
@@ -3624,10 +3732,10 @@
   },
   "preference": {
    "arena_webdev": {
-    "rank": 82,
-    "rating": 1481.2,
+    "rank": 85,
+    "rating": 1481.7,
     "source": "arena.ai",
-    "votes": 2682
+    "votes": 2666
    }
   },
   "w_swe": 0.864
@@ -3646,8 +3754,8 @@
  },
  "qwen3-6-plus": {
   "agentic_score": 0.698,
-  "arena_coding_elo": 1461.9,
-  "arena_webdev_elo": 1461.9,
+  "arena_coding_elo": 1462.1,
+  "arena_webdev_elo": 1462.1,
   "capability": {
    "swe_verified": {
     "acc": 73.4,
@@ -3658,18 +3766,18 @@
   },
   "preference": {
    "arena_webdev": {
-    "rank": 87,
-    "rating": 1461.9,
+    "rank": 90,
+    "rating": 1462.1,
     "source": "arena.ai",
-    "votes": 18217
+    "votes": 18148
    }
   },
   "w_swe": 0.867
  },
  "qwen3-7": {
   "agentic_score": 0.62,
-  "arena_coding_elo": 1515.9,
-  "arena_webdev_elo": 1515.9,
+  "arena_coding_elo": 1515.7,
+  "arena_webdev_elo": 1515.7,
   "capability": {
    "swe_verified": {
     "acc": 68.8,
@@ -3680,34 +3788,34 @@
   },
   "preference": {
    "arena_agent": {
-    "rank": 56,
-    "score": -0.085,
+    "rank": 65,
+    "score": -0.1051,
     "source": "arena.ai"
    },
    "arena_webdev": {
-    "rank": 71,
-    "rating": 1515.9,
+    "rank": 74,
+    "rating": 1515.7,
     "source": "arena.ai",
-    "votes": 8708
+    "votes": 8676
    }
   },
-  "w_swe": 0.847
+  "w_swe": 0.846
  },
  "qwen3-7-plus": {
   "agentic_score": 0.0,
   "preference": {
    "arena_agent": {
-    "rank": 60,
-    "score": -0.0919,
+    "rank": 66,
+    "score": -0.1072,
     "source": "arena.ai"
    }
   },
   "w_swe": 0.5
  },
  "qwen3-8": {
-  "agentic_score": 0.605,
-  "arena_coding_elo": 1672.9,
-  "arena_webdev_elo": 1672.9,
+  "agentic_score": 0.604,
+  "arena_coding_elo": 1670.5,
+  "arena_webdev_elo": 1670.5,
   "capability": {
    "swe_verified": {
     "acc": 85.6,
@@ -3724,23 +3832,23 @@
   },
   "preference": {
    "arena_agent": {
-    "rank": 41,
-    "score": -0.0099,
+    "rank": 44,
+    "score": -0.0122,
     "source": "arena.ai"
    },
    "arena_webdev": {
-    "rank": 20,
-    "rating": 1672.9,
+    "rank": 21,
+    "rating": 1670.5,
     "source": "arena.ai",
-    "votes": 26061
+    "votes": 3334
    }
   },
-  "w_swe": 0.977
+  "w_swe": 0.975
  },
  "qwen3-8-27b": {
   "agentic_score": 0.763,
-  "arena_coding_elo": 1590.3,
-  "arena_webdev_elo": 1590.3,
+  "arena_coding_elo": 1590.1,
+  "arena_webdev_elo": 1590.1,
   "capability": {
    "swe_verified": {
     "acc": 86.0,
@@ -3751,70 +3859,97 @@
   },
   "preference": {
    "arena_agent": {
-    "rank": 51,
-    "score": -0.0553,
+    "rank": 60,
+    "score": -0.0693,
     "source": "arena.ai"
    },
    "arena_webdev": {
-    "rank": 45,
-    "rating": 1590.3,
+    "rank": 46,
+    "rating": 1590.1,
     "source": "arena.ai",
-    "votes": 22378
+    "votes": 23233
    }
   },
   "w_swe": 0.93
  },
  "qwen3-8-flash-next": {
-  "agentic_score": 0.626,
-  "arena_coding_elo": 1625.8,
-  "arena_webdev_elo": 1625.8,
+  "agentic_score": 0.625,
+  "arena_coding_elo": 1625.2,
+  "arena_webdev_elo": 1625.2,
   "preference": {
    "arena_agent": {
-    "rank": 49,
-    "score": -0.0468,
+    "rank": 59,
+    "score": -0.0618,
     "source": "arena.ai"
    },
    "arena_webdev": {
-    "rank": 32,
-    "rating": 1625.8,
+    "rank": 33,
+    "rating": 1625.2,
     "source": "arena.ai",
-    "votes": 12662
+    "votes": 13404
    }
   },
   "w_swe": 0.938
  },
  "qwen3-coder-480b-a35b": {
   "agentic_score": 0.291,
-  "arena_coding_elo": 1274.5,
-  "arena_webdev_elo": 1274.5,
+  "arena_coding_elo": 1274.7,
+  "arena_webdev_elo": 1274.7,
   "preference": {
    "arena_webdev": {
-    "rank": 144,
-    "rating": 1274.5,
+    "rank": 147,
+    "rating": 1274.7,
     "source": "arena.ai",
-    "votes": 12630
+    "votes": 12614
    }
   },
-  "w_swe": 0.645
+  "w_swe": 0.646
  },
  "qwen4": {
-  "agentic_score": 0.83,
-  "arena_coding_elo": 1752.1,
-  "arena_webdev_elo": 1752.1,
+  "agentic_score": 0.583,
+  "arena_coding_elo": 1748.9,
+  "arena_webdev_elo": 1748.9,
+  "capability": {
+   "terminal_bench": {
+    "acc": 45.15,
+    "date": "2026-11-16",
+    "harness": "mini-swe-agent",
+    "source": "terminal-bench"
+   }
+  },
   "preference": {
    "arena_agent": {
-    "rank": 18,
-    "score": 0.073,
+    "rank": 22,
+    "score": 0.0709,
     "source": "arena.ai"
    },
    "arena_webdev": {
     "rank": 9,
-    "rating": 1752.1,
+    "rating": 1748.9,
     "source": "arena.ai",
-    "votes": 1794
+    "votes": 2002
    }
   },
   "w_swe": 1.0
+ },
+ "qwen4-35b-a3b": {
+  "agentic_score": 0.551,
+  "arena_coding_elo": 1563.2,
+  "arena_webdev_elo": 1563.2,
+  "preference": {
+   "arena_agent": {
+    "rank": 46,
+    "score": -0.0135,
+    "source": "arena.ai"
+   },
+   "arena_webdev": {
+    "rank": 56,
+    "rating": 1563.2,
+    "source": "arena.ai",
+    "votes": 1017
+   }
+  },
+  "w_swe": 0.886
  },
  "qwq-32b": {
   "agentic_score": 0.209,
@@ -3839,34 +3974,34 @@
   "w_swe": 0.631
  },
  "seed2-1": {
-  "agentic_score": 0.697,
-  "arena_coding_elo": 1518.0,
-  "arena_webdev_elo": 1518.0,
+  "agentic_score": 0.696,
+  "arena_coding_elo": 1517.6,
+  "arena_webdev_elo": 1517.6,
   "preference": {
    "arena_webdev": {
-    "rank": 70,
-    "rating": 1518.0,
+    "rank": 73,
+    "rating": 1517.6,
     "source": "arena.ai",
-    "votes": 18818
+    "votes": 19339
    }
   },
   "w_swe": 0.848
  },
  "solar-pro-4": {
-  "agentic_score": 0.321,
-  "arena_coding_elo": 1369.3,
-  "arena_webdev_elo": 1369.3,
+  "agentic_score": 0.32,
+  "arena_coding_elo": 1369.1,
+  "arena_webdev_elo": 1369.1,
   "preference": {
    "arena_agent": {
-    "rank": 69,
-    "score": -0.2405,
+    "rank": 78,
+    "score": -0.2784,
     "source": "arena.ai"
    },
    "arena_webdev": {
-    "rank": 124,
-    "rating": 1369.3,
+    "rank": 127,
+    "rating": 1369.1,
     "source": "arena.ai",
-    "votes": 4475
+    "votes": 4440
    }
   },
   "w_swe": 0.724
@@ -3882,70 +4017,70 @@
   "w_swe": 0.66
  },
  "spark-x2-6": {
-  "agentic_score": 0.458,
-  "arena_coding_elo": 1485.1,
-  "arena_webdev_elo": 1485.1,
+  "agentic_score": 0.46,
+  "arena_coding_elo": 1486.6,
+  "arena_webdev_elo": 1486.6,
   "preference": {
    "arena_agent": {
-    "rank": 63,
-    "score": -0.1234,
+    "rank": 72,
+    "score": -0.1576,
     "source": "arena.ai"
    },
    "arena_webdev": {
-    "rank": 80,
-    "rating": 1485.1,
+    "rank": 83,
+    "rating": 1486.6,
     "source": "arena.ai",
-    "votes": 1174
+    "votes": 1168
    }
   },
-  "w_swe": 0.821
+  "w_swe": 0.822
  },
  "step-5": {
-  "agentic_score": 0.56,
-  "arena_coding_elo": 1570.2,
-  "arena_webdev_elo": 1570.2,
+  "agentic_score": 0.561,
+  "arena_coding_elo": 1571.6,
+  "arena_webdev_elo": 1571.6,
   "preference": {
    "arena_agent": {
-    "rank": 50,
-    "score": -0.0515,
+    "rank": 57,
+    "score": -0.0568,
     "source": "arena.ai"
    },
    "arena_webdev": {
-    "rank": 53,
-    "rating": 1570.2,
+    "rank": 54,
+    "rating": 1571.6,
     "source": "arena.ai",
-    "votes": 8315
+    "votes": 8962
    }
   },
-  "w_swe": 0.892
+  "w_swe": 0.893
  },
  "trinity-large": {
-  "agentic_score": 0.228,
-  "arena_coding_elo": 1236.9,
-  "arena_webdev_elo": 1236.9,
+  "agentic_score": 0.229,
+  "arena_coding_elo": 1237.4,
+  "arena_webdev_elo": 1237.4,
   "preference": {
    "arena_webdev": {
-    "rank": 153,
-    "rating": 1236.9,
+    "rank": 156,
+    "rating": 1237.4,
     "source": "arena.ai",
-    "votes": 1346
+    "votes": 1343
    }
   },
-  "w_swe": 0.614
+  "w_swe": 0.615
  },
  "u2-flash": {
-  "agentic_score": 0.849,
-  "arena_coding_elo": 1609.5,
-  "arena_webdev_elo": 1609.5,
+  "agentic_score": 0.843,
+  "arena_coding_elo": 1606.0,
+  "arena_webdev_elo": 1606.0,
   "preference": {
    "arena_webdev": {
-    "rank": 41,
-    "rating": 1609.5,
+    "rank": 44,
+    "rating": 1606.0,
     "source": "arena.ai",
-    "votes": 1493
+    "votes": 1472
    }
   },
-  "w_swe": 0.925
+  "w_swe": 0.922
  },
  "yi-lightning": {
   "agentic_score": 0.129,

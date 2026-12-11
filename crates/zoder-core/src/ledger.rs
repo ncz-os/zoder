@@ -42,6 +42,14 @@ pub struct FinOpsTags {
     /// exact hit count, and the hit count is what a row is re-priced with.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_hit_tokens: Option<u64>,
+    /// The model a gateway reported as having served the call (for Hanzo,
+    /// the `x-hanzo-served` header). A claim by the gateway, not proof.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub served_model_claimed: Option<String>,
+    /// Whether the serving identity above could be verified independently.
+    /// `Some(false)` when the gateway is the only witness (Hanzo).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_identity_verified: Option<bool>,
 }
 
 /// Maximum number of consecutive non-UTF-8 bytes we'll tolerate in a
@@ -2686,6 +2694,8 @@ mod tests {
             task: Some("summarize".into()),
             tier: Some("explicit".into()),
             cache_hit_ratio: Some(0.42),
+            served_model_claimed: None,
+            provider_identity_verified: None,
         };
         led.record(&e).unwrap();
         let loaded = led.entries().unwrap();

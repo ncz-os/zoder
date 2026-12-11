@@ -40,6 +40,7 @@ pub mod enterprise_cost;
 pub mod finops;
 pub mod gate;
 pub mod gate_bundle;
+pub mod hanzo;
 pub mod health_probe;
 pub mod host_cooldown;
 pub use health_probe::{
@@ -71,6 +72,8 @@ pub mod reconcile;
 pub mod report;
 pub mod router;
 pub mod scenarios;
+pub mod scratch;
+pub mod scratch_status;
 pub mod session;
 pub mod sop_graph;
 pub mod subscription_tiers;
