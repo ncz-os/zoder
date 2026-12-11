@@ -44,7 +44,7 @@
 
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
-use std::io;
+use std::io::{self, Read};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -592,48 +592,61 @@ fn read_lease_file(path: &Path) -> Result<ScratchLease> {
     Ok(lease)
 }
 
-/// Check if a pid is alive.
+/// Check whether a pid is alive, distinguishing "confirmed alive" from
+/// "cannot tell".
 ///
-/// A pid that cannot be checked (non-Linux, unreadable `/proc`) is
-/// treated as alive: the failure direction is "keep the directory a
-/// bit longer", never "delete a live run".
+/// On Linux, a process's `/proc/<pid>/stat` file is the authority:
+/// `ENOENT` means the process no longer exists (it exited and was reaped),
+/// while other read failures (including permission failures) remain
+/// ambiguous. Parsing follows `/proc/[pid]/stat`'s `pid (comm) state ...`
+/// layout; because `comm` may contain spaces and parentheses, the state is
+/// the token after the final `)`. A malformed or unreadable file returns
+/// `None`, never a fabricated liveness answer.
 ///
-/// Parsing: `/proc/[pid]/stat` is `pid (comm) state ...` where `comm`
-/// may itself contain spaces AND parentheses, so the only reliable
-/// anchor is the LAST `)` in the line. The state is the first
-/// whitespace-delimited token after that anchor; anything else (no
-/// anchor, no token) means the file is not in the expected shape, and
-/// the pid is treated as alive.
-fn is_pid_alive(pid: u32) -> bool {
+/// On platforms without `/proc`, the function returns `None`. Callers that
+/// must not delete a live run treat both `None` and `true` conservatively.
+#[cfg(target_os = "linux")]
+fn is_pid_alive(pid: u32) -> Option<bool> {
     if pid == 0 {
+        return Some(false);
+    }
+    match fs::read_to_string(format!("/proc/{}/stat", pid)) {
+        Ok(stat) => {
+            let close = stat.rfind(')')?;
+            let mut parts = stat[close + 1..].split_whitespace();
+            let state = parts.next().unwrap_or("");
+            // Z (zombie) and X (dead) hold a pid but execute nothing.
+            Some(!state.is_empty() && state != "Z" && state != "X")
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Some(false),
+        // Permission, I/O and other transient failures do not prove that the
+        // process is gone.
+        Err(_) => None,
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn is_pid_alive(_pid: u32) -> Option<bool> {
+    None
+}
+
+/// Conservative liveness used when deleting a directory would be unsafe:
+/// only a confirmed-dead pid is reaped. Unknown and non-Linux cases are
+/// treated as alive.
+fn is_pid_confirmed_dead(pid: u32) -> bool {
+    is_pid_alive(pid) == Some(false)
+}
+
+/// Whether an existing job-workspace lease may be replaced.
+///
+/// A terminal lease is already available for reuse. A running lease is owned
+/// only when its recorded pid is confirmed dead on this host; unknown or
+/// non-Linux liveness keeps the workspace occupied.
+fn existing_workspace_lease_blocks_creation(lease: &ScratchLease) -> bool {
+    if lease.state != ScratchState::Running {
         return false;
     }
-    #[cfg(target_os = "linux")]
-    {
-        match fs::read_to_string(format!("/proc/{}/stat", pid)) {
-            Ok(stat) => {
-                // Anchor on the LAST ')' — comm may contain spaces and
-                // parens, but the state field always follows the final
-                // closing paren of comm.
-                let Some(close) = stat.rfind(')') else {
-                    return true;
-                };
-                let after = &stat[close + 1..];
-                // Format guarantees a space then the state token.
-                let mut parts = after.split_whitespace();
-                let state = parts.next().unwrap_or("");
-                // Z (zombie) and X (dead) hold a pid but execute nothing.
-                // An empty state means the file was malformed: alive.
-                !state.is_empty() && state != "Z" && state != "X"
-            }
-            Err(_) => true,
-        }
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = pid;
-        true
-    }
+    is_pid_alive(lease.pid) != Some(false)
 }
 
 /// Scratch directory handle with automatic disposal and safety guarantees
@@ -1722,6 +1735,19 @@ impl ScratchManager {
         }
     }
 
+    /// Test wrapper for the cross-filesystem copy helper (used by the
+    /// module tests; production callers go through `sweep_leases_only`).
+    #[cfg(test)]
+    fn copy_dir_recursive_for_tests(src: &Path, dst: &Path) -> Result<()> {
+        Self::copy_dir_recursive(src, dst)
+    }
+
+    /// Test wrapper for the keep inspection (used by the module tests).
+    #[cfg(test)]
+    fn inspect_tree_for_keep_for_tests(&self, path: &Path) -> Option<String> {
+        self.inspect_tree_for_keep(path)
+    }
+
     /// Build a manager from the operator's `[scratch]` config block.
     ///
     /// The root resolves from the config's `root` field (`~` expanded) when
@@ -1839,18 +1865,28 @@ impl ScratchManager {
 
         let cwd = std::env::current_dir().ok()?;
 
-        // The workspace base: the env overrides name the hive workspaces
-        // directory itself (canonicalized below); the fallback is
+        // The workspace base: `HIVE_WORKSPACE_ROOT` (or `ZODER_WORKSPACE_ROOT`)
+        // names the directory that CONTAINS the per-job workspaces, so the
+        // job workspace is `<base>/<job_id>`; the fallback is
         // `<home>/hive-workspaces`, resolved through the shared config-home
         // rules (`ZODER_HOME`/`dirs::home_dir`) so a relocated home is
-        // honoured. An unresolvable home means "no job workspace", not an
-        // error — the caller treats `None` as the standalone default.
+        // honoured. A base that already ends in `hive-workspaces` is used as
+        // given (the two shapes name the same directory); any other base gets
+        // `hive-workspaces` appended. An unresolvable base means "no job
+        // workspace", never an error — the caller treats `None` as the
+        // standalone default.
         let workspace_root = match std::env::var("HIVE_WORKSPACE_ROOT")
             .ok()
             .or_else(|| std::env::var("ZODER_WORKSPACE_ROOT").ok())
             .map(PathBuf::from)
         {
-            Some(base) => base,
+            Some(base) => {
+                if base.file_name().is_some_and(|n| n == "hive-workspaces") {
+                    base
+                } else {
+                    base.join("hive-workspaces")
+                }
+            }
             None => {
                 let home = crate::config::Config::resolve_home()
                     .ok()
@@ -1933,9 +1969,10 @@ impl ScratchManager {
     }
 
     /// Sweep only directories with dead leases (pid gone AND heartbeat
-    /// stale), honoring keep rules per requirement (5): dirty/unpushed trees
-    /// are moved to .keep, clean pushed ones are disposed, uninspectable trees
-    /// are kept, foreign-host leases stay untouched.
+    /// stale), honoring keep rules: dirty/unpushed git trees are moved to
+    /// .keep, clean pushed ones are disposed, trees whose git inspection
+    /// fails are kept, non-git trees have no unpushed work to protect so
+    /// they are disposed, and foreign-host leases stay untouched.
     pub fn sweep_leases_only(&self, dry_run: bool, older_than: Option<u64>) -> Result<SweepReport> {
         let mut report = SweepReport::default();
         if !self.root.exists() {
@@ -1977,7 +2014,7 @@ impl ScratchManager {
                 let is_local = lease.host == local_host;
 
                 let dead = if is_local {
-                    !is_pid_alive(lease.pid) && heartbeat_age > self.stale_after_s
+                    is_pid_confirmed_dead(lease.pid) && heartbeat_age > self.stale_after_s
                 } else {
                     heartbeat_age > self.stale_after_s.saturating_mul(3)
                 };
@@ -1992,20 +2029,57 @@ impl ScratchManager {
                             let keep_dir = self.root.join(".keep");
                             fs::create_dir_all(&keep_dir)?;
 
-                            // Generate unique destination to avoid EEXIST
-                            let mut dest = keep_dir.join(path.file_name().unwrap());
-                            if dest.exists() {
-                                // Append timestamp to make unique
-                                let ts = now_unix();
-                                let name = path.file_name().unwrap().to_string_lossy();
-                                dest = keep_dir.join(format!("{}-{}", name, ts));
+                            // Generate a unique destination to avoid EEXIST:
+                            // probe names until one is free (a single
+                            // timestamp suffix can still collide when two
+                            // keeps land in the same second, and a merge into
+                            // an existing entry would mix two runs' trees).
+                            // The probe is advisory: the authoritative
+                            // uniqueness gate is the rename below, which is
+                            // atomic and fails with EEXIST if another writer
+                            // claimed the name first; on that race we simply
+                            // take the next candidate.
+                            let name = path.file_name().unwrap();
+                            let mut dest = keep_dir.join(name);
+                            let mut suffix = 0u64;
+                            while dest.exists() {
+                                let file_name = name.to_string_lossy();
+                                dest = keep_dir.join(format!("{}-{}", file_name, now + suffix));
+                                suffix += 1;
                             }
 
-                            // Cross-filesystem safe move: try rename, fallback to copy+remove
-                            if fs::rename(&path, &dest).is_err() {
-                                // EXDEV: copy directory tree then remove original
-                                Self::copy_dir_recursive(&path, &dest)?;
-                                ScratchDir::remove_dir_resumable(&path, None)?;
+                            // Cross-filesystem safe move: try rename, fallback
+                            // to copy+remove. Only a cross-device error may
+                            // fall back: any other rename failure is a real
+                            // error and must not silently copy a tree. An
+                            // EEXIST from the atomic rename (the probe raced
+                            // another writer) retries with the next candidate
+                            // instead of merging into the occupied entry.
+                            loop {
+                                match fs::rename(&path, &dest) {
+                                    Ok(()) => break,
+                                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                                        suffix += 1;
+                                        let file_name = name.to_string_lossy();
+                                        dest = keep_dir.join(format!(
+                                            "{}-{}",
+                                            file_name,
+                                            now + suffix
+                                        ));
+                                    }
+                                    Err(e) if Self::is_cross_device_error(&e) => {
+                                        Self::copy_dir_recursive(&path, &dest)?;
+                                        ScratchDir::remove_dir_resumable(&path, None)?;
+                                        break;
+                                    }
+                                    Err(e) => {
+                                        return Err(anyhow!(e).context(format!(
+                                            "failed to move {} into {}",
+                                            path.display(),
+                                            dest.display()
+                                        )));
+                                    }
+                                }
                             }
 
                             // Update lease with kept_unix timestamp
@@ -2022,13 +2096,15 @@ impl ScratchManager {
                         }
                         // Don't count as disposed; it's kept
                     } else {
-                        // Clean and pushed: safe to dispose
+                        // Clean and pushed: safe to dispose. Measure size and
+                        // COUNT in both modes: a dry run must report what it
+                        // WOULD free, not always 0.
+                        let size = Self::dir_size(&path)?;
                         if !dry_run {
-                            let size = Self::dir_size(&path)?;
                             ScratchDir::remove_dir_resumable(&path, None)?;
-                            report.dead_leases_disposed += 1;
-                            report.bytes_freed += size;
                         }
+                        report.dead_leases_disposed += 1;
+                        report.bytes_freed += size;
                     }
                 }
             }
@@ -2037,7 +2113,26 @@ impl ScratchManager {
         Ok(report)
     }
 
+    /// Whether an `io::Error` from `rename` is the cross-device (EXDEV)
+    /// error — the ONLY failure for which the copy+remove fallback is
+    /// correct. Any other rename failure (permissions, missing source, an
+    /// existing destination) is a real error: silently copying the tree
+    /// would hide it and could merge two runs into one `.keep` entry.
+    fn is_cross_device_error(err: &io::Error) -> bool {
+        err.raw_os_error() == Some(libc::EXDEV)
+    }
+
+    /// Wall-clock budget for ONE git inspection command. A hung or
+    /// adversarial repository must not stall the sweeper; exceeding the
+    /// budget is an inspection failure (the tree is kept).
+    const GIT_INSPECT_TIMEOUT_S: u64 = 10;
+
     /// Copy a directory tree recursively (for cross-filesystem moves).
+    ///
+    /// Symlinks are recreated as symlinks (never followed, never skipped):
+    /// a skipped link would silently lose the entry, and a followed link
+    /// could copy an entire tree outside the scratch root. Other special
+    /// files (fifos, sockets, devices) are refused rather than dropped.
     fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
         fs::create_dir_all(dst)?;
         for entry in fs::read_dir(src)? {
@@ -2046,12 +2141,51 @@ impl ScratchManager {
             let src_path = entry.path();
             let dst_path = dst.join(entry.file_name());
 
-            if file_type.is_dir() {
+            if file_type.is_symlink() {
+                let target = fs::read_link(&src_path)
+                    .with_context(|| format!("failed to read symlink {}", src_path.display()))?;
+                // The destination is a fresh `.keep` entry that this move
+                // owns, so a pre-existing entry there is stale. Remove it
+                // (file, symlink, or directory) before creating the link;
+                // any removal failure other than "already gone" is a real
+                // error. The symlink call itself then fails loudly if the
+                // name is still occupied — never silently merged.
+                match fs::symlink_metadata(&dst_path) {
+                    Ok(meta) if meta.is_dir() && !meta.is_symlink() => {
+                        fs::remove_dir_all(&dst_path).with_context(|| {
+                            format!("failed to clear stale directory {}", dst_path.display())
+                        })?;
+                    }
+                    Ok(_) => {
+                        fs::remove_file(&dst_path).with_context(|| {
+                            format!("failed to clear stale entry {}", dst_path.display())
+                        })?;
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => {
+                        return Err(
+                            anyhow!(e).context(format!("failed to stat {}", dst_path.display()))
+                        );
+                    }
+                }
+                std::os::unix::fs::symlink(&target, &dst_path).with_context(|| {
+                    format!(
+                        "failed to recreate symlink {} -> {}",
+                        dst_path.display(),
+                        target.display()
+                    )
+                })?;
+            } else if file_type.is_dir() {
                 Self::copy_dir_recursive(&src_path, &dst_path)?;
             } else if file_type.is_file() {
                 fs::copy(&src_path, &dst_path)?;
+            } else {
+                return Err(anyhow!(
+                    "unsupported file type while copying {}: not a regular file, \
+                     directory or symlink",
+                    src_path.display()
+                ));
             }
-            // Skip symlinks and other special files
         }
         Ok(())
     }
@@ -2083,48 +2217,158 @@ impl ScratchManager {
         // Check if it's a git repository (handle worktrees where .git is a file)
         let git_path = canonical_path.join(".git");
         if !git_path.exists() {
-            return Some("not_git".to_string());
+            // Not a git tree: there is no uncommitted or unpushed work to
+            // protect, so a dead lease's directory is disposable. This
+            // matches `dispose_dead_leases`, which reaps non-git dead trees
+            // without keep inspection. Only a git tree with uncommitted or
+            // unpushed work (or an inspection failure) is kept.
+            return None;
         }
 
-        // Check for uncommitted changes (with timeout to prevent DoS)
-        let status = match std::process::Command::new("git")
-            .arg("-C")
-            .arg(&canonical_path)
-            .arg("status")
-            .arg("--porcelain")
-            .output()
-        {
+        match Self::inspect_git_tree(&canonical_path) {
+            // Clean and pushed: safe to dispose.
+            Ok(None) => None,
+            Ok(Some(reason)) => Some(reason),
+            Err(()) => Some("inspect_failed".to_string()),
+        }
+    }
+
+    /// The git-state verdict for one canonicalized work tree: `Ok(None)`
+    /// means clean and pushed, `Ok(Some(reason))` names what must be kept,
+    /// and `Err(())` means the inspection could not complete (git missing,
+    /// a non-zero exit, or a timeout) — the caller keeps the tree.
+    fn inspect_git_tree(path: &Path) -> std::result::Result<Option<String>, ()> {
+        // Check for uncommitted changes. Every git inspection runs under a
+        // wall-clock timeout so a hung or adversarial repository cannot
+        // stall the sweeper: a timeout is an inspection failure, and the
+        // safe direction is to keep the tree.
+        let status = match Self::run_git_with_timeout(path, &["status", "--porcelain"]) {
             Ok(out) if out.status.success() => out,
-            Ok(_) => return Some("inspect_failed".to_string()),
-            Err(_) => return Some("inspect_failed".to_string()),
+            _ => return Err(()),
         };
 
         if !status.stdout.is_empty() {
-            return Some("uncommitted".to_string());
+            return Ok(Some("uncommitted".to_string()));
         }
 
-        // Check for commits not on any remote
-        let unpushed = match std::process::Command::new("git")
-            .arg("-C")
-            .arg(&canonical_path)
-            .arg("log")
-            .arg("--branches")
-            .arg("--not")
-            .arg("--remotes")
-            .arg("--oneline")
-            .output()
-        {
+        // Check for commits not on any remote. `--branches` alone misses a
+        // DETACHED HEAD: a dead workspace checked out on a detached commit
+        // with unpushed work would report empty and be disposed. The
+        // unpushed set is therefore the union of (a) commits reachable from
+        // any local branch or tag but no remote, and (b) the detached HEAD
+        // itself when it is not contained in any remote ref.
+        let unpushed = match Self::run_git_with_timeout(
+            path,
+            &[
+                "log",
+                "--branches",
+                "--tags",
+                "--not",
+                "--remotes",
+                "--oneline",
+            ],
+        ) {
             Ok(out) if out.status.success() => out,
-            Ok(_) => return Some("inspect_failed".to_string()),
-            Err(_) => return Some("inspect_failed".to_string()),
+            _ => return Err(()),
         };
 
         if !unpushed.stdout.is_empty() {
-            return Some("unpushed".to_string());
+            return Ok(Some("unpushed".to_string()));
         }
 
-        // Clean and pushed: safe to dispose
-        None
+        // Detached HEAD: does the checked-out commit exist on a remote?
+        let head_on_remote = match Self::run_git_with_timeout(
+            path,
+            &["branch", "--remotes", "--contains", "HEAD"],
+        ) {
+            Ok(out) if out.status.success() => !out.stdout.is_empty(),
+            _ => return Err(()),
+        };
+        if !head_on_remote {
+            return Ok(Some("unpushed".to_string()));
+        }
+
+        // Clean and pushed.
+        Ok(None)
+    }
+
+    /// Run `git -C <path> <args>` with a wall-clock timeout.
+    ///
+    /// The command's pipes are drained on watchdog threads so a large or
+    /// slow output cannot fill the pipe buffer and wedge the child; the
+    /// deadline bounds the WHOLE command. A spawn failure, a timeout, or a
+    /// `try_wait` failure is an `Err`; the caller treats every `Err` as an
+    /// inspection failure (keep the tree). EVERY exit path kills and reaps
+    /// the child and joins the reader threads, so no process or thread is
+    /// left behind on any error.
+    fn run_git_with_timeout(path: &Path, args: &[&str]) -> io::Result<std::process::Output> {
+        let mut child = Command::new("git")
+            .arg("-C")
+            .arg(path)
+            .args(args)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()?;
+
+        let mut stdout = child.stdout.take().expect("stdout was piped above");
+        let mut stderr = child.stderr.take().expect("stderr was piped above");
+        let stdout_thread = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = stdout.read_to_end(&mut buf);
+            buf
+        });
+        let stderr_thread = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = stderr.read_to_end(&mut buf);
+            buf
+        });
+
+        // One outcome for the whole command: the child's exit status, or a
+        // timeout / wait failure. `finish` always reaps the child and joins
+        // the readers below, so every path is leak-free.
+        enum Outcome {
+            Status(std::process::ExitStatus),
+            Failed(io::Error),
+        }
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(Self::GIT_INSPECT_TIMEOUT_S);
+        let outcome = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break Outcome::Status(status),
+                Ok(None) => {
+                    if std::time::Instant::now() >= deadline {
+                        break Outcome::Failed(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "git inspection timed out",
+                        ));
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                Err(e) => break Outcome::Failed(e),
+            }
+        };
+
+        // Reap the child on EVERY path (a timed-out or wait-failed child is
+        // killed; an exited child is already reaped by `try_wait`, and the
+        // extra `wait` is a no-op then), then join the readers: the pipes
+        // close when the child dies, so the joins finish promptly.
+        let _ = child.kill();
+        let _ = child.wait();
+        let stdout = stdout_thread
+            .join()
+            .map_err(|_| io::Error::other("git stdout reader thread panicked"))?;
+        let stderr = stderr_thread
+            .join()
+            .map_err(|_| io::Error::other("git stderr reader thread panicked"))?;
+
+        match outcome {
+            Outcome::Status(status) => Ok(std::process::Output {
+                status,
+                stdout,
+                stderr,
+            }),
+            Outcome::Failed(e) => Err(e),
+        }
     }
 
     /// Finish incomplete trash deletions.
@@ -2234,8 +2478,9 @@ impl ScratchManager {
                 let is_local = lease.host == local_host;
 
                 let dead = if is_local {
-                    // Local lease: the pid check is meaningful.
-                    !is_pid_alive(lease.pid) && heartbeat_age > self.stale_after_s
+                    // Local lease: reap only when this host's /proc confirms
+                    // that the pid is gone. Unknown liveness is conservative.
+                    is_pid_confirmed_dead(lease.pid) && heartbeat_age > self.stale_after_s
                 } else {
                     // Foreign lease: never judge by this host's /proc. Only
                     // a heartbeat stale far beyond the window (3x) marks it
@@ -2424,9 +2669,11 @@ fn size_recursive(path: &Path, depth: u32) -> Result<u64> {
 /// the job lives.
 pub struct JobWorkspaceLease {
     path: PathBuf,
-    /// Shared stop flag for the heartbeat thread. Set by `finalize` and by
-    /// `Drop`; the thread exits on the next tick boundary after it flips.
-    stop: Arc<AtomicBool>,
+    /// Shared heartbeat stop/exited signal (the same condvar machinery
+    /// [`ScratchDir`] uses): `finalize` and `Drop` request the stop and the
+    /// thread wakes at once instead of finishing a 30 s sleep slice, so no
+    /// settle ever blocks on a full interval.
+    signal: Arc<HeartbeatSignal>,
     heartbeat: Option<std::thread::JoinHandle<()>>,
     /// Set once `finalize` has written the terminal state, so `Drop` never
     /// overwrites a terminal state with a `failed` one.
@@ -2434,59 +2681,100 @@ pub struct JobWorkspaceLease {
 }
 
 impl JobWorkspaceLease {
+    /// The heartbeat tick period. Tests construct leases through
+    /// [`JobWorkspaceLease::create_with_heartbeat`] with a short interval.
+    const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
+
     /// Write the initial lease (`state: running`) at the job workspace
     /// root and start the heartbeat thread. Returns `None` when another
-    /// process owns the workspace (pid alive) or the write fails.
+    /// process owns the workspace (a running lease whose pid is not
+    /// confirmed dead) or the write fails.
     ///
-    /// If a stale lease exists (pid dead), it is replaced to allow workspace reuse.
+    /// A stale lease (pid confirmed dead on this host) or a terminal lease
+    /// (`done`/`failed`/`kept`) is replaced so the workspace can be reused;
+    /// an UNKNOWN liveness never replaces a running lease — deleting a live
+    /// run's marker would let a second process start into the same workspace.
     ///
     /// Best-effort by contract: the caller never fails a run over this,
     /// but a None return means no lease exists to recognize.
     pub fn create(job_id: &str, workspace: &Path) -> Option<Self> {
+        Self::create_with_heartbeat(job_id, workspace, Self::HEARTBEAT_INTERVAL)
+    }
+
+    /// [`JobWorkspaceLease::create`] with an explicit heartbeat interval.
+    /// Production always uses [`JobWorkspaceLease::HEARTBEAT_INTERVAL`];
+    /// tests use a short one so the heartbeat tick is observable.
+    fn create_with_heartbeat(
+        job_id: &str,
+        workspace: &Path,
+        heartbeat_interval: Duration,
+    ) -> Option<Self> {
         let path = workspace.join(".zoder-scratch.json");
         let pid = std::process::id();
         let host = ScratchDir::local_hostname();
+        let lock_path = lock_path_for(&path);
 
-        // Check for existing lease: if pid is alive, refuse to take over.
-        // A missing or unreadable lease is not ownership: proceed.
-        let existing = read_lease_file(&path).ok();
-        if let Some(existing) = existing {
-            if existing.pid != pid && is_pid_alive(existing.pid) {
-                // Another process owns this workspace
-                return None;
+        // The whole check-and-write runs under the lease's flock, exactly
+        // like every other writer (the heartbeat thread, `finalize`, and a
+        // reaper): a concurrent startup cannot pass the ownership check and
+        // then have its lease clobbered by another writer's. The closure
+        // returns `Ok(true)` for a successful write and `Ok(false)` for a
+        // refused takeover; a lock or write FAILURE is `Err`, which the
+        // best-effort contract also turns into `None`.
+        let created = with_lease_lock(&lock_path, || -> Result<bool> {
+            // Check for an existing lease under the lock: a running lease
+            // whose pid is not CONFIRMED dead keeps its owner; a missing,
+            // unreadable, terminal, or dead-pid lease does not.
+            if let Some(existing) = read_lease_file(&path).ok().as_ref() {
+                if existing_workspace_lease_blocks_creation(existing) {
+                    return Ok(false);
+                }
             }
-            // Stale lease (pid dead) or our own lease: proceed to overwrite
+
+            let lease = ScratchLease {
+                version: 1,
+                pid,
+                host: host.clone(),
+                start_unix: now_unix(),
+                heartbeat_unix: now_unix(),
+                kept_unix: None,
+                job_id: Some(job_id.to_string()),
+                repo: None,
+                branch: None,
+                purpose: "job-workspace".to_string(),
+                state: ScratchState::Running,
+                cap_bytes: 0,
+            };
+
+            // Write lease atomically (temp + rename in same directory)
+            // while the lock is held.
+            write_lease_locked(&path, &lease)?;
+            Ok(true)
+        })
+        .ok()
+        .unwrap_or(false);
+        if !created {
+            return None;
         }
 
-        let lease = ScratchLease {
-            version: 1,
-            pid,
-            host: host.clone(),
-            start_unix: now_unix(),
-            heartbeat_unix: now_unix(),
-            kept_unix: None,
-            job_id: Some(job_id.to_string()),
-            repo: None,
-            branch: None,
-            purpose: "job-workspace".to_string(),
-            state: ScratchState::Running,
-            cap_bytes: 0,
-        };
-
-        // Write lease atomically (temp + rename in same directory). Best
-        // effort: a failed write means no lease exists to recognize, so
-        // `None` (never an error — the caller never fails a run over this).
-        write_lease_file(&path, &lease).ok()?;
-        let stop = Arc::new(AtomicBool::new(false));
-        let finalized = Arc::new(AtomicBool::new(false));
+        let signal = HeartbeatSignal::new();
         let heartbeat = std::thread::Builder::new()
             .name("zoder-job-lease-heartbeat".to_string())
             .spawn({
                 let path = path.clone();
-                let stop = Arc::clone(&stop);
+                let signal = Arc::clone(&signal);
                 let pid = std::process::id();
-                let host = lease.host.clone();
-                move || Self::heartbeat_loop(path, stop, pid, host)
+                let host = host.clone();
+                move || {
+                    HeartbeatCtx {
+                        lease_path: path,
+                        pid,
+                        host,
+                        interval: heartbeat_interval,
+                        signal,
+                    }
+                    .run()
+                }
             });
 
         // If thread spawn fails, clean up the lease file we just wrote
@@ -2501,51 +2789,37 @@ impl JobWorkspaceLease {
 
         Some(Self {
             path,
-            stop,
+            signal,
             heartbeat: Some(heartbeat),
-            finalized,
+            finalized: Arc::new(AtomicBool::new(false)),
         })
     }
 
-    /// The heartbeat thread: refresh `heartbeat_unix` of the job lease
-    /// while this process lives, and only while the on-disk lease is
-    /// still this process's (pid + host) and still `Running`.
-    ///
-    /// Uses file locking to prevent race with finalize/reaper writes.
-    fn heartbeat_loop(path: PathBuf, stop: Arc<AtomicBool>, pid: u32, host: String) {
-        let lock_path = lock_path_for(&path);
-
-        while !stop.load(Ordering::Relaxed) {
-            // Sleep first, then check stop flag again
-            std::thread::sleep(Duration::from_secs(30));
-            if stop.load(Ordering::Relaxed) {
-                break;
-            }
-
-            // Use file lock to prevent race with finalize or other reapers
-            let result = with_lease_lock(&lock_path, || {
-                let Ok(content) = fs::read_to_string(&path) else {
-                    return Ok(());
-                };
-                let Ok(mut lease) = serde_json::from_str::<ScratchLease>(&content) else {
-                    return Ok(());
-                };
-
-                // Only update if still this process's lease and still Running
-                if lease.pid != pid || lease.host != host || lease.state != ScratchState::Running {
-                    return Ok(());
-                }
-
-                lease.heartbeat_unix = now_unix();
-                write_lease_file(&path, &lease)?;
-                Ok(())
-            });
-
-            // If lock acquisition failed, skip this iteration (best effort)
-            if result.is_err() {
-                continue;
-            }
+    /// Stop the heartbeat thread and wait for it to finish. The thread is
+    /// woken immediately through the condvar, so this never blocks on a
+    /// full heartbeat interval.
+    fn stop_heartbeat(&mut self) {
+        self.signal.request_stop();
+        if let Some(handle) = self.heartbeat.take() {
+            let _ = handle.join();
         }
+    }
+
+    /// The heartbeat thread ticks are driven by [`HeartbeatCtx::run`] (the
+    /// same implementation the per-run [`ScratchDir`] heartbeat uses): it
+    /// waits on the condvar for at most one interval, wakes at once on a
+    /// stop request, and refreshes `heartbeat_unix` under the lease's flock
+    /// only while the on-disk lease is still this process's (pid + host)
+    /// and still `Running`.
+    #[cfg(test)]
+    fn heartbeat_interval_for_tests() -> Duration {
+        Duration::from_millis(20)
+    }
+
+    /// Construct a lease for tests with the short heartbeat interval.
+    #[cfg(test)]
+    fn create_for_tests(job_id: &str, workspace: &Path) -> Option<Self> {
+        Self::create_with_heartbeat(job_id, workspace, Self::heartbeat_interval_for_tests())
     }
 
     /// Update the lease to a terminal state (`done` or `failed`) and stop
@@ -2554,10 +2828,10 @@ impl JobWorkspaceLease {
     /// sidecar so a reaper can read why the job ended without parsing
     /// the lease.
     pub fn finalize(&mut self, outcome: ScratchOutcome, reason: &str) {
-        self.stop.store(true, Ordering::SeqCst);
-        if let Some(handle) = self.heartbeat.take() {
-            let _ = handle.join();
-        }
+        // Stop and join the heartbeat thread FIRST, so the terminal write
+        // below cannot race a heartbeat tick. The condvar wake makes this
+        // immediate instead of waiting out a 30 s sleep slice.
+        self.stop_heartbeat();
 
         // Use file lock to prevent race with heartbeat or other reapers
         let lock_path = lock_path_for(&self.path);
@@ -2607,16 +2881,20 @@ impl JobWorkspaceLease {
 
 impl Drop for JobWorkspaceLease {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
-        if let Some(handle) = self.heartbeat.take() {
-            let _ = handle.join();
-        }
         // A handle that goes away without `finalize` is an abnormal end:
         // record it as `failed` so a reaper never sees a `running` lease
-        // whose process is gone.
+        // whose process is gone. `finalize` stops the heartbeat thread
+        // first (immediate condvar wake, never a 30 s sleep slice); calling
+        // it unconditionally is safe because a second `finalize` finds the
+        // terminal state on disk and skips the write, and `stop_heartbeat`
+        // is idempotent (`Option::take` makes the join a no-op).
         if !self.finalized.load(Ordering::SeqCst) {
             self.finalize(ScratchOutcome::Failure, "drop guard");
         }
+        // Ensure the heartbeat thread is stopped and joined on EVERY path,
+        // including the already-finalized one (where `finalize` did it but
+        // a future caller might not have). Both operations are idempotent.
+        self.stop_heartbeat();
     }
 }
 
@@ -3825,18 +4103,29 @@ mod tests {
     // Hive job workspace scratch root
     // ------------------------------------------------------------------
 
+    /// Serialize every test that mutates the process-global cwd or the
+    /// hive workspace env vars: `std::env::set_current_dir` and
+    /// `EnvGuard::set` are process-wide, and two such tests running in
+    /// parallel would race each other's setup.
+    fn cwd_and_hive_env_lock() -> &'static std::sync::Mutex<()> {
+        static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+        LOCK.get_or_init(|| std::sync::Mutex::new(()))
+    }
+
     #[test]
     fn test_hive_job_scratch_root_detects_job_workspace() {
         // When HIVE_JOB_ID is set and cwd is under <base>/hive-workspaces/<id>,
-        // the scratch root defaults to <workspace>/.scratch. The base comes
-        // from HIVE_WORKSPACE_ROOT (the hive workspaces directory itself).
+        // the scratch root defaults to <workspace>/.scratch. HIVE_WORKSPACE_ROOT
+        // names the directory that CONTAINS the job workspaces (a base such
+        // as `<parent>` gets `hive-workspaces` appended); a base that already
+        // ends in `hive-workspaces` is used as given.
+        let _guard = cwd_and_hive_env_lock().lock().unwrap();
         let mut env = EnvGuard::new();
         let Some(temp_dir) = test_root(&mut env) else {
             eprintln!("scratch test skipped: no non-tmpfs temp root available");
             return;
         };
         let job_id = "test-job-123";
-        // The base is a directory that itself contains `hive-workspaces`.
         let base = temp_dir.path().join("bases");
         let workspace = base.join("hive-workspaces").join(job_id);
         fs::create_dir_all(&workspace).unwrap();
@@ -3850,6 +4139,15 @@ mod tests {
         let root = ScratchManager::hive_job_scratch_root();
         assert_eq!(root, Some(workspace.join(".scratch")));
 
+        // A base that already ends in `hive-workspaces` names the same
+        // directory and must be honoured unchanged.
+        env.set(
+            "HIVE_WORKSPACE_ROOT",
+            workspace.parent().unwrap().to_string_lossy().to_string(),
+        );
+        let root = ScratchManager::hive_job_scratch_root();
+        assert_eq!(root, Some(workspace.join(".scratch")));
+
         // Restore cwd.
         if let Some(prev) = prev_cwd {
             std::env::set_current_dir(prev).ok();
@@ -3860,6 +4158,7 @@ mod tests {
     fn test_hive_job_scratch_root_returns_none_outside_workspace() {
         // A standalone run (no HIVE_JOB_ID) or a cwd outside the workspace
         // gets None.
+        let _guard = cwd_and_hive_env_lock().lock().unwrap();
         let mut env = EnvGuard::new();
         let Some(temp_dir) = test_root(&mut env) else {
             eprintln!("scratch test skipped: no non-tmpfs temp root available");
@@ -3873,6 +4172,10 @@ mod tests {
         // cwd is NOT under <base>/hive-workspaces/job-456.
         std::env::set_current_dir(temp_dir.path()).ok();
 
+        // The setup is valid: the job workspace exists, so a None here can
+        // only come from the cwd being outside it (never from a missing
+        // directory the assertion would otherwise pass vacuously).
+        assert!(base.join("hive-workspaces").join("job-456").is_dir());
         assert_eq!(ScratchManager::hive_job_scratch_root(), None);
 
         if let Some(prev) = prev_cwd {
@@ -3892,7 +4195,8 @@ mod tests {
         let workspace = temp_dir.path().to_path_buf();
         let job_id = "lease-test";
 
-        let mut lease = JobWorkspaceLease::create(job_id, &workspace).expect("lease created");
+        let mut lease =
+            JobWorkspaceLease::create_for_tests(job_id, &workspace).expect("lease created");
         let path = lease.path().to_path_buf();
         assert!(path.exists());
 
@@ -3900,6 +4204,15 @@ mod tests {
         assert_eq!(initial.state, ScratchState::Running);
         assert_eq!(initial.job_id, Some(job_id.to_string()));
         assert_eq!(initial.purpose, "job-workspace");
+
+        // The heartbeat thread keeps the lease fresh: with the short test
+        // interval, `heartbeat_unix` must advance while the handle lives.
+        let first_beat = initial.heartbeat_unix;
+        let advanced = wait_for("a heartbeat advance", || {
+            let now = lease_at(&workspace);
+            (now.heartbeat_unix > first_beat).then_some(now.heartbeat_unix)
+        });
+        assert!(advanced > first_beat);
 
         // Finalize as success.
         lease.finalize(ScratchOutcome::Success, "tests passed");
@@ -3924,11 +4237,303 @@ mod tests {
         let workspace = temp_dir.path().to_path_buf();
 
         {
-            let _lease = JobWorkspaceLease::create("drop-test", &workspace).unwrap();
+            let _lease = JobWorkspaceLease::create_for_tests("drop-test", &workspace).unwrap();
             // Drop here without calling finalize.
         }
 
         let lease = lease_at(&workspace);
         assert_eq!(lease.state, ScratchState::Failed);
+    }
+
+    #[test]
+    fn test_job_workspace_lease_finalize_wakes_the_heartbeat_immediately() {
+        // Regression: the heartbeat thread used to sleep a full 30 s before
+        // checking its stop flag, so every finalize/drop blocked the caller
+        // for up to 30 s. With the condvar signal the stop wakes the thread
+        // at once: finalize must return in a small fraction of the interval.
+        let mut env = EnvGuard::new();
+        let Some(temp_dir) = test_root(&mut env) else {
+            eprintln!("scratch test skipped: no non-tmpfs temp root available");
+            return;
+        };
+        let workspace = temp_dir.path().to_path_buf();
+        let mut lease =
+            JobWorkspaceLease::create_for_tests("wake-test", &workspace).expect("lease created");
+
+        // The production interval is 30 s; the wake must not wait any part
+        // of it. Allow generous scheduling slack but far less than the
+        // interval itself.
+        let start = std::time::Instant::now();
+        lease.finalize(ScratchOutcome::Success, "wake check");
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "finalize blocked for {elapsed:?}; the heartbeat thread must wake \
+             immediately instead of finishing a 30 s sleep slice"
+        );
+        assert_eq!(lease_at(&workspace).state, ScratchState::Done);
+    }
+
+    #[test]
+    fn test_job_workspace_lease_replaces_terminal_but_not_live_running() {
+        // A terminal lease (`done`) is available for reuse; a RUNNING lease
+        // whose pid is this live process keeps its owner; a RUNNING lease
+        // whose pid is confirmed dead is replaced.
+        let mut env = EnvGuard::new();
+        let Some(temp_dir) = test_root(&mut env) else {
+            eprintln!("scratch test skipped: no non-tmpfs temp root available");
+            return;
+        };
+        let lease_path = temp_dir.path().join(".zoder-scratch.json");
+        let live_pid = std::process::id();
+        let host = ScratchDir::local_hostname();
+
+        let write_lease = |state: ScratchState, pid: u32| {
+            let lease = ScratchLease {
+                version: 1,
+                pid,
+                host: host.clone(),
+                start_unix: now_unix(),
+                heartbeat_unix: now_unix(),
+                kept_unix: None,
+                job_id: Some("old-job".to_string()),
+                repo: None,
+                branch: None,
+                purpose: "job-workspace".to_string(),
+                state,
+                cap_bytes: 0,
+            };
+            write_lease_file(&lease_path, &lease).unwrap();
+        };
+
+        // A terminal lease does not block a new run.
+        write_lease(ScratchState::Done, 0x7FFF_FFFE);
+        let lease = JobWorkspaceLease::create_for_tests("new-job", temp_dir.path())
+            .expect("a terminal lease must not block reuse");
+        let current = lease_at(temp_dir.path());
+        assert_eq!(current.state, ScratchState::Running);
+        assert_eq!(current.job_id, Some("new-job".to_string()));
+        assert_eq!(current.pid, live_pid);
+        drop(lease);
+        // The drop guard finalized the handle; reset for the next case.
+        let _ = fs::remove_file(&lease_path);
+
+        // A RUNNING lease owned by THIS live process keeps its owner: a
+        // second startup into the same workspace must be refused.
+        write_lease(ScratchState::Running, live_pid);
+        assert!(
+            JobWorkspaceLease::create_for_tests("other-job", temp_dir.path()).is_none(),
+            "a live running lease must refuse takeover"
+        );
+        let _ = fs::remove_file(&lease_path);
+
+        // A RUNNING lease whose pid is confirmed dead is replaced.
+        write_lease(ScratchState::Running, u32::MAX);
+        assert!(
+            !is_pid_alive(u32::MAX).unwrap_or(true),
+            "pid {} must be confirmed dead for this test",
+            u32::MAX
+        );
+        let lease = JobWorkspaceLease::create_for_tests("reused-job", temp_dir.path())
+            .expect("a dead-pid running lease must be replaceable");
+        let current = lease_at(temp_dir.path());
+        assert_eq!(current.state, ScratchState::Running);
+        assert_eq!(current.job_id, Some("reused-job".to_string()));
+        drop(lease);
+    }
+
+    #[test]
+    fn test_sweep_leases_only_dry_run_reports_what_it_would_free() {
+        // Regression: the disposed count and bytes were only accumulated
+        // under `if !dry_run`, so `--leases-only --dry-run` always reported
+        // 0/0. A dry run must report the same totals it would act on.
+        let mut env = EnvGuard::new();
+        let Some(temp_dir) = test_root(&mut env) else {
+            eprintln!("scratch test skipped: no non-tmpfs temp root available");
+            return;
+        };
+        let root = temp_dir.path().to_path_buf();
+        let run = root.join("dead-run");
+        fs::create_dir_all(&run).unwrap();
+        fs::write(run.join("payload"), vec![7u8; 4096]).unwrap();
+
+        // A lease whose pid is confirmed dead (pid 0 — the same dead-pid
+        // sentinel the local-reap test uses) and whose heartbeat is
+        // ancient: the tree is clean and has no remote, so the keep
+        // inspection disposes it.
+        let lease = ScratchLease {
+            version: 1,
+            pid: 0,
+            host: ScratchDir::local_hostname(),
+            start_unix: now_unix().saturating_sub(7200),
+            heartbeat_unix: now_unix().saturating_sub(7200),
+            kept_unix: None,
+            job_id: None,
+            repo: None,
+            branch: None,
+            purpose: "dead-run".to_string(),
+            state: ScratchState::Running,
+            cap_bytes: 0,
+        };
+        write_lease_file(&run.join(".zoder-scratch.json"), &lease).unwrap();
+
+        let manager = ScratchManager::with_full_config(root.clone(), 24, 600, 30);
+
+        // The fixture must be recognised as a dead local lease, and the
+        // keep inspection must classify it as disposable (a non-git tree
+        // has no uncommitted/unpushed work to protect).
+        let parsed = read_lease_file(&run.join(".zoder-scratch.json")).unwrap();
+        assert_eq!(parsed.host, ScratchDir::local_hostname());
+        assert!(is_pid_confirmed_dead(parsed.pid));
+        assert_eq!(
+            manager.inspect_tree_for_keep_for_tests(&run),
+            None,
+            "a non-git dead tree must be classified disposable"
+        );
+
+        // Dry run: nothing is removed, but the report counts the lease and
+        // the payload size.
+        let dry = manager.sweep_leases_only(true, None).unwrap();
+        assert_eq!(
+            dry.dead_leases_disposed, 1,
+            "dry run must count the dead lease"
+        );
+        assert!(
+            dry.bytes_freed >= 4096,
+            "dry run must report the payload size"
+        );
+        assert!(run.exists(), "a dry run must not remove anything");
+
+        // Real run: the directory is gone and the report matches.
+        let real = manager.sweep_leases_only(false, None).unwrap();
+        assert_eq!(real.dead_leases_disposed, 1);
+        assert!(real.bytes_freed >= 4096);
+        assert!(!run.exists(), "the dead run must have been disposed");
+    }
+
+    #[test]
+    fn test_copy_dir_recursive_preserves_symlinks_and_refuses_special_files() {
+        // Regression: the cross-filesystem copy silently skipped symlinks
+        // (losing the entry) and merged into an existing destination.
+        let mut env = EnvGuard::new();
+        let Some(temp_dir) = test_root(&mut env) else {
+            eprintln!("scratch test skipped: no non-tmpfs temp root available");
+            return;
+        };
+        let src = temp_dir.path().join("src");
+        let dst = temp_dir.path().join("dst");
+        fs::create_dir_all(src.join("nested")).unwrap();
+        fs::write(src.join("file.txt"), b"payload").unwrap();
+        fs::write(src.join("nested").join("inner.txt"), b"inner").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("file.txt", src.join("link.txt")).unwrap();
+
+        ScratchManager::copy_dir_recursive_for_tests(&src, &dst).unwrap();
+
+        assert_eq!(fs::read(dst.join("file.txt")).unwrap(), b"payload");
+        assert_eq!(
+            fs::read(dst.join("nested").join("inner.txt")).unwrap(),
+            b"inner"
+        );
+        #[cfg(unix)]
+        {
+            let target = fs::symlink_metadata(dst.join("link.txt"))
+                .expect("the symlink must be recreated, not skipped")
+                .file_type();
+            assert!(
+                target.is_symlink(),
+                "the copy must preserve the symlink itself"
+            );
+            assert_eq!(
+                std::fs::read_link(dst.join("link.txt")).unwrap(),
+                std::fs::read_link(src.join("link.txt")).unwrap()
+            );
+        }
+
+        // A special file (fifo) is refused, not silently dropped.
+        #[cfg(unix)]
+        {
+            let fifo_src = temp_dir.path().join("fifo-src");
+            let fifo_dst = temp_dir.path().join("fifo-dst");
+            fs::create_dir_all(&fifo_src).unwrap();
+            let fifo = fifo_src.join("pipe");
+            let c_path = std::ffi::CString::new(fifo.to_string_lossy().as_bytes()).unwrap();
+            let rc = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
+            assert_eq!(rc, 0, "mkfifo must create the test fifo");
+            let err =
+                ScratchManager::copy_dir_recursive_for_tests(&fifo_src, &fifo_dst).unwrap_err();
+            assert!(
+                format!("{err}").contains("unsupported file type"),
+                "unexpected error: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_inspect_tree_for_keep_detects_detached_head_unpushed_commits() {
+        // Regression: `git log --branches --not --remotes` ignores a
+        // detached HEAD, so a dead workspace checked out on an unpushed
+        // detached commit looked "clean and pushed" and was disposed.
+        let mut env = EnvGuard::new();
+        let Some(temp_dir) = test_root(&mut env) else {
+            eprintln!("scratch test skipped: no non-tmpfs temp root available");
+            return;
+        };
+        let root = temp_dir.path().to_path_buf();
+        let work = root.join("dead-work");
+        fs::create_dir_all(&work).unwrap();
+
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&work)
+                .args(args)
+                .output()
+                .expect("git must run");
+            assert!(
+                out.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+
+        git(&["init", "-b", "main", "."]);
+        git(&["config", "user.email", "test@example.com"]);
+        git(&["config", "user.name", "test"]);
+        fs::write(work.join("seed.txt"), b"seed").unwrap();
+        git(&["add", "seed.txt"]);
+        git(&["commit", "-m", "seed"]);
+
+        // A local remote holding the seed commit: the branch is pushed.
+        let remote = root.join("remote.git");
+        let remote_arg = remote.to_string_lossy().to_string();
+        git(&["init", "--bare", "-b", "main", &remote_arg]);
+        git(&["remote", "add", "origin", &remote_arg]);
+        git(&["push", "-u", "origin", "main"]);
+
+        // An UNPUSHED commit, then detach onto it. No branch points at it
+        // and no remote contains it.
+        fs::write(work.join("extra.txt"), b"unpushed").unwrap();
+        git(&["add", "extra.txt"]);
+        git(&["commit", "-m", "unpushed work"]);
+        git(&["checkout", "--detach", "HEAD"]);
+
+        let manager = ScratchManager::with_full_config(root.clone(), 24, 600, 30);
+        let reason = manager.inspect_tree_for_keep_for_tests(&work);
+        assert_eq!(
+            reason.as_deref(),
+            Some("unpushed"),
+            "a detached HEAD with unpushed commits must be kept, not disposed"
+        );
+
+        // Once the commit is pushed to the remote, the same tree is safe.
+        // (A detached HEAD must be pushed as an explicit refspec; bare
+        // `HEAD` is refused as "not a ref".)
+        git(&["push", "origin", "HEAD:refs/heads/main"]);
+        assert_eq!(
+            manager.inspect_tree_for_keep_for_tests(&work),
+            None,
+            "a pushed detached HEAD with a clean tree is safe to dispose"
+        );
     }
 }

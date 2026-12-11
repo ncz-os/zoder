@@ -404,20 +404,17 @@ fn render_status(root: &Path, json: bool, out: &mut String) -> Result<()> {
     // failure falls back to whatever was on disk rather than erroring the
     // read-only status command.
     //
-    // The lock is held for the ENTIRE read-refresh-(save) cycle, never
-    // dropped before the refresh: the lock is what makes the read-modify-
-    // write atomic against a concurrent reap command. The lock is taken
-    // non-blocking (`try_lock`): a status read must never queue behind a
-    // running command (up to the 15-minute reap wait).
-    //
-    // Two cases, both safe:
-    // - A reap command HOLDS the lock (`reap_lock.is_some()`): the status
-    //   is recomputed in memory and reported, but NOT persisted, so the
-    //   command's recorded id (written to the same file) can never be
-    //   overwritten by this read.
-    // - The lock is FREE: the whole read-refresh-save cycle runs under the
-    //   lock, so no other writer can interleave, and the refreshed stats
-    //   are persisted.
+    // The lock is taken non-blocking (`try_lock_reap_command`): a status
+    // read must never queue behind a running command (up to the 15-minute
+    // reap wait). Two cases, both safe:
+    // - The lock is FREE (`reap_lock.is_some()`): THIS read holds it for
+    //   the entire read-refresh-save cycle, so no reap command can write
+    //   between the read and the save, and the refreshed stats are
+    //   persisted (`update`).
+    // - A reap command HOLDS the lock (`reap_lock.is_none()`): the status
+    //   is recomputed in memory and reported, but NOT persisted (`refresh`),
+    //   so the command's recorded id (written to the same file) can never
+    //   be overwritten by this read.
     let reap_lock = zoder_core::scratch_status::try_lock_reap_command(root)?;
     let mut status = if root.join(".status.json").exists() {
         ScratchStatus::load(root)?
@@ -425,8 +422,8 @@ fn render_status(root: &Path, json: bool, out: &mut String) -> Result<()> {
         ScratchStatus::new(root)?
     };
     // `update` recomputes and saves; `refresh` recomputes in memory only.
-    // A command holding the lock gets the in-memory path (no save); a free
-    // lock gets the persisting path, all under the lock.
+    // A FREE lock (held by this read) gets the persisting path; a lock held
+    // by a running command gets the in-memory path (no save).
     let refreshed = if reap_lock.is_some() {
         status.update(root)
     } else {
@@ -435,8 +432,8 @@ fn render_status(root: &Path, json: bool, out: &mut String) -> Result<()> {
     if let Err(e) = refreshed {
         eprintln!("warning: failed to refresh scratch status: {}", e);
     }
-    // The lock guard is dropped HERE, after the refresh/save cycle, so the
-    // lock is held across the whole read-modify-write.
+    // The lock guard is dropped HERE, after the refresh/save cycle, so a
+    // persisting read holds the lock across the whole read-modify-write.
     drop(reap_lock);
 
     if json {
