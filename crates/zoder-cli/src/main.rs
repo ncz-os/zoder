@@ -744,26 +744,37 @@ struct Cli {
     /// JSON diagnostic line to stderr and the watchdog ledger, then exits 71.
     /// Unset (and `0`) keeps the watchdog disabled. Fleet workers should set
     /// `ZODER_MAX_RUNTIME_S=6900` for a 7,200-second job budget.
+    ///
+    /// The environment variable is read ONLY on the `review`/`loop` dispatch,
+    /// through the tolerant `runtime_watchdog::config_from_sources`; it is
+    /// deliberately NOT a clap `env` default, because clap validates env
+    /// values on EVERY invocation: a stray `ZODER_MAX_RUNTIME_S=7h` in a fleet
+    /// worker image would then fail `zoder models`, `zoder status` and every
+    /// other command with a parse error, instead of ignoring the typo on the
+    /// one budget that reads it.
     #[arg(
         long = "max-runtime-s",
         global = true,
         value_name = "SECS",
-        env = "ZODER_MAX_RUNTIME_S",
         value_parser = clap::value_parser!(u64)
     )]
     max_runtime_s: Option<u64>,
     /// Job-level idle watchdog for `loop` and `review`, in seconds.
     ///
-    /// Activity means provider I/O, a tool call/result, or a file write observed
-    /// by the command. If none occurs within this window, zoder writes the same
-    /// structured diagnostic as `--max-runtime-s` and exits 71. Unset (and `0`)
-    /// keeps this watchdog disabled. A fleet value such as `ZODER_MAX_IDLE_S=600` is
-    /// recommended together with a positive runtime budget.
+    /// Activity means provider I/O, a tool call/result, a file write, or a
+    /// phase/session transition observed by the command. If none occurs within
+    /// this window, zoder writes the same structured diagnostic as
+    /// `--max-runtime-s` and exits 71. Unset (and `0`) keeps this watchdog
+    /// disabled. A fleet value such as `ZODER_MAX_IDLE_S=600` is recommended
+    /// together with a positive runtime budget.
+    ///
+    /// Like `--max-runtime-s`, the environment variable is read only by the
+    /// tolerant `review`/`loop` dispatch path and is deliberately NOT a clap
+    /// `env` default (a malformed value must not break every zoder command).
     #[arg(
         long = "max-idle-s",
         global = true,
         value_name = "SECS",
-        env = "ZODER_MAX_IDLE_S",
         value_parser = clap::value_parser!(u64)
     )]
     max_idle_s: Option<u64>,

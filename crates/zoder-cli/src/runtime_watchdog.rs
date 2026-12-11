@@ -407,6 +407,25 @@ impl Shared {
             .clone()
     }
 
+    /// Drop the reap scope's plan from the slot after the command finished
+    /// normally. `ReapPlan` has no `Drop` (a plan cloned into a signal task can
+    /// outlive the scope, so a `Drop` would double-clean or race that clone),
+    /// which makes the normal-exit path the only place the per-run scratch
+    /// directory can be reclaimed. Non-recursive cleanup: it can only remove an
+    /// already-empty directory, never agent output. Called from
+    /// [`finish_ok_path`], so a command that errored or exited via a signal
+    /// leaves the scratch alone.
+    pub fn cleanup_reap_scratch_on_normal_exit(&self) {
+        let mut guard = self
+            .reap_plan
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(plan) = guard.as_mut() {
+            plan.cleanup_owned_roots();
+        }
+        *guard = None;
+    }
+
     /// Record provider I/O, a tool call, or a file write. This resets only the
     /// idle clock. It never signals cancellation.
     pub fn notify_activity(&self) {
@@ -415,6 +434,35 @@ impl Shared {
         self.last_activity_wall_ms
             .store(Utc::now().timestamp_millis(), Ordering::Relaxed);
         self.activity_count.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Record that a phase boundary or a session transition happened. This is
+    /// progress, so it also resets the idle clock: a phase change (review,
+    /// check, next iteration) is the run visibly doing something, and the idle
+    /// watchdog must not read it as silence.
+    pub fn note_phase(&self, phase: impl Into<String>, iteration: usize) {
+        self.set_phase(phase, iteration);
+        self.notify_activity();
+    }
+
+    /// Record a session id and its state, and treat the transition as
+    /// progress: a session that started, settled or was cancelled is a visible
+    /// phase of the run, so the idle clock resets with it.
+    pub fn note_session(&self, id: &str, session_state: &str) {
+        let id = id.to_string();
+        let session_state = session_state.to_string();
+        self.update_state(|state| {
+            if let Some(slot) = state
+                .session_states
+                .iter_mut()
+                .find(|(existing, _)| *existing == id)
+            {
+                slot.1 = session_state;
+            } else {
+                state.session_states.push((id, session_state));
+            }
+        });
+        self.notify_activity();
     }
 
     /// Milliseconds since the watchdog started, from the monotonic clock.
@@ -439,22 +487,6 @@ impl Shared {
         self.update_state(|state| {
             state.phase = phase.into();
             state.iteration = iteration;
-        });
-    }
-
-    pub fn note_session(&self, id: &str, session_state: &str) {
-        let id = id.to_string();
-        let session_state = session_state.to_string();
-        self.update_state(|state| {
-            if let Some(slot) = state
-                .session_states
-                .iter_mut()
-                .find(|(existing, _)| *existing == id)
-            {
-                slot.1 = session_state;
-            } else {
-                state.session_states.push((id, session_state));
-            }
         });
     }
 
@@ -614,9 +646,24 @@ impl RuntimeWatchdog {
                         return;
                     }
                 }
-            })
-            .ok();
-        TimerHandle { control, join }
+            });
+        match join {
+            Ok(join) => TimerHandle {
+                control,
+                join: Some(join),
+            },
+            Err(error) => {
+                // A thread that could not be spawned means the budgets will
+                // never fire: the command runs unbounded, which is the exact
+                // failure the watchdog exists to prevent. Say so instead of
+                // dropping the failure silently.
+                eprintln!(
+                    "[zoder] watchdog timer thread could not be spawned ({error}); \
+                     runtime/idle budgets are NOT enforced for this run"
+                );
+                TimerHandle { control, join: None }
+            }
+        }
     }
 
     /// Request cancellation after a signal has already been dumped. This is
@@ -877,8 +924,18 @@ where
 /// claimed the process exit. Pure so it can be unit-tested without exiting the
 /// test process: `Some(code)` means "do not return to `main`; hand off and exit
 /// with `code`", `None` means "return the value normally".
+///
+/// Either side's code wins: the watchdog's claim (`decided`) and the reaper
+/// handler's published code (`reaper_code`) are read together, and whichever
+/// published a code decides the exit. When both are present the reaper's code
+/// is preferred (it mirrors what the reaper's own handler is exiting with).
+/// The `decided = None, reaper_code = Some(143)` arm is the reachable race the
+/// function's caller documents: a small run with no sessions reaps in
+/// microseconds and the command task can hold the only executor thread, so the
+/// reaper - not the watchdog - is the one that decided 143. Dropping that code
+/// would let the process exit 0 while the reaper's handler is still unwinding.
 fn ok_path_exit_decision(decided: Option<i32>, reaper_code: Option<i32>) -> Option<i32> {
-    decided.map(|code| reaper_code.unwrap_or(code))
+    reaper_code.or(decided)
 }
 
 /// The `Ok` path of [`run_command_or_exit_with_reap`].
@@ -905,6 +962,15 @@ async fn finish_ok_path<T>(
         let _ = crate::reaper::wait_for_signal_teardown(SIGNAL_HANDOFF_TIMEOUT).await;
         std::process::exit(code);
     }
+    // Normal exit: nothing claimed the process exit, so the reap scope's
+    // per-run scratch directory is no longer needed. ReapPlan has no Drop
+    // (a plan cloned into a signal task can outlive the scope, and a Drop
+    // would double-clean or race that clone), so reclaim it here explicitly:
+    // `cleanup_owned_roots` is non-recursive and can only ever remove an
+    // already-empty directory, never agent output. Without this the scratch
+    // directory leaks on EVERY successful run — the loop/review bodies never
+    // reach `ReapGuard::finish` because the watchdog opened the plan directly.
+    watchdog.cleanup_reap_scratch_on_normal_exit();
     restore_current(previous);
     // The command finished normally, so no diagnostic is owed any more: a
     // SIGTERM that lands after this must not wait for a dump that never comes.
@@ -970,7 +1036,16 @@ fn install_signal_handlers() {
                     }
                 } => {
                     if let Some(watchdog) = watchdog {
-                        handle_sigterm(&watchdog).await;
+                        match handle_sigterm(&watchdog).await {
+                            // The handler claimed the exit and is exiting the
+                            // process: stop the loop so no further signal is
+                            // handled after the exit was decided.
+                            Some(_) => break,
+                            // An expiry already claimed the exit and owns the
+                            // process exit: stand down and stop. This task
+                            // must never reach `process::exit` again.
+                            None => break,
+                        }
                     }
                 }
             }
@@ -987,15 +1062,29 @@ fn install_signal_handlers() {
 /// would duplicate that work and race the handler's `exit`. The wait is a
 /// deterministic hand-off on the reaper's completion signal, not a fixed
 /// sleep: the bounded timeout only covers a reaper that never signals.
-async fn handle_sigterm(watchdog: &RuntimeWatchdog) {
+///
+/// Returns `Some(code)` when this task owns the process exit (the caller
+/// exits with it), or `None` when the first decision belongs to a path that
+/// already claimed the exit (an expiry): this task stands down and must never
+/// call `process::exit`, or it would contradict the first-decision invariant
+/// and could cut the winner's diagnostic or teardown off mid-write.
+async fn handle_sigterm(watchdog: &RuntimeWatchdog) -> Option<i32> {
     let code = handle_sigterm_bounded(watchdog, SIGNAL_HANDOFF_TIMEOUT).await;
-    std::process::exit(code);
+    if let Some(code) = code {
+        std::process::exit(code);
+    }
+    None
 }
 
 /// The body of [`handle_sigterm`] with the hand-off wait as a parameter, so a
 /// test can drive it against a reaper that never signals without waiting the
 /// production timeout.
-async fn handle_sigterm_bounded(watchdog: &RuntimeWatchdog, handoff: Duration) -> i32 {
+///
+/// Returns the code this task should exit with, or `None` when it must stand
+/// down entirely: a runtime/idle expiry already claimed the exit, so the first
+/// decision owns the dump, the ledger append and the teardown, and this task
+/// must neither overwrite the code nor cut that work short.
+async fn handle_sigterm_bounded(watchdog: &RuntimeWatchdog, handoff: Duration) -> Option<i32> {
     // If a runtime/idle expiry already claimed the exit, it owns the dump and
     // the process exit. Stand down WITHOUT publishing dump-done: an expiry's
     // dump is a stderr line first and then a bounded ledger append, and the
@@ -1004,7 +1093,7 @@ async fn handle_sigterm_bounded(watchdog: &RuntimeWatchdog, handoff: Duration) -
     // itself once `try_expire` has finished; the reaper's own bound covers a
     // timer that never does.
     if !watchdog.claim_exit(SIGTERM_EXIT_CODE) {
-        return SIGTERM_EXIT_CODE;
+        return None;
     }
     // Mark the dump in flight BEFORE writing it, so the reaper's handler (which
     // may clean up and check the flag before this dump lands) knows to wait.
@@ -1021,18 +1110,19 @@ async fn handle_sigterm_bounded(watchdog: &RuntimeWatchdog, handoff: Duration) -
     if reaper_exited {
         // The reaper publishes its code and exits; mirror it on the paths where
         // it is still unwinding so a lost race cannot pick a different code.
-        return crate::reaper::signal_exit_code().unwrap_or(SIGTERM_EXIT_CODE);
+        return Some(crate::reaper::signal_exit_code().unwrap_or(SIGTERM_EXIT_CODE));
     }
-    SIGTERM_EXIT_CODE
+    Some(SIGTERM_EXIT_CODE)
 }
 
 /// Test entry point: run the SIGTERM handler body with a short hand-off wait
-/// and return the code it would exit with, instead of exiting the test process.
+/// and return the code it would exit with (or `None` when it stands down),
+/// instead of exiting the test process.
 #[cfg(test)]
 pub(crate) async fn handle_sigterm_bounded_for_test(
     watchdog: &RuntimeWatchdog,
     handoff: Duration,
-) -> i32 {
+) -> Option<i32> {
     handle_sigterm_bounded(watchdog, handoff).await
 }
 
@@ -1168,6 +1258,80 @@ mod tests {
         // The reaper's published code is preferred when present.
         assert_eq!(ok_path_exit_decision(Some(143), Some(143)), Some(143));
         assert_eq!(ok_path_exit_decision(Some(71), Some(143)), Some(143));
+        // The reachable race the doc comment names: the reaper (not the
+        // watchdog) decided 143, so the `Ok` path must still exit 143 instead
+        // of returning 0.
+        assert_eq!(ok_path_exit_decision(None, Some(143)), Some(143));
+    }
+
+    #[test]
+    fn phase_and_session_transitions_reset_the_idle_clock() {
+        // The idle watchdog must not read a phase change or a session
+        // transition as silence: both are visible progress, and with a fleet
+        // idle window of 600 s a healthy review or a long check command has
+        // phases that produce no agent events at all.
+        let watchdog = RuntimeWatchdog::new(WatchdogConfig::default(), "test");
+        assert_eq!(
+            watchdog.last_activity_ms.load(Ordering::Relaxed),
+            0,
+            "a fresh watchdog has no activity recorded"
+        );
+        assert_eq!(
+            watchdog.activity_count.load(Ordering::Relaxed),
+            0,
+            "a fresh watchdog has recorded no activity"
+        );
+        // `monotonic_ms()` can legitimately read 0 immediately after
+        // construction, so the reset is observed via the activity counter and
+        // the wall-clock stamp, not the monotonic value alone.
+        watchdog.note_phase("review", 0);
+        assert_eq!(
+            watchdog.activity_count.load(Ordering::Relaxed),
+            1,
+            "a phase transition is recorded as activity"
+        );
+        let phase_wall = watchdog.last_activity_wall_ms.load(Ordering::Relaxed);
+        assert!(phase_wall > 0, "a phase stamps the wall clock");
+        assert_eq!(watchdog.snapshot().phase, "review");
+        assert_eq!(watchdog.snapshot().iteration, 0);
+
+        std::thread::sleep(Duration::from_millis(5));
+        watchdog.note_session("session-1", "running");
+        assert_eq!(
+            watchdog.activity_count.load(Ordering::Relaxed),
+            2,
+            "a session transition is recorded as activity"
+        );
+        assert!(
+            watchdog.last_activity_wall_ms.load(Ordering::Relaxed) >= phase_wall,
+            "a session transition stamps the wall clock forward"
+        );
+        assert!(
+            watchdog.monotonic_ms() > 0,
+            "elapsed monotonic time advanced with the activity"
+        );
+        assert_eq!(
+            watchdog.snapshot().session_states,
+            vec![("session-1".to_string(), "running".to_string())]
+        );
+
+        // The idle decision reads the monotonic clock: after a reset, a fresh
+        // watchdog with a short idle budget must NOT be expired, while the
+        // same budget without any activity would fire.
+        let idle = Arc::new(RuntimeWatchdog::new(
+            WatchdogConfig::new(None, Some(Duration::from_millis(30))),
+            "test",
+        ));
+        assert!(
+            !idle.idle_expired(),
+            "a fresh watchdog is not idle yet (activity recorded at start)"
+        );
+        idle.note_phase("review", 0);
+        std::thread::sleep(Duration::from_millis(40));
+        assert!(
+            idle.idle_expired(),
+            "with no activity after the reset the idle budget elapses"
+        );
     }
 
     #[tokio::test]

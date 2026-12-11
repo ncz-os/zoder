@@ -6611,7 +6611,7 @@ pub(crate) async fn cmd_review(
         } else {
             "review"
         });
-        watchdog.set_phase("review", 0);
+        watchdog.note_phase("review", 0);
     }
     let (label, diff) = build_diff(&cwd, scope, base.as_deref())?;
     let label = empty_branch_label(&cwd, scope, base.as_deref(), &label, &diff);
@@ -8775,7 +8775,16 @@ pub(crate) async fn no_progress_watchdog_with_tool_state_and_limit<F: std::futur
             tokio::select! {
                 result = &mut future => return Ok(result),
                 _ = tokio::time::sleep(remaining) => return Err(()),
-                _ = activity.notified() => { last_activity = tokio::time::Instant::now(); }
+                _ = activity.notified() => {
+                    last_activity = tokio::time::Instant::now();
+                    // Provider/tool activity is progress for the run as a
+                    // whole too: refresh the process-wide runtime/idle
+                    // watchdog's clock so a reviewer or check phase that
+                    // produces no agent events is not read as idle.
+                    if let Some(watchdog) = crate::runtime_watchdog::current_watchdog() {
+                        watchdog.notify_activity();
+                    }
+                }
             }
         }
     }
@@ -11162,17 +11171,20 @@ impl RunHeartbeat {
         }
     }
 
-    /// Record the phase the loop is in. Cheap: no I/O.
+    /// Record the phase the loop is in. Cheap: no I/O. The phase transition is
+    /// also recorded as watchdog activity: the runtime/idle idle clock must not
+    /// read a phase boundary (review, check, the next iteration) as silence.
     pub(crate) fn set_phase(&mut self, phase: &str, iteration: usize) {
         self.phase = phase.to_string();
         self.iteration = iteration;
         if let Some(watchdog) = crate::runtime_watchdog::current_watchdog() {
-            watchdog.set_phase(phase, iteration);
+            watchdog.note_phase(phase, iteration);
         }
     }
 
     /// Record a session id and its state. Re-recording an id updates it in
-    /// place, so `run.json` never lists a session twice.
+    /// place, so `run.json` never lists a session twice. A session transition
+    /// is progress, so it also resets the watchdog's idle clock.
     pub(crate) fn note_session(&mut self, id: &str, state: &str) {
         if let Some(slot) = self.session_states.iter_mut().find(|(sid, _)| sid == id) {
             slot.1 = state.to_string();
@@ -11629,7 +11641,7 @@ async fn cmd_loop_run(
     }
     if let Some(watchdog) = crate::runtime_watchdog::current_watchdog() {
         watchdog.note_task("loop");
-        watchdog.set_phase(LOOP_PHASE_STARTING, 0);
+        watchdog.note_phase(LOOP_PHASE_STARTING, 0);
     }
     // Final `run.json` and ticker shutdown are guaranteed on EVERY exit path
     // from here on, including the `?`/`bail!` ones inside the iteration body.
@@ -12258,6 +12270,14 @@ pick a faster model with `-m` for the loop. Preserving partial edits and continu
                         .unwrap_or_else(|e| e.into_inner())
                         .set_phase(LOOP_PHASE_CHECK, i);
                     let t0 = std::time::Instant::now();
+                    // The check is a subprocess that can run for tens of
+                    // minutes with no agent events: its own phase transition
+                    // (above, via `note_phase`) and the activity observed
+                    // around it keep the idle watchdog from reading a long but
+                    // healthy `--check` as silence.
+                    if let Some(watchdog) = crate::runtime_watchdog::current_watchdog() {
+                        watchdog.notify_activity();
+                    }
                     let (ok, tail) = run_check_watched(
                         cwd,
                         c,
@@ -12266,6 +12286,9 @@ pick a faster model with `-m` for the loop. Preserving partial edits and continu
                         &exec_safety_policy,
                     )
                     .await;
+                    if let Some(watchdog) = crate::runtime_watchdog::current_watchdog() {
+                        watchdog.notify_activity();
+                    }
                     if !ok && tail.contains("killed after ") && tail.contains("(loop timeout)") {
                         check_timed_out = true;
                         if !cli.quiet {

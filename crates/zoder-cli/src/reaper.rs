@@ -795,8 +795,10 @@ impl ReapPlan {
 
     /// Best-effort cleanup of the per-run scratch directory. Non-recursive, so
     /// this can never delete agent output: if anything is in there the call
-    /// simply fails and the directory stays.
-    fn cleanup_owned_roots(&self) {
+    /// simply fails and the directory stays. Called on the normal exit path
+    /// ([`RuntimeWatchdog::finish_ok_path`]) and after every watchdog/signal
+    /// reap; a `ReapPlan` has no `Drop`, so this is the only cleanup point.
+    pub(crate) fn cleanup_owned_roots(&self) {
         for dir in &self.owned_roots {
             let _ = std::fs::remove_dir(dir);
         }
@@ -3387,7 +3389,14 @@ mod tests {
     /// Clear the watchdog hand-off state. The module below (the fault harness,
     /// a sibling of this one) holds these states for its own tests, so they are
     /// reset for every reaper test rather than only in the watchdog tests.
-    fn reset_watchdog_dump_state() {
+    ///
+    /// Async, and drained on the CALLER's runtime: building a fresh runtime
+    /// here and `block_on`-ing the drain panicked with "Cannot start a runtime
+    /// from within a runtime" whenever the caller was itself a `#[tokio::test]`
+    /// (which every call site is). `notified()` with a zero timeout polls for
+    /// the permit once and drops it, so a stale `notify_one` permit from a
+    /// previous test cannot release the next test's wait.
+    async fn reset_watchdog_dump_state() {
         WATCHDOG_DUMP_DONE_FLAG.store(false, Ordering::Release);
         WATCHDOG_DUMP_PENDING.store(false, Ordering::Release);
         WATCHDOG_ENABLED.store(false, Ordering::Release);
@@ -3396,14 +3405,7 @@ mod tests {
         // return on that stale permit even if its dumper never notifies, so
         // drain it: `notified()` with a zero timeout polls for the permit once
         // and drops it.
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("poll runtime");
-        runtime.block_on(async {
-            let _ = tokio::time::timeout(Duration::from_millis(0), WATCHDOG_DUMP_DONE.notified())
-                .await;
-        });
+        let _ = tokio::time::timeout(Duration::from_millis(0), WATCHDOG_DUMP_DONE.notified()).await;
     }
 
     #[test]
@@ -7094,7 +7096,7 @@ mod tests {
             assert_eq!(signal_exit_code(), Some(143));
         }
 
-        reset_watchdog_dump_state();
+        reset_watchdog_dump_state().await;
         // The reaper-side wait must return once the watchdog announces its
         // dump. Without the notify the wait would block to its timeout, so the
         // elapsed check proves the notify path is wired.
@@ -7128,7 +7130,7 @@ mod tests {
         let _slot = reap_test_lock();
 
         // Ordering A: the watchdog dumps BEFORE the reaper waits.
-        reset_watchdog_dump_state();
+        reset_watchdog_dump_state().await;
         notify_watchdog_dumped();
         let started = std::time::Instant::now();
         wait_for_watchdog_dump(Duration::from_secs(5)).await;
@@ -7141,7 +7143,7 @@ mod tests {
         // Ordering B: the reaper waits FIRST, then the watchdog dumps. The
         // reset drains Ordering A's permit, so only a real notify can release
         // this wait.
-        reset_watchdog_dump_state();
+        reset_watchdog_dump_state().await;
         assert!(
             !WATCHDOG_DUMP_DONE_FLAG.load(Ordering::Acquire),
             "the reset cleared the done flag"
@@ -7194,7 +7196,7 @@ mod tests {
     #[allow(clippy::await_holding_lock)]
     async fn no_watchdog_pending_means_no_dump_wait() {
         let _slot = reap_test_lock();
-        reset_watchdog_dump_state();
+        reset_watchdog_dump_state().await;
         assert!(
             !watchdog_dump_pending(),
             "no watchdog dump is in flight by default"
@@ -7244,7 +7246,7 @@ mod tests {
 
         // A runtime/idle expiry claimed the exit first and has already
         // published dump-done from the timer thread.
-        reset_watchdog_dump_state();
+        reset_watchdog_dump_state().await;
         note_watchdog_installed();
         let expired = build_watchdog();
         assert!(expired.claim_exit(WATCHDOG_EXIT_CODE));
@@ -7258,7 +7260,18 @@ mod tests {
         )
         .await
         .expect("a settled dump must not make the handler hang");
-        assert_eq!(exit, SIGTERM_EXIT_CODE);
+        // The expiry owns the first decision: the handler must stand down
+        // instead of exiting 143 over the claimed 71 and cutting the expiry's
+        // ledger append short.
+        assert_eq!(
+            exit, None,
+            "an expiry that claimed the exit makes the SIGTERM handler stand down"
+        );
+        assert_eq!(
+            expired.decided_exit_code(),
+            Some(WATCHDOG_EXIT_CODE),
+            "the expiry's claim is never overwritten"
+        );
         let started = std::time::Instant::now();
         wait_for_watchdog_dump(Duration::from_secs(5)).await;
         assert!(
@@ -7269,7 +7282,7 @@ mod tests {
 
         // A SIGTERM claimed the exit first: the handler writes its dump and
         // publishes dump-done itself.
-        reset_watchdog_dump_state();
+        reset_watchdog_dump_state().await;
         note_watchdog_installed();
         let signalled = build_watchdog();
         let exit = tokio::time::timeout(
@@ -7281,7 +7294,7 @@ mod tests {
         )
         .await
         .expect("the hand-off timeout bounds the handler");
-        assert_eq!(exit, SIGTERM_EXIT_CODE);
+        assert_eq!(exit, Some(SIGTERM_EXIT_CODE));
         assert!(
             WATCHDOG_DUMP_DONE_FLAG.load(Ordering::Acquire),
             "the handler must publish dump-done after writing its own dump"
@@ -7330,7 +7343,7 @@ mod tests {
     #[allow(clippy::await_holding_lock)]
     async fn reaper_waits_for_a_dump_when_an_enabled_watchdog_is_installed() {
         let _slot = reap_test_lock();
-        reset_watchdog_dump_state();
+        reset_watchdog_dump_state().await;
         assert!(
             !watchdog_dump_owed(),
             "no watchdog is installed, so no dump is owed"
@@ -7372,7 +7385,7 @@ mod tests {
 
         // After the announce nothing is owed; a normal finish clears it too.
         assert!(!watchdog_dump_owed());
-        reset_watchdog_dump_state();
+        reset_watchdog_dump_state().await;
         note_watchdog_installed();
         assert!(watchdog_dump_owed());
         clear_watchdog_dump_owed();
