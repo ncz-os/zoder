@@ -2069,11 +2069,13 @@ impl ScratchManager {
                                 });
                                 // The destination must not exist before the
                                 // rename: an occupied name means a collision
-                                // (ENOTEMPTY for a non-empty directory, or a
-                                // silent overwrite for an empty one), so take
-                                // the next candidate. This check is advisory;
-                                // the rename below is still the gate, and an
-                                // ENOTEMPTY race simply advances the suffix.
+                                // (ENOTEMPTY for a non-empty directory, EEXIST
+                                // on platforms that refuse directory
+                                // overwrites, or a silent overwrite for an
+                                // empty one), so take the next candidate.
+                                // This check is advisory; the rename below is
+                                // still the gate, and a raced collision
+                                // simply advances the suffix.
                                 if dest.symlink_metadata().is_ok() {
                                     if suffix >= MAX_KEEP_COLLISIONS {
                                         return Err(anyhow!(
@@ -2087,12 +2089,15 @@ impl ScratchManager {
                                 match fs::rename(&path, &dest) {
                                     Ok(()) => break 'keep_move dest,
                                     Err(e)
-                                        if e.raw_os_error() == Some(libc::ENOTEMPTY)
+                                        if (e.raw_os_error() == Some(libc::ENOTEMPTY)
+                                            || e.raw_os_error() == Some(libc::EEXIST))
                                             && suffix < MAX_KEEP_COLLISIONS =>
                                     {
-                                        // Raced with another writer: the
-                                        // candidate filled in between the
-                                        // check and the rename. Advance.
+                                        // Raced with another writer (or a
+                                        // platform reports a directory
+                                        // collision as EEXIST): the candidate
+                                        // is occupied. Advance to the next
+                                        // name instead of erroring or merging.
                                         suffix += 1;
                                         continue;
                                     }
