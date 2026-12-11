@@ -28,6 +28,7 @@ mod review_context;
 mod review_diff;
 mod review_filter;
 mod reviewer_pool;
+mod runtime_watchdog;
 mod scratch_cli;
 mod sop;
 mod telemetry;
@@ -735,6 +736,48 @@ struct Cli {
         value_parser = clap::value_parser!(u64).range(1..)
     )]
     request_timeout: Option<u64>,
+    /// Job-level wall-clock watchdog for `loop` and `review`, in seconds.
+    ///
+    /// Unlike `--loop-timeout` (one author/check/review phase) or
+    /// `--deadline` (the loop's cooperative whole-run deadline), this watchdog
+    /// bounds the entire process. When it expires, zoder writes one structured
+    /// JSON diagnostic line to stderr and the watchdog ledger, then exits 71.
+    /// Unset (and `0`) keeps the watchdog disabled. Fleet workers should set
+    /// `ZODER_MAX_RUNTIME_S=6900` for a 7,200-second job budget.
+    ///
+    /// The environment variable is read ONLY on the `review`/`loop` dispatch,
+    /// through the tolerant `runtime_watchdog::config_from_sources`; it is
+    /// deliberately NOT a clap `env` default, because clap validates env
+    /// values on EVERY invocation: a stray `ZODER_MAX_RUNTIME_S=7h` in a fleet
+    /// worker image would then fail `zoder models`, `zoder status` and every
+    /// other command with a parse error, instead of ignoring the typo on the
+    /// one budget that reads it.
+    #[arg(
+        long = "max-runtime-s",
+        global = true,
+        value_name = "SECS",
+        value_parser = clap::value_parser!(u64)
+    )]
+    max_runtime_s: Option<u64>,
+    /// Job-level idle watchdog for `loop` and `review`, in seconds.
+    ///
+    /// Activity means provider I/O, a tool call/result, a file write, or a
+    /// phase/session transition observed by the command. If none occurs within
+    /// this window, zoder writes the same structured diagnostic as
+    /// `--max-runtime-s` and exits 71. Unset (and `0`) keeps this watchdog
+    /// disabled. A fleet value such as `ZODER_MAX_IDLE_S=600` is recommended
+    /// together with a positive runtime budget.
+    ///
+    /// Like `--max-runtime-s`, the environment variable is read only by the
+    /// tolerant `review`/`loop` dispatch path and is deliberately NOT a clap
+    /// `env` default (a malformed value must not break every zoder command).
+    #[arg(
+        long = "max-idle-s",
+        global = true,
+        value_name = "SECS",
+        value_parser = clap::value_parser!(u64)
+    )]
+    max_idle_s: Option<u64>,
 
     // ---- agentic loop (codex-style; drives the zeroclaw engine) ----
     /// Working directory for the agentic run (codex `-C`). Default: current dir.
@@ -3066,26 +3109,85 @@ async fn run() -> anyhow::Result<()> {
     if telemetry::format() == telemetry::LogFormat::Json {
         telemetry::set_command(&command_label());
     }
-    // A fresh per-run contract state: nothing a previous run in this
-    // process recorded (an emitted result, the contract scope) leaks in.
     failure::begin_contract_run(matches!(
         cli.cmd,
         Some(Cmd::Review { .. }) | Some(Cmd::Loop { .. })
     ));
 
-    // `--list-schemas` is a read-only diagnostic that prints the
-    // per-engine write-tool schema matrix the kernel uses to decide
-    // containment, then exits 0. Handle it BEFORE any subcommand dispatch
-    // so it works without a subcommand (`zoder --list-schemas`) and is
-    // unaffected by routing / engine availability. The matrix is exposed
-    // by `acp-client` as the single source of truth — the CLI must not
-    // duplicate the table, otherwise it drifts from the kernel.
     if cli.list_schemas {
         print!("{}", zoder_core::write_tool_matrix_human());
         return Ok(());
     }
 
     let result = match &cli.cmd {
+        Some(Cmd::Review { .. }) | Some(Cmd::Loop { .. }) => {
+            let watchdog_config = runtime_watchdog::config_from_sources(
+                cli.max_runtime_s,
+                cli.max_idle_s,
+                std::env::var("ZODER_MAX_RUNTIME_S").ok().as_deref(),
+                std::env::var("ZODER_MAX_IDLE_S").ok().as_deref(),
+            );
+            if watchdog_config.is_enabled() {
+                let command_name = if matches!(cli.cmd, Some(Cmd::Review { .. })) {
+                    "review"
+                } else {
+                    "loop"
+                };
+                // Open the same reap scope the loop/review body uses, so a
+                // watchdog exit tears down the children and sessions the run
+                // spawned instead of leaving them behind. The scope is opened
+                // here (not armed a second signal task: the reaper's own
+                // SIGTERM handler remains the single owner of the signal path).
+                let reap_plan = match agentic_cwd(&cli) {
+                    Ok(cwd) => crate::reaper::watchdog_reap_plan(
+                        &cwd,
+                        &std::env::temp_dir(),
+                        crate::reaper::enabled_for_cli(&cli),
+                    ),
+                    Err(_) => None,
+                };
+                runtime_watchdog::run_command_or_exit_with_reap(
+                    watchdog_config,
+                    command_name,
+                    reap_plan,
+                    dispatch_command(&cli),
+                )
+                .await
+            } else {
+                dispatch_command(&cli).await
+            }
+        }
+        _ => dispatch_command(&cli).await,
+    };
+    // Best-effort, throttled "a new release is available" hint (stderr). Never fatal.
+    maybe_notify_update(&cli).await;
+    // The machine-readable failure contract (see `docs/EXIT_CODES.md`).
+    //
+    // In `--json` mode the failure class, the retryable flag and the human
+    // message must reach the consumer as JSON. TWO shapes, because the
+    // command may or may not have produced a result object first:
+    //
+    // * the command produced a result -> the failure information is
+    //   attached to THAT object, and nothing more is printed (stdout stays
+    //   exactly one JSON document, which every existing consumer parses);
+    // * the command produced no result -> the failure is printed as its own
+    //   `{"error": {...}}` object.
+    //
+    // A non-JSON run keeps the historical behaviour: the message goes to
+    // stderr (the dispatcher in `main` prints it) and stdout stays empty.
+    //
+    // Only `zoder review` / `zoder loop` are in the contract's scope; every
+    // other command keeps the `--json` failure output it always had.
+    if let Err(e) = &result {
+        if cli.json && failure::in_contract_scope() {
+            emit_json_failure(e);
+        }
+    }
+    result
+}
+
+async fn dispatch_command(cli: &Cli) -> anyhow::Result<()> {
+    match &cli.cmd {
         Some(Cmd::Mnemos { search, record }) => {
             mnemos::command(search.as_deref(), record.as_deref()).await
         }
@@ -3114,8 +3216,8 @@ async fn run() -> anyhow::Result<()> {
             )
             .await
         }
-        Some(Cmd::Route { prompt }) => cmd_route(&cli, prompt.clone()).await,
-        Some(Cmd::Consult { free_only, limit }) => cmd_consult(&cli, *free_only, *limit).await,
+        Some(Cmd::Route { prompt }) => cmd_route(cli, prompt.clone()).await,
+        Some(Cmd::Consult { free_only, limit }) => cmd_consult(cli, *free_only, *limit).await,
         Some(Cmd::Spend {
             period,
             since,
@@ -3157,7 +3259,7 @@ async fn run() -> anyhow::Result<()> {
             uninstall_daily,
         }) => {
             cmd_health(
-                &cli,
+                cli,
                 HealthCmd {
                     probe: *probe,
                     all: *all,
@@ -3190,7 +3292,7 @@ async fn run() -> anyhow::Result<()> {
         }
         Some(Cmd::Config { validate }) => cmd_config(*validate),
         Some(Cmd::Init { profile, force }) => cmd_init(*profile, *force),
-        Some(Cmd::Refresh { force }) => cmd_refresh(&cli, *force).await,
+        Some(Cmd::Refresh { force }) => cmd_refresh(cli, *force).await,
         Some(Cmd::Pricing { action }) => cmd_pricing(action, cli.json).await,
         Some(Cmd::Quota { provider, local }) => cmd_quota(provider, *local, cli.json).await,
         Some(Cmd::Reconcile { provider, days }) => cmd_reconcile(provider, *days, cli.json).await,
@@ -3207,7 +3309,7 @@ async fn run() -> anyhow::Result<()> {
             dry_run,
         }) => {
             agentic::cmd_review(
-                &cli,
+                cli,
                 base.clone(),
                 *scope,
                 panel.clone(),
@@ -3237,7 +3339,7 @@ async fn run() -> anyhow::Result<()> {
             focus,
         }) => {
             agentic::cmd_review(
-                &cli,
+                cli,
                 base.clone(),
                 *scope,
                 panel.clone(),
@@ -3254,13 +3356,11 @@ async fn run() -> anyhow::Result<()> {
             )
             .await
         }
-        Some(Cmd::Rescue { task, background }) => {
-            agentic::cmd_rescue(&cli, task, *background).await
-        }
-        Some(Cmd::Status { job, all }) => agentic::cmd_status(&cli, job.clone(), *all),
-        Some(Cmd::Result { job }) => agentic::cmd_result(&cli, job.clone()),
-        Some(Cmd::Cancel { job }) => agentic::cmd_cancel(&cli, job.clone()),
-        Some(Cmd::Perf { json }) => jobs::cmd_perf(&cli, *json || cli.json),
+        Some(Cmd::Rescue { task, background }) => agentic::cmd_rescue(cli, task, *background).await,
+        Some(Cmd::Status { job, all }) => agentic::cmd_status(cli, job.clone(), *all),
+        Some(Cmd::Result { job }) => agentic::cmd_result(cli, job.clone()),
+        Some(Cmd::Cancel { job }) => agentic::cmd_cancel(cli, job.clone()),
+        Some(Cmd::Perf { json }) => jobs::cmd_perf(cli, *json || cli.json),
         Some(Cmd::Eval {
             suite,
             filter,
@@ -3268,7 +3368,7 @@ async fn run() -> anyhow::Result<()> {
             repeat,
             dry_run,
         }) => evals::cmd_eval(
-            &cli,
+            cli,
             evals::EvalArgs {
                 suite: suite.clone(),
                 filter: filter.clone(),
@@ -3278,13 +3378,13 @@ async fn run() -> anyhow::Result<()> {
             },
         ),
         Some(Cmd::Jobs { action }) => match action {
-            JobsCmd::List { all } => jobs::cmd_jobs_list(&cli, *all),
+            JobsCmd::List { all } => jobs::cmd_jobs_list(cli, *all),
             JobsCmd::Prune {
                 older_than,
                 keep,
                 dry_run,
             } => jobs::cmd_jobs_prune(
-                &cli,
+                cli,
                 jobs::JobsPruneArgs {
                     older_than: older_than.clone(),
                     keep: *keep,
@@ -3320,7 +3420,7 @@ async fn run() -> anyhow::Result<()> {
                 Engine::load().ok().map(|engine| engine.cfg).as_ref(),
             );
             agentic::cmd_loop(
-                &cli,
+                cli,
                 task,
                 instructions.clone(),
                 *max_iters,
@@ -3338,7 +3438,7 @@ async fn run() -> anyhow::Result<()> {
             )
             .await
         }
-        Some(Cmd::Transfer) => agentic::cmd_transfer(&cli).await,
+        Some(Cmd::Transfer) => agentic::cmd_transfer(cli).await,
         Some(Cmd::Session { args }) => cmd_tui(args),
         Some(Cmd::Run {
             text,
@@ -3348,7 +3448,7 @@ async fn run() -> anyhow::Result<()> {
             events_file,
         }) => {
             goose::cmd_run(
-                &cli,
+                cli,
                 text.clone(),
                 instructions.clone(),
                 *background,
@@ -3357,10 +3457,10 @@ async fn run() -> anyhow::Result<()> {
             )
             .await
         }
-        Some(Cmd::Recipe { action }) => goose::cmd_recipe(&cli, action).await,
-        Some(Cmd::Mcp { action }) => goose::cmd_mcp(&cli, action),
+        Some(Cmd::Recipe { action }) => goose::cmd_recipe(cli, action).await,
+        Some(Cmd::Mcp { action }) => goose::cmd_mcp(cli, action),
         Some(Cmd::McpServer) => run_server(McpRoutingContext::new()),
-        Some(Cmd::Sop { action }) => cmd_sop(&cli, action).await,
+        Some(Cmd::Sop { action }) => cmd_sop(cli, action).await,
         Some(Cmd::Configure { edit, validate }) => goose::cmd_configure(*edit, *validate),
         Some(Cmd::Gate {
             root,
@@ -3393,38 +3493,13 @@ async fn run() -> anyhow::Result<()> {
                 Err(e) => Err(e.into()),
             }
         }
-        Some(Cmd::Exec { prompt }) => cmd_exec(&cli, prompt.clone()).await,
+        Some(Cmd::Exec { prompt }) => cmd_exec(cli, prompt.clone()).await,
         Some(Cmd::Tui { args }) => cmd_tui(args),
         None => {
             let p = cli.prompt.clone();
-            cmd_exec(&cli, p).await
-        }
-    };
-    // Best-effort, throttled "a new release is available" hint (stderr). Never fatal.
-    maybe_notify_update(&cli).await;
-    // The machine-readable failure contract (see `docs/EXIT_CODES.md`).
-    //
-    // In `--json` mode the failure class, the retryable flag and the human
-    // message must reach the consumer as JSON. TWO shapes, because the
-    // command may or may not have produced a result object first:
-    //
-    // * the command produced a result -> the failure information is
-    //   attached to THAT object, and nothing more is printed (stdout stays
-    //   exactly one JSON document, which every existing consumer parses);
-    // * the command produced no result -> the failure is printed as its own
-    //   `{"error": {...}}` object.
-    //
-    // A non-JSON run keeps the historical behaviour: the message goes to
-    // stderr (the dispatcher in `main` prints it) and stdout stays empty.
-    //
-    // Only `zoder review` / `zoder loop` are in the contract's scope; every
-    // other command keeps the `--json` failure output it always had.
-    if let Err(e) = &result {
-        if cli.json && failure::in_contract_scope() {
-            emit_json_failure(e);
+            cmd_exec(cli, p).await
         }
     }
-    result
 }
 
 /// Emit the machine-readable failure for a `--json` run.
@@ -14782,6 +14857,9 @@ pub(crate) async fn agentic_turn(
                     &mut pending_by_name.lock().expect("pending tool map lock"),
                 ) {
                     activity.notify_one();
+                    if let Some(watchdog) = runtime_watchdog::current_watchdog() {
+                        watchdog.notify_activity();
+                    }
                 }
             } else {
                 update_tool_pending_for_event(
