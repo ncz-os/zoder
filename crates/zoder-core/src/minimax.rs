@@ -703,26 +703,34 @@ pub async fn observe_token_plan_limit(
     // a blocking thread.
     let refreshed = fetch_remains(base_url, auth).await;
 
-    let limit = mutate_state_locked(&path, |state| {
-        if let Some((remains, at)) = &refreshed {
-            state.record_remains(provider_id, remains.clone(), *at);
-            // The wall just fired, so at least one window is full; when the
-            // endpoint's counters agree, anchor the limit to the
-            // machine-observed reset instead of the grace period.
-            if let Some(reset) = remains.exhausted_until() {
-                let mut limit = TokenPlanLimit::new(provider_id, now);
-                limit.resets_at = Some(reset);
-                state.record_limit(provider_id, limit);
-                return state.provider(provider_id).and_then(|p| p.limit.clone());
-            }
+    // Even if persistence fails, return the network-observed limit if available.
+    let limit = if let Some((remains, at)) = &refreshed {
+        if let Some(reset) = remains.exhausted_until() {
+            let mut limit = TokenPlanLimit::new(provider_id, now);
+            limit.resets_at = Some(reset);
+            // Try to persist, but return the limit even if it fails.
+            let _ = mutate_state_locked(&path, |state| {
+                state.record_remains(provider_id, remains.clone(), *at);
+                state.record_limit(provider_id, limit.clone());
+            });
+            return Some(limit);
         }
-        let limit = TokenPlanLimit::new(provider_id, now);
-        state.record_limit(provider_id, limit.clone());
-        Some(limit)
-    })
-    .ok()
-    .flatten();
-    limit
+        None
+    } else {
+        None
+    };
+
+    // If we have a refreshed limit or persistence succeeded, return it.
+    if limit.is_some() {
+        return limit;
+    }
+
+    // Otherwise, try to create and persist a basic limit.
+    let basic_limit = TokenPlanLimit::new(provider_id, now);
+    let _ = mutate_state_locked(&path, |state| {
+        state.record_limit(provider_id, basic_limit.clone());
+    });
+    Some(basic_limit)
 }
 
 /// Atomically persist the state.

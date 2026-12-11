@@ -3070,7 +3070,11 @@ async fn dispatch_reviewer_for_model(
 
     Ok(Completion {
         requested_model: requested.to_string(),
-        model: res.telemetry.response_model.clone(),
+        model: res
+            .telemetry
+            .response_model
+            .clone()
+            .unwrap_or_else(|| model.to_string()),
         content: res.content,
         cost_usd: cost,
         chunks: 1,
@@ -3129,9 +3133,14 @@ fn same_model_or_dated_snapshot(requested: &str, served: &str) -> bool {
     };
     // Exactly "-YYYY-MM-DD": 11 bytes, dashes at 0/5/8, digits elsewhere.
     let bytes = suffix.as_bytes();
-    if bytes.len() != 11 || bytes[0] != b'-' || bytes[5] != b'-' || bytes[8] != b'-' {
+    if bytes.len() != 11 {
         return false;
     }
+    // Check that bytes 0, 5, and 8 are hyphens
+    if bytes[0] != b'-' || bytes[5] != b'-' || bytes[8] != b'-' {
+        return false;
+    }
+    // Check that all other positions are ASCII digits
     bytes[1..5].iter().all(|b| b.is_ascii_digit())
         && bytes[6..8].iter().all(|b| b.is_ascii_digit())
         && bytes[9..11].iter().all(|b| b.is_ascii_digit())
