@@ -704,7 +704,8 @@ pub async fn observe_token_plan_limit(
     let refreshed = fetch_remains(base_url, auth).await;
 
     // Even if persistence fails, return the network-observed limit if available.
-    let limit = if let Some((remains, at)) = &refreshed {
+    if let Some((remains, at)) = &refreshed {
+        // If the refresh shows exhaustion, create a limit with the reset time.
         if let Some(reset) = remains.exhausted_until() {
             let mut limit = TokenPlanLimit::new(provider_id, now);
             limit.resets_at = Some(reset);
@@ -715,14 +716,28 @@ pub async fn observe_token_plan_limit(
             });
             return Some(limit);
         }
-        None
-    } else {
-        None
-    };
+        // If refresh succeeded but shows NO exhaustion, record the refresh
+        // but return the EXISTING limit (if any) rather than overwriting it.
+        let _ = mutate_state_locked(&path, |state| {
+            state.record_remains(provider_id, remains.clone(), *at);
+        });
+        // Return the existing limit if we have one, otherwise None.
+        return mutate_state_locked(&path, |state| {
+            state.provider(provider_id).and_then(|p| p.limit.clone())
+        })
+        .ok()
+        .flatten();
+    }
 
-    // If we have a refreshed limit or persistence succeeded, return it.
-    if limit.is_some() {
-        return limit;
+    // If no refresh data, try to get existing limit or create a basic one.
+    let existing = mutate_state_locked(&path, |state| {
+        state.provider(provider_id).and_then(|p| p.limit.clone())
+    })
+    .ok()
+    .flatten();
+
+    if let Some(limit) = existing {
+        return Some(limit);
     }
 
     // Otherwise, try to create and persist a basic limit.
