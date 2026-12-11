@@ -576,6 +576,66 @@ fn write_lease_locked(path: &Path, lease: &ScratchLease) -> Result<()> {
     write_lease_atomic(path, lease)
 }
 
+/// Alias of [`write_lease_atomic`] for callers that write a lease file
+/// outside a per-run directory (the hive job workspace lease, the sweep
+/// keep path): same atomic temp + rename, same uniqueness.
+fn write_lease_file(path: &Path, lease: &ScratchLease) -> Result<()> {
+    write_lease_atomic(path, lease)
+}
+
+/// Read and parse a lease file. Module level so every writer and reader of
+/// lease files — the per-run [`ScratchDir`], the sweeper, and the hive job
+/// workspace lease — share one deserializer.
+fn read_lease_file(path: &Path) -> Result<ScratchLease> {
+    let content = fs::read_to_string(path)?;
+    let lease: ScratchLease = serde_json::from_str(&content)?;
+    Ok(lease)
+}
+
+/// Check if a pid is alive.
+///
+/// A pid that cannot be checked (non-Linux, unreadable `/proc`) is
+/// treated as alive: the failure direction is "keep the directory a
+/// bit longer", never "delete a live run".
+///
+/// Parsing: `/proc/[pid]/stat` is `pid (comm) state ...` where `comm`
+/// may itself contain spaces AND parentheses, so the only reliable
+/// anchor is the LAST `)` in the line. The state is the first
+/// whitespace-delimited token after that anchor; anything else (no
+/// anchor, no token) means the file is not in the expected shape, and
+/// the pid is treated as alive.
+fn is_pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        match fs::read_to_string(format!("/proc/{}/stat", pid)) {
+            Ok(stat) => {
+                // Anchor on the LAST ')' — comm may contain spaces and
+                // parens, but the state field always follows the final
+                // closing paren of comm.
+                let Some(close) = stat.rfind(')') else {
+                    return true;
+                };
+                let after = &stat[close + 1..];
+                // Format guarantees a space then the state token.
+                let mut parts = after.split_whitespace();
+                let state = parts.next().unwrap_or("");
+                // Z (zombie) and X (dead) hold a pid but execute nothing.
+                // An empty state means the file was malformed: alive.
+                !state.is_empty() && state != "Z" && state != "X"
+            }
+            Err(_) => true,
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+        true
+    }
+}
+
 /// Scratch directory handle with automatic disposal and safety guarantees
 pub struct ScratchDir {
     root: PathBuf,
@@ -620,8 +680,11 @@ pub struct ScratchDir {
     /// deterministically; production leaves it set (the remover always
     /// finishes).
     trash_stop: Option<Arc<AtomicBool>>,
-    /// Optional workspace-level lease published at the job workspace root
-    /// (task #2: write `.zoder-scratch.json` at `<job workspace>/.scratch`).
+    /// Reserved for a future hive-job workspace lease holder on a
+    /// [`ScratchDir`] handle; the lease itself is owned by the manager
+    /// that resolved the workspace (see [`JobWorkspaceLease`]). Always
+    /// `None` today.
+    #[allow(dead_code)]
     workspace_lease: Option<JobWorkspaceLease>,
 }
 
@@ -659,15 +722,8 @@ impl ScratchDir {
         heartbeat_interval: Duration,
         backend_preference: BackendPreference,
     ) -> Result<Self> {
-        // Detect hive job workspace and create workspace-level lease (task #2).
-        // Use a single detection call to avoid TOCTOU between scratch root and lease.
-        let workspace_lease = if let Some((workspace, job_id)) = Self::detect_hive_job_workspace() {
-            JobWorkspaceLease::create(&job_id, &workspace)
-        } else {
-            None
-        };
-
         let id = uuid::Uuid::new_v4()
+            .to_string()
             .replace("-", "")
             .chars()
             .take(26)
@@ -680,6 +736,15 @@ impl ScratchDir {
         validate_dir_segment("scratch purpose", &purpose)?;
         let dir_name = format!("{}-{}", id, purpose);
         let path = root.join(&dir_name);
+
+        // Check for refuse-new file (emergency mode)
+        let refuse_new_path = root.join(".refuse-new");
+        if refuse_new_path.exists() {
+            return Err(anyhow!(
+                "scratch creation refused: emergency mode (.refuse-new exists), \
+                 free space must recover before new directories can be created"
+            ));
+        }
 
         // Validate the root BEFORE any side effect. A root on tmpfs/ramfs or
         // inside a git work tree is refused without leaving a directory
@@ -748,7 +813,12 @@ impl ScratchDir {
             heartbeat_signal: HeartbeatSignal::new(),
             heartbeat_task: None,
             trash_stop: None,
-            workspace_lease,
+            // The workspace lease is created and owned by the CALLER (the
+            // manager that resolved the hive job workspace), never by a
+            // per-run [`ScratchDir`]: one job workspace has one lease, and
+            // a per-directory constructor would rewrite it per scratch
+            // directory.
+            workspace_lease: None,
         };
 
         // Install the safety guards (heartbeat thread). A spawn failure is
@@ -1758,35 +1828,54 @@ impl ScratchManager {
             .ok()
             .or_else(|| std::env::var("ZODER_JOB_ID").ok())
             .filter(|s| !s.is_empty())?;
-        
+
         // Validate job_id: alphanumeric, dash, underscore only (no path traversal)
-        if !job_id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+        if !job_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        {
             return None;
         }
-        
+
         let cwd = std::env::current_dir().ok()?;
-        
-        let workspace_root = std::env::var("HIVE_WORKSPACE_ROOT")
+
+        // The workspace base: the env overrides name the hive workspaces
+        // directory itself (canonicalized below); the fallback is
+        // `<home>/hive-workspaces`, resolved through the shared config-home
+        // rules (`ZODER_HOME`/`dirs::home_dir`) so a relocated home is
+        // honoured. An unresolvable home means "no job workspace", not an
+        // error — the caller treats `None` as the standalone default.
+        let workspace_root = match std::env::var("HIVE_WORKSPACE_ROOT")
             .ok()
             .or_else(|| std::env::var("ZODER_WORKSPACE_ROOT").ok())
-            .map(|s| PathBuf::from(s))
-            .unwrap_or_else(|| dirs::home_dir()?.join("hive-workspaces"));
-        
-        // Canonicalize workspace_root FIRST to resolve any symlinks in the base path
+            .map(PathBuf::from)
+        {
+            Some(base) => base,
+            None => {
+                let home = crate::config::Config::resolve_home()
+                    .ok()
+                    .or_else(dirs::home_dir)?;
+                home.join("hive-workspaces")
+            }
+        };
+
+        // Canonicalize workspace_root FIRST to resolve any symlinks in the
+        // base path. An unresolvable base (missing directory) means "no job
+        // workspace", never an error.
         let workspace_root = std::fs::canonicalize(&workspace_root).ok()?;
-        
+
         // Join with job_id (already validated to be safe)
         let workspace = workspace_root.join(&job_id);
-        
+
         // Canonicalize the full workspace path and cwd
         let workspace = std::fs::canonicalize(&workspace).ok()?;
         let cwd = std::fs::canonicalize(&cwd).ok()?;
-        
+
         // Verify workspace is still within workspace_root after canonicalization
         if workspace.strip_prefix(&workspace_root).is_err() {
             return None;
         }
-        
+
         // Proper prefix validation: workspace must be a proper prefix of cwd
         // Use strip_prefix which validates the boundary correctly
         if cwd.strip_prefix(&workspace).is_ok() {
@@ -1852,57 +1941,57 @@ impl ScratchManager {
         if !self.root.exists() {
             return Ok(report);
         }
-        
+
         let now = now_unix();
         let local_host = ScratchDir::local_hostname();
-        
+
         for entry in fs::read_dir(&self.root)? {
             let entry = entry?;
             let path = entry.path();
-            
+
             if !path.is_dir() {
                 continue;
             }
-            
+
             // Skip hidden directories (.keep, .trash, etc.)
             if let Some(name) = path.file_name() {
                 if name.to_string_lossy().starts_with('.') {
                     continue;
                 }
             }
-            
+
             let lease_path = path.join(".zoder-scratch.json");
             if !lease_path.exists() {
                 continue;
             }
-            
-            if let Ok(lease) = Self::read_lease(&lease_path) {
+
+            if let Ok(lease) = read_lease_file(&lease_path) {
                 if let Some(max_age) = older_than {
                     let age = now.saturating_sub(lease.start_unix);
                     if age < max_age {
                         continue;
                     }
                 }
-                
+
                 let heartbeat_age = now.saturating_sub(lease.heartbeat_unix);
                 let is_local = lease.host == local_host;
-                
+
                 let dead = if is_local {
-                    !Self::is_pid_alive(lease.pid) && heartbeat_age > self.stale_after_s
+                    !is_pid_alive(lease.pid) && heartbeat_age > self.stale_after_s
                 } else {
                     heartbeat_age > self.stale_after_s.saturating_mul(3)
                 };
-                
+
                 if dead {
                     // Apply keep rules: inspect git state before disposal
                     let keep_reason = self.inspect_tree_for_keep(&path);
-                    
+
                     if let Some(reason) = keep_reason {
                         // Tree has uncommitted/unpushed work: move to .keep
                         if !dry_run {
                             let keep_dir = self.root.join(".keep");
                             fs::create_dir_all(&keep_dir)?;
-                            
+
                             // Generate unique destination to avoid EEXIST
                             let mut dest = keep_dir.join(path.file_name().unwrap());
                             if dest.exists() {
@@ -1911,21 +2000,21 @@ impl ScratchManager {
                                 let name = path.file_name().unwrap().to_string_lossy();
                                 dest = keep_dir.join(format!("{}-{}", name, ts));
                             }
-                            
+
                             // Cross-filesystem safe move: try rename, fallback to copy+remove
                             if fs::rename(&path, &dest).is_err() {
                                 // EXDEV: copy directory tree then remove original
                                 Self::copy_dir_recursive(&path, &dest)?;
                                 ScratchDir::remove_dir_resumable(&path, None)?;
                             }
-                            
+
                             // Update lease with kept_unix timestamp
                             let mut kept_lease = lease.clone();
                             kept_lease.kept_unix = Some(now);
-                            
+
                             // Propagate errors: if lease write fails, abort keep
-                            Self::write_lease(&dest.join(".zoder-scratch.json"), &kept_lease)?;
-                            
+                            write_lease_file(&dest.join(".zoder-scratch.json"), &kept_lease)?;
+
                             // Write reason (best effort, but log)
                             if let Err(e) = fs::write(dest.join(".zoder-scratch.reason"), &reason) {
                                 eprintln!("warning: failed to write keep reason: {e}");
@@ -1944,10 +2033,10 @@ impl ScratchManager {
                 }
             }
         }
-        
+
         Ok(report)
     }
-    
+
     /// Copy a directory tree recursively (for cross-filesystem moves).
     fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
         fs::create_dir_all(dst)?;
@@ -1956,7 +2045,7 @@ impl ScratchManager {
             let file_type = entry.file_type()?;
             let src_path = entry.path();
             let dst_path = dst.join(entry.file_name());
-            
+
             if file_type.is_dir() {
                 Self::copy_dir_recursive(&src_path, &dst_path)?;
             } else if file_type.is_file() {
@@ -1966,7 +2055,7 @@ impl ScratchManager {
         }
         Ok(())
     }
-    
+
     /// Inspect a work tree for uncommitted or unpushed changes.
     /// Returns Some(reason) if the tree should be kept, None if safe to dispose.
     ///
@@ -1979,24 +2068,24 @@ impl ScratchManager {
             Ok(p) => p,
             Err(_) => return Some("inspect_failed".to_string()),
         };
-        
+
         // Verify path is within the scratch root (security boundary)
         let root_canonical = match std::fs::canonicalize(&self.root) {
             Ok(p) => p,
             Err(_) => return Some("inspect_failed".to_string()),
         };
-        
+
         if canonical_path.strip_prefix(&root_canonical).is_err() {
             // Path escapes scratch root: keep it (cannot safely inspect)
             return Some("inspect_failed".to_string());
         }
-        
+
         // Check if it's a git repository (handle worktrees where .git is a file)
         let git_path = canonical_path.join(".git");
         if !git_path.exists() {
             return Some("not_git".to_string());
         }
-        
+
         // Check for uncommitted changes (with timeout to prevent DoS)
         let status = match std::process::Command::new("git")
             .arg("-C")
@@ -2006,14 +2095,14 @@ impl ScratchManager {
             .output()
         {
             Ok(out) if out.status.success() => out,
-            Ok(out) => return Some("inspect_failed".to_string()),
+            Ok(_) => return Some("inspect_failed".to_string()),
             Err(_) => return Some("inspect_failed".to_string()),
         };
-        
+
         if !status.stdout.is_empty() {
             return Some("uncommitted".to_string());
         }
-        
+
         // Check for commits not on any remote
         let unpushed = match std::process::Command::new("git")
             .arg("-C")
@@ -2026,14 +2115,14 @@ impl ScratchManager {
             .output()
         {
             Ok(out) if out.status.success() => out,
-            Ok(out) => return Some("inspect_failed".to_string()),
+            Ok(_) => return Some("inspect_failed".to_string()),
             Err(_) => return Some("inspect_failed".to_string()),
         };
-        
+
         if !unpushed.stdout.is_empty() {
             return Some("unpushed".to_string());
         }
-        
+
         // Clean and pushed: safe to dispose
         None
     }
@@ -2132,7 +2221,7 @@ impl ScratchManager {
                 continue;
             }
 
-            if let Ok(lease) = Self::read_lease(&lease_path) {
+            if let Ok(lease) = read_lease_file(&lease_path) {
                 // Check older_than filter
                 if let Some(max_age) = older_than {
                     let age = now.saturating_sub(lease.start_unix);
@@ -2146,7 +2235,7 @@ impl ScratchManager {
 
                 let dead = if is_local {
                     // Local lease: the pid check is meaningful.
-                    !Self::is_pid_alive(lease.pid) && heartbeat_age > self.stale_after_s
+                    !is_pid_alive(lease.pid) && heartbeat_age > self.stale_after_s
                 } else {
                     // Foreign lease: never judge by this host's /proc. Only
                     // a heartbeat stale far beyond the window (3x) marks it
@@ -2197,7 +2286,7 @@ impl ScratchManager {
 
             if path.is_dir() {
                 let lease_path = path.join(".zoder-scratch.json");
-                if let Ok(lease) = Self::read_lease(&lease_path) {
+                if let Ok(lease) = read_lease_file(&lease_path) {
                     // The age is measured from the KEEP moment
                     // (`kept_unix`, falling back to `start_unix` for
                     // leases that were never explicitly kept — e.g. a
@@ -2247,57 +2336,6 @@ impl ScratchManager {
         Ok(())
     }
 
-    /// Read lease file
-    fn read_lease(path: &Path) -> Result<ScratchLease> {
-        let content = fs::read_to_string(path)?;
-        let lease: ScratchLease = serde_json::from_str(&content)?;
-        Ok(lease)
-    }
-
-    /// Check if a pid is alive.
-    ///
-    /// A pid that cannot be checked (non-Linux, unreadable `/proc`) is
-    /// treated as alive: the failure direction is "keep the directory a
-    /// bit longer", never "delete a live run".
-    ///
-    /// Parsing: `/proc/[pid]/stat` is `pid (comm) state ...` where `comm`
-    /// may itself contain spaces AND parentheses, so the only reliable
-    /// anchor is the LAST `)` in the line. The state is the first
-    /// whitespace-delimited token after that anchor; anything else (no
-    /// anchor, no token) means the file is not in the expected shape, and
-    /// the pid is treated as alive.
-    fn is_pid_alive(pid: u32) -> bool {
-        if pid == 0 {
-            return false;
-        }
-        #[cfg(target_os = "linux")]
-        {
-            match fs::read_to_string(format!("/proc/{}/stat", pid)) {
-                Ok(stat) => {
-                    // Anchor on the LAST ')' — comm may contain spaces and
-                    // parens, but the state field always follows the final
-                    // closing paren of comm.
-                    let Some(close) = stat.rfind(')') else {
-                        return true;
-                    };
-                    let after = &stat[close + 1..];
-                    // Format guarantees a space then the state token.
-                    let mut parts = after.split_whitespace();
-                    let state = parts.next().unwrap_or("");
-                    // Z (zombie) and X (dead) hold a pid but execute nothing.
-                    // An empty state means the file was malformed: alive.
-                    !state.is_empty() && state != "Z" && state != "X"
-                }
-                Err(_) => true,
-            }
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = pid;
-            true
-        }
-    }
-
     /// Last-modified time of a path as unix seconds.
     ///
     /// Returns `None` when the mtime cannot be read OR when it predates the
@@ -2316,6 +2354,11 @@ impl ScratchManager {
 
     /// Get directory size recursively with depth limit
     fn dir_size(path: &Path) -> Result<u64> {
+        dir_size_impl(path)
+    }
+
+    /// Public wrapper for directory size calculation (used by CLI and tests)
+    pub fn dir_size_public(path: &Path) -> Result<u64> {
         dir_size_impl(path)
     }
 }
@@ -2403,16 +2446,18 @@ impl JobWorkspaceLease {
         let path = workspace.join(".zoder-scratch.json");
         let pid = std::process::id();
         let host = ScratchDir::local_hostname();
-        
-        // Check for existing lease: if pid is alive, refuse to take over
-        if let Ok(existing) = Self::read_lease(&path) {
-            if existing.pid != pid && Self::is_pid_alive(existing.pid) {
+
+        // Check for existing lease: if pid is alive, refuse to take over.
+        // A missing or unreadable lease is not ownership: proceed.
+        let existing = read_lease_file(&path).ok();
+        if let Some(existing) = existing {
+            if existing.pid != pid && is_pid_alive(existing.pid) {
                 // Another process owns this workspace
                 return None;
             }
             // Stale lease (pid dead) or our own lease: proceed to overwrite
         }
-        
+
         let lease = ScratchLease {
             version: 1,
             pid,
@@ -2427,9 +2472,11 @@ impl JobWorkspaceLease {
             state: ScratchState::Running,
             cap_bytes: 0,
         };
-        
-        // Write lease atomically (temp + rename in same directory)
-        Self::write_lease(&path, &lease)?;
+
+        // Write lease atomically (temp + rename in same directory). Best
+        // effort: a failed write means no lease exists to recognize, so
+        // `None` (never an error — the caller never fails a run over this).
+        write_lease_file(&path, &lease).ok()?;
         let stop = Arc::new(AtomicBool::new(false));
         let finalized = Arc::new(AtomicBool::new(false));
         let heartbeat = std::thread::Builder::new()
@@ -2441,7 +2488,7 @@ impl JobWorkspaceLease {
                 let host = lease.host.clone();
                 move || Self::heartbeat_loop(path, stop, pid, host)
             });
-        
+
         // If thread spawn fails, clean up the lease file we just wrote
         let heartbeat = match heartbeat {
             Ok(h) => h,
@@ -2451,22 +2498,13 @@ impl JobWorkspaceLease {
                 return None;
             }
         };
-        
+
         Some(Self {
             path,
             stop,
             heartbeat: Some(heartbeat),
             finalized,
         })
-    }
-
-    /// Write `lease` atomically (temp + rename in the same directory).
-    fn write_lease(path: &Path, lease: &ScratchLease) -> Result<()> {
-        let json = serde_json::to_string_pretty(lease)?;
-        let tmp = unique_temp_path(path);
-        fs::write(&tmp, json)?;
-        fs::rename(&tmp, path)?;
-        Ok(())
     }
 
     /// The heartbeat thread: refresh `heartbeat_unix` of the job lease
@@ -2476,14 +2514,14 @@ impl JobWorkspaceLease {
     /// Uses file locking to prevent race with finalize/reaper writes.
     fn heartbeat_loop(path: PathBuf, stop: Arc<AtomicBool>, pid: u32, host: String) {
         let lock_path = lock_path_for(&path);
-        
+
         while !stop.load(Ordering::Relaxed) {
             // Sleep first, then check stop flag again
             std::thread::sleep(Duration::from_secs(30));
             if stop.load(Ordering::Relaxed) {
                 break;
             }
-            
+
             // Use file lock to prevent race with finalize or other reapers
             let result = with_lease_lock(&lock_path, || {
                 let Ok(content) = fs::read_to_string(&path) else {
@@ -2492,17 +2530,17 @@ impl JobWorkspaceLease {
                 let Ok(mut lease) = serde_json::from_str::<ScratchLease>(&content) else {
                     return Ok(());
                 };
-                
+
                 // Only update if still this process's lease and still Running
                 if lease.pid != pid || lease.host != host || lease.state != ScratchState::Running {
                     return Ok(());
                 }
-                
+
                 lease.heartbeat_unix = now_unix();
-                Self::write_lease(&path, &lease)?;
+                write_lease_file(&path, &lease)?;
                 Ok(())
             });
-            
+
             // If lock acquisition failed, skip this iteration (best effort)
             if result.is_err() {
                 continue;
@@ -2520,41 +2558,41 @@ impl JobWorkspaceLease {
         if let Some(handle) = self.heartbeat.take() {
             let _ = handle.join();
         }
-        
+
         // Use file lock to prevent race with heartbeat or other reapers
         let lock_path = lock_path_for(&self.path);
         let result = with_lease_lock(&lock_path, || {
             let content = fs::read_to_string(&self.path)?;
             let mut lease = serde_json::from_str::<ScratchLease>(&content)?;
-            
+
             // Verify this is still our lease (pid/host match) before writing terminal state
             if lease.pid != std::process::id() || lease.host != ScratchDir::local_hostname() {
                 return Ok(());
             }
-            
+
             // Never overwrite a terminal state another process wrote.
             if lease.state != ScratchState::Running {
                 return Ok(());
             }
-            
+
             lease.state = match outcome {
                 ScratchOutcome::Success => ScratchState::Done,
                 ScratchOutcome::Failure => ScratchState::Failed,
             };
             lease.heartbeat_unix = now_unix();
-            
+
             // Write lease while lock is held
-            Self::write_lease(&self.path, &lease)?;
-            
+            write_lease_file(&self.path, &lease)?;
+
             // Write reason sidecar (best effort, but log failures)
             let reason_path = self.path.with_file_name(".zoder-scratch.reason");
             if let Err(e) = fs::write(reason_path, reason) {
                 eprintln!("warning: failed to write scratch reason sidecar: {e}");
             }
-            
+
             Ok(())
         });
-        
+
         // Only mark as finalized if the lock-protected write succeeded
         if result.is_ok() {
             self.finalized.store(true, Ordering::SeqCst);
@@ -3789,17 +3827,21 @@ mod tests {
 
     #[test]
     fn test_hive_job_scratch_root_detects_job_workspace() {
-        // When HIVE_JOB_ID is set and cwd is under ~/hive-workspaces/<id>,
-        // the scratch root defaults to <workspace>/.scratch.
+        // When HIVE_JOB_ID is set and cwd is under <base>/hive-workspaces/<id>,
+        // the scratch root defaults to <workspace>/.scratch. The base comes
+        // from HIVE_WORKSPACE_ROOT (the hive workspaces directory itself).
         let mut env = EnvGuard::new();
         let Some(temp_dir) = test_root(&mut env) else {
             eprintln!("scratch test skipped: no non-tmpfs temp root available");
             return;
         };
         let job_id = "test-job-123";
-        let workspace = temp_dir.path().join("hive-workspaces").join(job_id);
+        // The base is a directory that itself contains `hive-workspaces`.
+        let base = temp_dir.path().join("bases");
+        let workspace = base.join("hive-workspaces").join(job_id);
         fs::create_dir_all(&workspace).unwrap();
 
+        env.set("HIVE_WORKSPACE_ROOT", &base);
         env.set("HIVE_JOB_ID", job_id);
         // Change cwd to the workspace (best-effort; restore after).
         let prev_cwd = std::env::current_dir().ok();
@@ -3823,9 +3865,12 @@ mod tests {
             eprintln!("scratch test skipped: no non-tmpfs temp root available");
             return;
         };
+        let base = temp_dir.path().join("bases");
+        fs::create_dir_all(base.join("hive-workspaces").join("job-456")).unwrap();
+        env.set("HIVE_WORKSPACE_ROOT", &base);
         env.set("HIVE_JOB_ID", "job-456");
         let prev_cwd = std::env::current_dir().ok();
-        // cwd is NOT under ~/hive-workspaces/job-456.
+        // cwd is NOT under <base>/hive-workspaces/job-456.
         std::env::set_current_dir(temp_dir.path()).ok();
 
         assert_eq!(ScratchManager::hive_job_scratch_root(), None);

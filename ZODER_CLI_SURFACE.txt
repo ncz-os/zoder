@@ -3929,7 +3929,7 @@ Usage: zoder quota [OPTIONS] [PROVIDER]
 
 Arguments:
   [PROVIDER]
-          Provider to query (only `minimax` is supported today)
+          Provider to query: `minimax` or `hanzo`
           
           [default: minimax]
 

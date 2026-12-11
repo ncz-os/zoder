@@ -2073,7 +2073,9 @@ pub(crate) fn build_reviewer_plan(
             anyhow::bail!("--reviewer-pool-routes requires --reviewer-allowed-routes");
         }
         let pool = crate::parse_route_list(raw_pool, "--reviewer-pool-routes")?;
-        let routing = crate::RoutingContext::load(&eng.cfg)?;
+        // Validate that routing context loads (side-effecting check); the
+        // value itself is not consulted on this path.
+        let _routing = crate::RoutingContext::load(&eng.cfg)?;
         let health = crate::config_cache::health_store(&eng.cfg.health_path);
         let author_routes = crate::resolve_chain(cli, eng, &health)?;
         let primary = out.first().cloned().ok_or_else(|| {
