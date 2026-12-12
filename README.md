@@ -292,6 +292,41 @@ backend = "auto"           # auto, plain, or btrfs
 sweep_budget_s = 30        # sweep time budget
 ```
 
+### Provider quota commands
+
+Some providers publish a live usage/quota API that zoder can query:
+
+**MiniMax (M Plan / Token Plan)**
+
+```bash
+zoder quota minimax          # Live 5h/weekly windows from api.minimax.io
+zoder quota minimax --json   # JSON output for scripting
+zoder quota minimax --local  # Also show ledger-based local estimate
+```
+
+The M Plan subscription has a rolling 5-hour usage limit and a weekly limit. When either window is exhausted the API rejects calls with HTTP 429 (code 2056). The `zoder quota minimax` command queries the provider's usage API and persists the state so routing can skip the provider until the window resets.
+
+**Hanzo AI**
+
+Hanzo AI provides an OpenAI-compatible API with free-tier models, queryable allowance (`GET /v1/allowance`), and billing views (`GET /v1/billing/tier`, `/v1/billing/ledger`, `/v1/billing/credit-balance/breakdown`). The `zoder quota hanzo` command:
+
+- Reads the current allowance (plan, limit, used, spent, pooled, pool standing, reset time)
+- Queries the billing tier (free or paid)
+- Handles transient gateway errors (502, 524, 503 `audit_unavailable`, and 401 — the Hanzo gateway returns intermittent 401s) with bounded retry; a real failure is not retried
+- Persists the allowance state for routing decisions (skip provider when spent/exhausted)
+- Supports free-first model selection (only models with `free: true` in `/v1/models`)
+
+The quota rules are enforced on the real call path, not only inside `zoder quota hanzo`:
+
+- A spent allowance, an exhausted pool, or a 429 marks the provider **unavailable until the allowance resets**, and routing falls through to the next route.
+- An empty HTTP 200 completion is failure class `empty_completion`: one retry at a lower reasoning effort or a larger `max_tokens`, then failure. Empty completions are never approvals.
+- 502, 503 `audit_unavailable`, and 524 are transient: one retry after a short backoff.
+- All Hanzo calls are serialized per process (max concurrency 1) to respect the API's one-concurrent-request limit.
+
+Spend tracking reads `GET /v1/billing/ledger` for per-day spend and `GET /v1/billing/credit-balance/breakdown` for the credit balance. A failed balance read (503, 401, timeout) is treated as **unknown**, never as zero spend. `zoder agent spend` stays optional and feature-detected.
+
+Hanzo's response headers (`x-hanzo-served`) and body `model` field echo the requested model id, so the serving model is **not verifiable**. Every call routed to a Hanzo provider records `served_model_claimed` (the header and body model) and `provider_identity_verified: false` in the ledger row.
+
 ### What a loop/rescue leaves running (and what it cleans up)
 
 An agent started by `loop`/`rescue` can background work of its own — load

@@ -15,6 +15,7 @@ mod evals;
 mod exec_safety;
 mod failure;
 mod goose;
+mod hanzo_call;
 mod hanzo_quota;
 mod jobs;
 mod master_prompt;
@@ -7929,6 +7930,8 @@ raise --max-tokens or lower its reasoning effort",
         tags: finops_tags(cli, tokens_in, res.cached_prompt_tokens),
         billing: Some(posture.as_str().to_string()),
         estimated_cost_usd: None,
+        served_model_claimed: None,
+        provider_identity_verified: false,
     };
     reconcile_policy_checked_turn(
         winning_reservation.ok_or_else(|| {
@@ -13750,6 +13753,8 @@ mod ledger_integrity_tests {
             tags: zoder_core::ledger::FinOpsTags::default(),
             billing: None,
             estimated_cost_usd: None,
+            served_model_claimed: None,
+            provider_identity_verified: false,
         }
     }
 
@@ -15155,6 +15160,8 @@ pub(crate) async fn agentic_turn(
         tags: finops_tags(cli, tokens_in, None),
         billing: Some(posture.as_str().to_string()),
         estimated_cost_usd,
+        served_model_claimed: None,
+        provider_identity_verified: false,
     };
     reconcile_policy_checked_turn(
         ledger_reservation,
@@ -17171,6 +17178,8 @@ async fn reconcile_probe_length_exhausted(
         tags: finops_tags(cli, tokens_in, None),
         billing: Some(posture.as_str().to_string()),
         estimated_cost_usd: None,
+        served_model_claimed: None,
+        provider_identity_verified: false,
     };
     tokio::task::spawn_blocking(move || record_turn_entry(reservation, &entry, "health probe"))
         .await
@@ -17253,6 +17262,8 @@ async fn reconcile_probe_success(
         tags: finops_tags(cli, tokens_in, result.cached_prompt_tokens),
         billing: Some(posture.as_str().to_string()),
         estimated_cost_usd: None,
+        served_model_claimed: None,
+        provider_identity_verified: false,
     };
     // D5.9: the ledger write (flock + fsync) and the health-store update run
     // on a blocking thread; the caller gets the updated store back.
@@ -19605,6 +19616,8 @@ mod reconciliation_cost_tests {
             tags: zoder_core::ledger::FinOpsTags::default(),
             billing: None,
             estimated_cost_usd: None,
+            served_model_claimed: None,
+            provider_identity_verified: false,
         };
         let (known, unknown) = reconciliation_local_cost(
             &[entry],
@@ -19644,6 +19657,8 @@ mod reconciliation_cost_tests {
             tags: zoder_core::ledger::FinOpsTags::default(),
             billing: Some("free".into()),
             estimated_cost_usd: None,
+            served_model_claimed: None,
+            provider_identity_verified: false,
         };
         let (known, unknown) =
             reconciliation_local_cost(&[entry], "openai", &cat, BillingPosture::Free);
@@ -25799,6 +25814,8 @@ model_provider = "custom.minimax"
             tags: zoder_core::ledger::FinOpsTags::default(),
             billing: None,
             estimated_cost_usd: None,
+            served_model_claimed: None,
+            provider_identity_verified: false,
         };
         let entries = vec![exhausted_entry; 10];
         let rc = RoutingContext {

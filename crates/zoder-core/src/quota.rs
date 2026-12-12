@@ -406,6 +406,8 @@ mod tests {
             tags: crate::ledger::FinOpsTags::default(),
             billing: None,
             estimated_cost_usd: None,
+            served_model_claimed: None,
+            provider_identity_verified: false,
         };
         let window = QuotaWindow {
             name: "monthly".into(),
@@ -598,6 +600,8 @@ mod tests {
             tags: crate::ledger::FinOpsTags::default(),
             billing: None,
             estimated_cost_usd: None,
+            served_model_claimed: None,
+            provider_identity_verified: false,
         };
         let entries = vec![mk("anthropic", 10, 1), mk("anthropic", 60, 1)];
         let plan = SubscriptionPlan {
@@ -642,6 +646,8 @@ mod tests {
             tags: crate::ledger::FinOpsTags::default(),
             billing: None,
             estimated_cost_usd: None,
+            served_model_claimed: None,
+            provider_identity_verified: false,
         };
         let window = w("5h", 5, 900.0, QuotaUnit::Messages);
         let usage = window_usage_at(&[entry], "anthropic", &window, None, None, now);
@@ -678,6 +684,8 @@ mod tests {
             tags: crate::ledger::FinOpsTags::default(),
             billing: None,
             estimated_cost_usd: None,
+            served_model_claimed: None,
+            provider_identity_verified: false,
         };
         // 300 + 200 (+ a nonzero `calls` on one row to prove it's ignored
         // for tokens) + 400 + 100 == 1000 tokens.
@@ -708,6 +716,8 @@ mod tests {
             tags: crate::ledger::FinOpsTags::default(),
             billing: None,
             estimated_cost_usd: None,
+            served_model_claimed: None,
+            provider_identity_verified: false,
         };
         let plan = SubscriptionPlan {
             monthly_fee_usd: 200.0,
@@ -788,6 +798,8 @@ mod tests {
             tags: crate::ledger::FinOpsTags::default(),
             billing: None,
             estimated_cost_usd: None,
+            served_model_claimed: None,
+            provider_identity_verified: false,
         };
         let new_month_entry = Entry {
             ts_utc: Utc.with_ymd_and_hms(2026, 11, 1, 0, 0, 1).unwrap(),
@@ -803,6 +815,8 @@ mod tests {
             tags: crate::ledger::FinOpsTags::default(),
             billing: None,
             estimated_cost_usd: None,
+            served_model_claimed: None,
+            provider_identity_verified: false,
         };
         let entries = vec![prev_month_entry, new_month_entry];
         let out = plan_usage_for_catalog_provider_at(
@@ -867,6 +881,8 @@ mod tests {
             tags: crate::ledger::FinOpsTags::default(),
             billing: None,
             estimated_cost_usd: None,
+            served_model_claimed: None,
+            provider_identity_verified: false,
         };
         // A row 29 days ago is in-window; 31 days ago, just past the
         // trailing-30-day edge, is not.
@@ -928,6 +944,8 @@ mod tests {
             tags: crate::ledger::FinOpsTags::default(),
             billing: None,
             estimated_cost_usd: None,
+            served_model_claimed: None,
+            provider_identity_verified: false,
         };
         let out = plan_usage(&[new_month_entry], "minimax-sub", &plan, &cat);
         assert_eq!(out[0].used, 40.0, "a wall-clock scan starts in month M and cannot see month M+2; age two months of clock drift between fixture and scan is what the injected form eliminates");
@@ -972,6 +990,8 @@ mod tests {
             tags: crate::ledger::FinOpsTags::default(),
             billing: None,
             estimated_cost_usd: None,
+            served_model_claimed: None,
+            provider_identity_verified: false,
         };
         let per_call = amortized_per_call(&[edge_row], "anthropic", &plan, &cat);
         assert!(

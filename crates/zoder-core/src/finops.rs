@@ -883,6 +883,8 @@ mod tests {
             tags: crate::ledger::FinOpsTags::default(),
             billing: None,
             estimated_cost_usd: None,
+            served_model_claimed: None,
+            provider_identity_verified: false,
         })
         .unwrap();
     }
@@ -977,6 +979,8 @@ mod tests {
             tags: FinOpsTags::default(),
             billing: None,
             estimated_cost_usd: None,
+            served_model_claimed: None,
+            provider_identity_verified: false,
         };
         entry.tags.caller = Some("ci".into());
         entry.tags.task = Some("review".into());
@@ -1067,6 +1071,8 @@ mod tests {
             tags: crate::ledger::FinOpsTags::default(),
             billing: None,
             estimated_cost_usd: None,
+            served_model_claimed: None,
+            provider_identity_verified: false,
         };
         led.record(&unknown).unwrap();
         let since = chrono::NaiveDate::from_ymd_opt(2026, 6, 1)
@@ -1235,6 +1241,8 @@ mod tests {
             tags: FinOpsTags::default(),
             billing: None,
             estimated_cost_usd: None,
+            served_model_claimed: None,
+            provider_identity_verified: false,
         };
         led.record(&compacted).unwrap();
         compacted.calls = u64::MAX;
