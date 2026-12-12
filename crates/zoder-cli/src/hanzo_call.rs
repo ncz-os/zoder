@@ -82,6 +82,26 @@ pub struct EmptyCompletionRetry {
     pub max_tokens: u32,
 }
 
+impl EmptyCompletionRetry {
+    /// Whether retrying at these parameters would actually change the request
+    /// the caller currently holds. A retry whose effort AND token ceiling are
+    /// both identical to the current request is a no-op: the provider would
+    /// answer the same way and the retry budget would be consumed for nothing.
+    /// The caller MUST treat a `false` result as terminal (do not retry) rather
+    /// than spend an attempt on a guaranteed-identical request.
+    pub fn changes_request(&self, current_effort: Option<&str>, current_max_tokens: u32) -> bool {
+        // Compare case-insensitively: the reviewer path lowercases efforts, so
+        // "Medium" and "medium" are the same setting.
+        let effort_same = match (self.reasoning_effort.as_deref(), current_effort) {
+            (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+            (None, None) => true,
+            _ => false,
+        };
+        let tokens_same = self.max_tokens == current_max_tokens;
+        !effort_same || !tokens_same
+    }
+}
+
 /// Build the ONE allowed empty-completion retry: lower the reasoning effort
 /// when one was set, otherwise raise `max_tokens` (measured: 8000 failed on a
 /// ~10k-token diff; `reasoning_effort` "low" with 24000 worked).
@@ -277,7 +297,53 @@ mod tests {
                 "retry must set an effort (effort {:?})",
                 effort
             );
+            // The predicate the retry sites consult: the retry must change the
+            // request the caller currently holds, so a future tweak can never
+            // silently produce a no-op retry that burns the budget.
+            assert!(
+                retry.changes_request(effort, original_tokens),
+                "retry must change the request (effort {:?}, tokens {})",
+                effort,
+                original_tokens
+            );
         }
+    }
+
+    #[test]
+    fn changes_request_flags_an_identical_retry() {
+        // An identical retry (same effort AND same token ceiling) is a no-op:
+        // the provider would answer the same way and the retry budget would be
+        // consumed for nothing. The predicate must report `false` so the caller
+        // treats it as terminal instead of spending an attempt.
+        let identical = EmptyCompletionRetry {
+            reasoning_effort: Some("medium".to_string()),
+            max_tokens: 8000,
+        };
+        assert!(!identical.changes_request(Some("medium"), 8000));
+        // Case-insensitive: "Medium" == "medium".
+        let case_variant = EmptyCompletionRetry {
+            reasoning_effort: Some("medium".to_string()),
+            max_tokens: 8000,
+        };
+        assert!(!case_variant.changes_request(Some("Medium"), 8000));
+        // A raised token ceiling alone changes the request.
+        let tokens_raised = EmptyCompletionRetry {
+            reasoning_effort: Some("medium".to_string()),
+            max_tokens: 24000,
+        };
+        assert!(tokens_raised.changes_request(Some("medium"), 8000));
+        // A lowered effort alone changes the request.
+        let effort_lowered = EmptyCompletionRetry {
+            reasoning_effort: Some("low".to_string()),
+            max_tokens: 8000,
+        };
+        assert!(effort_lowered.changes_request(Some("medium"), 8000));
+        // Setting an effort where none was set changes the request.
+        let effort_set = EmptyCompletionRetry {
+            reasoning_effort: Some("low".to_string()),
+            max_tokens: 8000,
+        };
+        assert!(effort_set.changes_request(None, 8000));
     }
 
     #[test]

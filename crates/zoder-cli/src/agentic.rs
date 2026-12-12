@@ -2827,20 +2827,26 @@ async fn dispatch_reviewer_for_model(
                         req.reasoning_effort.as_deref(),
                         req.max_tokens,
                     );
-                    if !cli.quiet {
-                        crate::oplog!(
-                            "zoder",
-                            "[zoder] reviewer {model}: empty_completion (retry {}/{} at effort {:?} max_tokens {})",
-                            attempt + 1,
-                            cli.retries,
-                            retry.reasoning_effort,
-                            retry.max_tokens
-                        );
+                    // A retry whose effort AND token ceiling are identical to
+                    // the current request is a no-op the provider would answer
+                    // the same way; do NOT spend the retry budget on it. Fail
+                    // terminally below instead (fall through to the break).
+                    if retry.changes_request(req.reasoning_effort.as_deref(), req.max_tokens) {
+                        if !cli.quiet {
+                            crate::oplog!(
+                                "zoder",
+                                "[zoder] reviewer {model}: empty_completion (retry {}/{} at effort {:?} max_tokens {})",
+                                attempt + 1,
+                                cli.retries,
+                                retry.reasoning_effort,
+                                retry.max_tokens
+                            );
+                        }
+                        req.reasoning_effort = retry.reasoning_effort;
+                        req.max_tokens = retry.max_tokens;
+                        attempt += 1;
+                        continue;
                     }
-                    req.reasoning_effort = retry.reasoning_effort;
-                    req.max_tokens = retry.max_tokens;
-                    attempt += 1;
-                    continue;
                 }
                 break (r, ledger_reservation);
             }
@@ -2938,7 +2944,14 @@ async fn dispatch_reviewer_for_model(
                                 return Err(ReviewerError::fallback_worthy_from(e));
                             }
                             crate::hanzo_call::HanzoCallOutcome::Transient => {
-                                // One retry after a short backoff.
+                                // One retry after a short backoff. `attempt`
+                                // is the SHARED per-dispatch retry budget: the
+                                // Transient arm, the empty-completion Decode
+                                // arm, and the success-path empty-completion
+                                // guard all gate on the same `attempt <
+                                // cli.retries` and each increment it exactly
+                                // once per retry, so the total retries across
+                                // all arms can never exceed `cli.retries`.
                                 if attempt < cli.retries {
                                     tokio::time::sleep(crate::hanzo_call::TRANSIENT_BACKOFF).await;
                                     attempt += 1;
@@ -2958,21 +2971,27 @@ async fn dispatch_reviewer_for_model(
                             req.reasoning_effort.as_deref(),
                             req.max_tokens,
                         );
-                        if !cli.quiet {
-                            crate::oplog!(
-                                "zoder",
-                                "[zoder] reviewer {model}: empty_completion (retry {}/{} at effort {:?} max_tokens {})",
-                                attempt + 1,
-                                cli.retries,
-                                retry.reasoning_effort,
-                                retry.max_tokens
-                            );
+                        // A retry whose effort AND token ceiling are identical
+                        // to the current request is a no-op the provider would
+                        // answer the same way; do NOT spend the retry budget on
+                        // it. Fall through to the terminal failure below.
+                        if retry.changes_request(req.reasoning_effort.as_deref(), req.max_tokens) {
+                            if !cli.quiet {
+                                crate::oplog!(
+                                    "zoder",
+                                    "[zoder] reviewer {model}: empty_completion (retry {}/{} at effort {:?} max_tokens {})",
+                                    attempt + 1,
+                                    cli.retries,
+                                    retry.reasoning_effort,
+                                    retry.max_tokens
+                                );
+                            }
+                            // Rebuild the request with the retry's effort/tokens.
+                            req.reasoning_effort = retry.reasoning_effort;
+                            req.max_tokens = retry.max_tokens;
+                            attempt += 1;
+                            continue;
                         }
-                        // Rebuild the request with the retry's effort/tokens.
-                        req.reasoning_effort = retry.reasoning_effort;
-                        req.max_tokens = retry.max_tokens;
-                        attempt += 1;
-                        continue;
                     }
                 }
                 if e.emitted {
