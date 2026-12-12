@@ -1928,63 +1928,94 @@ impl ScratchManager {
             return None;
         }
 
-        let cwd = std::env::current_dir().ok()?;
+        let cwd = std::fs::canonicalize(std::env::current_dir().ok()?).ok()?;
 
-        // The workspace base: `HIVE_WORKSPACE_ROOT`, `ZODER_WORKSPACE_ROOT`, or
-        // `WORKSPACE_ROOT` names the directory that CONTAINS the per-job
-        // workspaces, so the job workspace is `<base>/<job_id>`; the fallback is
-        // `<home>/hive-workspaces`, resolved through the shared config-home
-        // rules (`ZODER_HOME`/`dirs::home_dir`) so a relocated home is
-        // honoured. A base that already ends in `hive-workspaces` is used as
-        // given (the two shapes name the same directory); any other base gets
-        // `hive-workspaces` appended. An unresolvable base means "no job
-        // workspace", never an error — the caller treats `None` as the
-        // standalone default.
-        let workspace_root = match std::env::var("HIVE_WORKSPACE_ROOT")
-            .ok()
-            .or_else(|| std::env::var("ZODER_WORKSPACE_ROOT").ok())
-            .or_else(|| std::env::var("WORKSPACE_ROOT").ok())
-            .map(PathBuf::from)
-        {
-            Some(base) => {
-                if base.file_name().is_some_and(|n| n == "hive-workspaces") {
-                    base
-                } else {
-                    base.join("hive-workspaces")
-                }
+        // The directories that may CONTAIN the per-job workspaces, tried in
+        // order; the first whose `<container>/<job_id>` exists and holds the
+        // cwd names the job workspace. The layout is the host's, not
+        // zoder's: the fleet puts workspaces on the home filesystem or on an
+        // offload disk, one root per worker slot
+        // (`<mount>/hive-workspaces/hive-worker-slot-N/<job_id>`), so no
+        // single shape can be assumed.
+        for container in Self::hive_workspace_containers() {
+            // Canonicalize the container FIRST to resolve any symlinks. An
+            // unresolvable container (missing directory) is skipped, never
+            // an error.
+            let Ok(container) = std::fs::canonicalize(&container) else {
+                continue;
+            };
+            // Join with job_id (already validated to be safe), then confirm
+            // the workspace is still inside the container after
+            // canonicalization.
+            let Ok(workspace) = std::fs::canonicalize(container.join(&job_id)) else {
+                continue;
+            };
+            if workspace.strip_prefix(&container).is_err() {
+                continue;
             }
-            None => {
-                let home = crate::config::Config::resolve_home()
-                    .ok()
-                    .or_else(dirs::home_dir)?;
-                home.join("hive-workspaces")
+            // Proper prefix validation: the workspace must be a proper prefix
+            // of the cwd. `strip_prefix` checks the component boundary.
+            if cwd.strip_prefix(&workspace).is_ok() {
+                return Some((workspace, job_id));
+            }
+        }
+        None
+    }
+
+    /// Candidate containers of the per-job workspaces, in precedence order.
+    ///
+    /// * `HIVE_WORKSPACE_ROOT` then `ZODER_WORKSPACE_ROOT` (the explicit,
+    ///   zoder-side overrides, as before) name a BASE: a base that already
+    ///   ends in `hive-workspaces` is used as given, any other base gets
+    ///   `hive-workspaces` appended; the base itself is the second candidate
+    ///   (a root that holds job directories directly).
+    /// * `WORKSPACE_ROOT` is the hive worker's own variable and names the
+    ///   container itself (the worker clones into `$WORKSPACE_ROOT/<job_id>`),
+    ///   so it is used as given; on a managed host that is
+    ///   `<workspaces>/hive-worker-slot-N`. The older reading (a base that
+    ///   gets `hive-workspaces` appended) is kept as a later candidate.
+    /// * Last the default `<home>/hive-workspaces`, resolved through the
+    ///   shared config-home rules (`ZODER_HOME`/`dirs::home_dir`) so a
+    ///   relocated home is honoured.
+    ///
+    /// A candidate only wins when `<container>/<job_id>` exists and holds the
+    /// cwd, so an earlier root that does not hold this job never hides a later
+    /// one that does.
+    fn hive_workspace_containers() -> Vec<PathBuf> {
+        fn base_forms(base: PathBuf) -> Vec<PathBuf> {
+            if base.file_name().is_some_and(|n| n == "hive-workspaces") {
+                vec![base]
+            } else {
+                vec![base.join("hive-workspaces"), base]
+            }
+        }
+        let mut out: Vec<PathBuf> = Vec::new();
+        let mut push = |path: PathBuf| {
+            if !out.contains(&path) {
+                out.push(path);
             }
         };
-
-        // Canonicalize workspace_root FIRST to resolve any symlinks in the
-        // base path. An unresolvable base (missing directory) means "no job
-        // workspace", never an error.
-        let workspace_root = std::fs::canonicalize(&workspace_root).ok()?;
-
-        // Join with job_id (already validated to be safe)
-        let workspace = workspace_root.join(&job_id);
-
-        // Canonicalize the full workspace path and cwd
-        let workspace = std::fs::canonicalize(&workspace).ok()?;
-        let cwd = std::fs::canonicalize(&cwd).ok()?;
-
-        // Verify workspace is still within workspace_root after canonicalization
-        if workspace.strip_prefix(&workspace_root).is_err() {
-            return None;
+        for name in ["HIVE_WORKSPACE_ROOT", "ZODER_WORKSPACE_ROOT"] {
+            if let Some(base) = std::env::var_os(name).filter(|v| !v.is_empty()) {
+                for form in base_forms(PathBuf::from(base)) {
+                    push(form);
+                }
+            }
         }
-
-        // Proper prefix validation: workspace must be a proper prefix of cwd
-        // Use strip_prefix which validates the boundary correctly
-        if cwd.strip_prefix(&workspace).is_ok() {
-            Some((workspace, job_id))
-        } else {
-            None
+        if let Some(root) = std::env::var_os("WORKSPACE_ROOT").filter(|v| !v.is_empty()) {
+            let root = PathBuf::from(root);
+            push(root.clone());
+            for form in base_forms(root) {
+                push(form);
+            }
         }
+        if let Some(home) = crate::config::Config::resolve_home()
+            .ok()
+            .or_else(dirs::home_dir)
+        {
+            push(home.join("hive-workspaces"));
+        }
+        out
     }
 
     /// The root this manager sweeps.
@@ -4287,6 +4318,172 @@ mod tests {
         if let Some(prev) = prev_cwd {
             std::env::set_current_dir(prev).ok();
         }
+    }
+
+    /// Run `f` with the hive workspace env vars cleared, then set as given,
+    /// and the cwd moved to `cwd`; the cwd is restored afterwards.
+    fn with_hive_workspace_env<R>(
+        env: &mut EnvGuard,
+        vars: &[(&str, &Path)],
+        job_id: &str,
+        cwd: &Path,
+        f: impl FnOnce() -> R,
+    ) -> R {
+        for name in [
+            "HIVE_WORKSPACE_ROOT",
+            "ZODER_WORKSPACE_ROOT",
+            "WORKSPACE_ROOT",
+            "ZODER_JOB_ID",
+        ] {
+            env.unset(name);
+        }
+        for (name, value) in vars {
+            env.set(name, value);
+        }
+        env.set("HIVE_JOB_ID", job_id);
+        // Restores the cwd even when `f` panics, so one failing test cannot
+        // leave the process inside a directory the next test cannot use.
+        struct CwdGuard(Option<PathBuf>);
+        impl Drop for CwdGuard {
+            fn drop(&mut self) {
+                if let Some(prev) = self.0.take() {
+                    std::env::set_current_dir(prev).ok();
+                }
+            }
+        }
+        let _restore = CwdGuard(std::env::current_dir().ok());
+        std::env::set_current_dir(cwd).unwrap();
+        f()
+    }
+
+    #[test]
+    fn test_hive_job_scratch_root_follows_the_workers_per_slot_workspace_root() {
+        // The fleet sets the worker's `WORKSPACE_ROOT` to a per-slot root
+        // (`<mount>/hive-workspaces/hive-worker-slot-N`, on the home
+        // filesystem or on an offload disk) and the worker clones into
+        // `$WORKSPACE_ROOT/<job_id>`. The scratch root must follow that
+        // layout wherever the disk is mounted; reading `WORKSPACE_ROOT` as a
+        // base that gets `hive-workspaces` appended found no workspace at
+        // all, so a job's scratch silently went to `~/.zoder/scratch`.
+        let _guard = cwd_and_hive_env_lock().lock().unwrap();
+        let mut env = EnvGuard::new();
+        let Some(temp_dir) = test_root(&mut env) else {
+            eprintln!("scratch test skipped: no non-tmpfs temp root available");
+            return;
+        };
+        let job_id = "01a2c0de-1234";
+        let slot_root = temp_dir
+            .path()
+            .join("offload-mount")
+            .join("hive-workspaces")
+            .join("hive-worker-slot-3");
+        let workspace = slot_root.join(job_id);
+        let nested = workspace.join("crates").join("inner");
+        fs::create_dir_all(&nested).unwrap();
+        let canonical = fs::canonicalize(&workspace).unwrap();
+
+        // At the workspace itself and from a directory below it.
+        for cwd in [&workspace, &nested] {
+            let root = with_hive_workspace_env(
+                &mut env,
+                &[("WORKSPACE_ROOT", slot_root.as_path())],
+                job_id,
+                cwd,
+                ScratchManager::hive_job_scratch_root,
+            );
+            assert_eq!(root, Some(canonical.join(".scratch")), "cwd {cwd:?}");
+        }
+    }
+
+    #[test]
+    fn test_hive_job_scratch_root_still_reads_a_workspace_root_base() {
+        // The older reading stays: `WORKSPACE_ROOT` (or `HIVE_WORKSPACE_ROOT`)
+        // naming a base that holds `hive-workspaces`, and a root that holds
+        // the job directories directly.
+        let _guard = cwd_and_hive_env_lock().lock().unwrap();
+        let mut env = EnvGuard::new();
+        let Some(temp_dir) = test_root(&mut env) else {
+            eprintln!("scratch test skipped: no non-tmpfs temp root available");
+            return;
+        };
+        let job_id = "job-base-form";
+        let base = temp_dir.path().join("base");
+        let workspace = base.join("hive-workspaces").join(job_id);
+        fs::create_dir_all(&workspace).unwrap();
+        let canonical = fs::canonicalize(&workspace).unwrap();
+        for name in [
+            "WORKSPACE_ROOT",
+            "HIVE_WORKSPACE_ROOT",
+            "ZODER_WORKSPACE_ROOT",
+        ] {
+            let root = with_hive_workspace_env(
+                &mut env,
+                &[(name, base.as_path())],
+                job_id,
+                &workspace,
+                ScratchManager::hive_job_scratch_root,
+            );
+            assert_eq!(root, Some(canonical.join(".scratch")), "{name} as a base");
+        }
+
+        let direct = temp_dir.path().join("direct-root");
+        let direct_workspace = direct.join(job_id);
+        fs::create_dir_all(&direct_workspace).unwrap();
+        let canonical_direct = fs::canonicalize(&direct_workspace).unwrap();
+        let root = with_hive_workspace_env(
+            &mut env,
+            &[("HIVE_WORKSPACE_ROOT", direct.as_path())],
+            job_id,
+            &direct_workspace,
+            ScratchManager::hive_job_scratch_root,
+        );
+        assert_eq!(root, Some(canonical_direct.join(".scratch")));
+    }
+
+    #[test]
+    fn test_hive_job_scratch_root_skips_a_root_that_does_not_hold_the_job() {
+        // A stale or unrelated root earlier in the list must not hide the
+        // real one, and a cwd outside every candidate's job directory is
+        // still not a job workspace.
+        let _guard = cwd_and_hive_env_lock().lock().unwrap();
+        let mut env = EnvGuard::new();
+        let Some(temp_dir) = test_root(&mut env) else {
+            eprintln!("scratch test skipped: no non-tmpfs temp root available");
+            return;
+        };
+        let job_id = "job-skip";
+        let stale = temp_dir.path().join("stale-base");
+        fs::create_dir_all(&stale).unwrap();
+        let slot_root = temp_dir
+            .path()
+            .join("hive-workspaces")
+            .join("hive-worker-slot-1");
+        let workspace = slot_root.join(job_id);
+        fs::create_dir_all(&workspace).unwrap();
+        let canonical = fs::canonicalize(&workspace).unwrap();
+        let root = with_hive_workspace_env(
+            &mut env,
+            &[
+                ("HIVE_WORKSPACE_ROOT", stale.as_path()),
+                ("WORKSPACE_ROOT", slot_root.as_path()),
+            ],
+            job_id,
+            &workspace,
+            ScratchManager::hive_job_scratch_root,
+        );
+        assert_eq!(root, Some(canonical.join(".scratch")));
+
+        // The same env with a cwd that is NOT inside the job directory.
+        let elsewhere = temp_dir.path().join("elsewhere");
+        fs::create_dir_all(&elsewhere).unwrap();
+        let root = with_hive_workspace_env(
+            &mut env,
+            &[("WORKSPACE_ROOT", slot_root.as_path())],
+            job_id,
+            &elsewhere,
+            ScratchManager::hive_job_scratch_root,
+        );
+        assert_eq!(root, None);
     }
 
     #[test]
