@@ -1037,7 +1037,7 @@ impl ScratchDir {
     ///
     /// A measurement failure (the directory vanished mid-run, an I/O error)
     /// is returned as an error instead of silently reporting 0 bytes: a
-    /// false 0 would bypass cap enforcement and corrupt the ledger.
+    /// false 0 would skip cap enforcement and corrupt the ledger.
     pub fn touch(&self) -> Result<u64> {
         let size = dir_size_impl(&self.path)
             .with_context(|| format!("failed to measure scratch dir {}", self.path.display()))?;
@@ -1920,7 +1920,7 @@ impl ScratchManager {
             .or_else(|| std::env::var("ZODER_JOB_ID").ok())
             .filter(|s| !s.is_empty())?;
 
-        // Validate job_id: alphanumeric, dash, underscore only (no path traversal)
+        // Validate job_id: alphanumeric, dash, underscore only (no path separators)
         if !job_id
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
