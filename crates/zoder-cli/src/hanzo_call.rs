@@ -248,6 +248,39 @@ mod tests {
     }
 
     #[test]
+    fn empty_completion_retry_always_changes_the_request() {
+        // The retry contract in `dispatch_reviewer_for_model`: after an
+        // empty completion the caller overwrites `req.reasoning_effort` and
+        // `req.max_tokens` with this retry's values and `continue`s, so the
+        // NEXT attempt sends the new parameters — never the originals. That
+        // only works if the retry's parameters differ from whatever the
+        // caller had. Prove it for every effort the reviewer path can carry,
+        // so a future "lower the effort" tweak can never silently become a
+        // no-op that re-sends the identical request.
+        for effort in [Some("high"), Some("medium"), Some("low"), None] {
+            let original_tokens = 8000u32;
+            let retry = empty_completion_retry(effort, original_tokens);
+            // The token ceiling must strictly increase, so the retry is not
+            // the same request re-sent. (This holds even when the effort is
+            // already at the floor and cannot drop further: the raised token
+            // ceiling alone makes the retried request distinct.)
+            assert!(
+                retry.max_tokens > original_tokens,
+                "retry max_tokens {} must exceed the original {} (effort {:?})",
+                retry.max_tokens,
+                original_tokens,
+                effort
+            );
+            // The effort must be set (the reviewer path always sets one).
+            assert!(
+                retry.reasoning_effort.is_some(),
+                "retry must set an effort (effort {:?})",
+                effort
+            );
+        }
+    }
+
+    #[test]
     fn classifies_hanzo_responses() {
         assert_eq!(
             classify_hanzo_response(200, "{}"),
