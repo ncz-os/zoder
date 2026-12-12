@@ -2070,6 +2070,18 @@
   },
   "w_swe": 1.0
  },
+ "gpt-6-3-astra": {
+  "agentic_score": 0.682,
+  "capability": {
+   "terminal_bench": {
+    "acc": 68.18,
+    "date": "2026-12-11",
+    "harness": "Codex",
+    "source": "terminal-bench"
+   }
+  },
+  "w_swe": 0.841
+ },
  "gpt-6-astra": {
   "agentic_score": 0.732,
   "arena_coding_elo": 1764.7,

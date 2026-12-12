@@ -1,29 +1,29 @@
 {
   "overlay": {
     "age_days": 0,
-    "built_at": "2026-12-11T09:07:32Z",
-    "candidate_models_with_score": 219,
-    "models_with_score": 219,
+    "built_at": "2026-12-12T09:07:37Z",
+    "candidate_models_with_score": 220,
+    "models_with_score": 220,
     "reason": "",
     "stale": false
   },
   "overlay_age_days": 0,
   "overlay_stale": false,
   "prices": {
-    "catalog_models": 4927,
-    "generated": "2026-12-11",
+    "catalog_models": 4922,
+    "generated": "2026-12-12",
     "litellm": {
-      "models": 4475,
+      "models": 4477,
       "ok": true,
       "reason": ""
     },
     "ok": true,
     "openrouter": {
-      "added": 453,
+      "added": 446,
       "ok": true,
       "reason": ""
     },
-    "previous_catalog_models": 4926
+    "previous_catalog_models": 4927
   },
   "schema": 2,
   "sources": [
@@ -79,5 +79,5 @@
       "reason": ""
     }
   ],
-  "ts": "2026-12-11T09:07:32Z"
+  "ts": "2026-12-12T09:07:37Z"
 }
