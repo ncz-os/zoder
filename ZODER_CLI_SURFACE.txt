@@ -59,6 +59,7 @@ Commands:
   mcp-server          Run the local MCP server over stdio. This is the same server as the standalone `zoder-mcp-server` binary, including routing and SOP tools. Global routing/agent flags do not affect the server protocol
   completions         Generate shell completions (bash|zsh|fish|powershell|elvish)
   gate                Run the CI-parity gate against the current repo (or `--root DIR`). Detects ecosystems (Rust/Node/Python/Go), derives a plan from the repo's marker files + baseline OSS-hygiene defaults, runs it under the managed-tool bundle (cargo-deny, cargo-audit, osv-scanner, gitleaks, cyclonedx, govulncheck, pip-audit), and prints the honest-degradation GateReport. The default mode is `strict` (fail-closed); `--local-iterate` records skips instead of failing (use only for inner-loop speed; never to bypass the gate). Exits 0 only when the gate is Green. See `docs/CI-PARITY-GATE.md`
+  scratch             Manage the scratch directory space (ls/usage/reap/status/reap-command)
   help                Print this message or the help of the given subcommand(s)
 
 Arguments:
@@ -120,6 +121,20 @@ Options:
 
       --request-timeout <SECS>
           Provider request timeout in seconds. Includes upstream queue time before generation starts. Precedence: CLI > config request_timeout_s > ZODER_TIMEOUT_S > 120
+
+      --max-runtime-s <SECS>
+          Job-level wall-clock watchdog for `loop` and `review`, in seconds.
+          
+          Unlike `--loop-timeout` (one author/check/review phase) or `--deadline` (the loop's cooperative whole-run deadline), this watchdog bounds the entire process. When it expires, zoder writes one structured JSON diagnostic line to stderr and the watchdog ledger, then exits 71. Unset (and `0`) keeps the watchdog disabled. Fleet workers should set `ZODER_MAX_RUNTIME_S=6900` for a 7,200-second job budget.
+          
+          The environment variable is read ONLY on the `review`/`loop` dispatch, through the tolerant `runtime_watchdog::config_from_sources`; it is deliberately NOT a clap `env` default, because clap validates env values on EVERY invocation: a stray `ZODER_MAX_RUNTIME_S=7h` in a fleet worker image would then fail `zoder models`, `zoder status` and every other command with a parse error, instead of ignoring the typo on the one budget that reads it.
+
+      --max-idle-s <SECS>
+          Job-level idle watchdog for `loop` and `review`, in seconds.
+          
+          Activity means provider I/O, a tool call/result, a file write, or a phase/session transition observed by the command. If none occurs within this window, zoder writes the same structured diagnostic as `--max-runtime-s` and exits 71. Unset (and `0`) keeps this watchdog disabled. A fleet value such as `ZODER_MAX_IDLE_S=600` is recommended together with a positive runtime budget.
+          
+          Like `--max-runtime-s`, the environment variable is read only by the tolerant `review`/`loop` dispatch path and is deliberately NOT a clap `env` default (a malformed value must not break every zoder command).
 
   -C, --cd <DIR>
           Working directory for the agentic run (codex `-C`). Default: current dir
@@ -323,6 +338,20 @@ Options:
       --request-timeout <SECS>
           Provider request timeout in seconds. Includes upstream queue time before generation starts. Precedence: CLI > config request_timeout_s > ZODER_TIMEOUT_S > 120
 
+      --max-runtime-s <SECS>
+          Job-level wall-clock watchdog for `loop` and `review`, in seconds.
+          
+          Unlike `--loop-timeout` (one author/check/review phase) or `--deadline` (the loop's cooperative whole-run deadline), this watchdog bounds the entire process. When it expires, zoder writes one structured JSON diagnostic line to stderr and the watchdog ledger, then exits 71. Unset (and `0`) keeps the watchdog disabled. Fleet workers should set `ZODER_MAX_RUNTIME_S=6900` for a 7,200-second job budget.
+          
+          The environment variable is read ONLY on the `review`/`loop` dispatch, through the tolerant `runtime_watchdog::config_from_sources`; it is deliberately NOT a clap `env` default, because clap validates env values on EVERY invocation: a stray `ZODER_MAX_RUNTIME_S=7h` in a fleet worker image would then fail `zoder models`, `zoder status` and every other command with a parse error, instead of ignoring the typo on the one budget that reads it.
+
+      --max-idle-s <SECS>
+          Job-level idle watchdog for `loop` and `review`, in seconds.
+          
+          Activity means provider I/O, a tool call/result, a file write, or a phase/session transition observed by the command. If none occurs within this window, zoder writes the same structured diagnostic as `--max-runtime-s` and exits 71. Unset (and `0`) keeps this watchdog disabled. A fleet value such as `ZODER_MAX_IDLE_S=600` is recommended together with a positive runtime budget.
+          
+          Like `--max-runtime-s`, the environment variable is read only by the tolerant `review`/`loop` dispatch path and is deliberately NOT a clap `env` default (a malformed value must not break every zoder command).
+
   -C, --cd <DIR>
           Working directory for the agentic run (codex `-C`). Default: current dir
 
@@ -492,6 +521,20 @@ Options:
 
       --request-timeout <SECS>
           Provider request timeout in seconds. Includes upstream queue time before generation starts. Precedence: CLI > config request_timeout_s > ZODER_TIMEOUT_S > 120
+
+      --max-runtime-s <SECS>
+          Job-level wall-clock watchdog for `loop` and `review`, in seconds.
+          
+          Unlike `--loop-timeout` (one author/check/review phase) or `--deadline` (the loop's cooperative whole-run deadline), this watchdog bounds the entire process. When it expires, zoder writes one structured JSON diagnostic line to stderr and the watchdog ledger, then exits 71. Unset (and `0`) keeps the watchdog disabled. Fleet workers should set `ZODER_MAX_RUNTIME_S=6900` for a 7,200-second job budget.
+          
+          The environment variable is read ONLY on the `review`/`loop` dispatch, through the tolerant `runtime_watchdog::config_from_sources`; it is deliberately NOT a clap `env` default, because clap validates env values on EVERY invocation: a stray `ZODER_MAX_RUNTIME_S=7h` in a fleet worker image would then fail `zoder models`, `zoder status` and every other command with a parse error, instead of ignoring the typo on the one budget that reads it.
+
+      --max-idle-s <SECS>
+          Job-level idle watchdog for `loop` and `review`, in seconds.
+          
+          Activity means provider I/O, a tool call/result, a file write, or a phase/session transition observed by the command. If none occurs within this window, zoder writes the same structured diagnostic as `--max-runtime-s` and exits 71. Unset (and `0`) keeps this watchdog disabled. A fleet value such as `ZODER_MAX_IDLE_S=600` is recommended together with a positive runtime budget.
+          
+          Like `--max-runtime-s`, the environment variable is read only by the tolerant `review`/`loop` dispatch path and is deliberately NOT a clap `env` default (a malformed value must not break every zoder command).
 
   -C, --cd <DIR>
           Working directory for the agentic run (codex `-C`). Default: current dir
@@ -663,6 +706,20 @@ Options:
       --request-timeout <SECS>
           Provider request timeout in seconds. Includes upstream queue time before generation starts. Precedence: CLI > config request_timeout_s > ZODER_TIMEOUT_S > 120
 
+      --max-runtime-s <SECS>
+          Job-level wall-clock watchdog for `loop` and `review`, in seconds.
+          
+          Unlike `--loop-timeout` (one author/check/review phase) or `--deadline` (the loop's cooperative whole-run deadline), this watchdog bounds the entire process. When it expires, zoder writes one structured JSON diagnostic line to stderr and the watchdog ledger, then exits 71. Unset (and `0`) keeps the watchdog disabled. Fleet workers should set `ZODER_MAX_RUNTIME_S=6900` for a 7,200-second job budget.
+          
+          The environment variable is read ONLY on the `review`/`loop` dispatch, through the tolerant `runtime_watchdog::config_from_sources`; it is deliberately NOT a clap `env` default, because clap validates env values on EVERY invocation: a stray `ZODER_MAX_RUNTIME_S=7h` in a fleet worker image would then fail `zoder models`, `zoder status` and every other command with a parse error, instead of ignoring the typo on the one budget that reads it.
+
+      --max-idle-s <SECS>
+          Job-level idle watchdog for `loop` and `review`, in seconds.
+          
+          Activity means provider I/O, a tool call/result, a file write, or a phase/session transition observed by the command. If none occurs within this window, zoder writes the same structured diagnostic as `--max-runtime-s` and exits 71. Unset (and `0`) keeps this watchdog disabled. A fleet value such as `ZODER_MAX_IDLE_S=600` is recommended together with a positive runtime budget.
+          
+          Like `--max-runtime-s`, the environment variable is read only by the tolerant `review`/`loop` dispatch path and is deliberately NOT a clap `env` default (a malformed value must not break every zoder command).
+
   -C, --cd <DIR>
           Working directory for the agentic run (codex `-C`). Default: current dir
 
@@ -832,6 +889,20 @@ Options:
 
       --request-timeout <SECS>
           Provider request timeout in seconds. Includes upstream queue time before generation starts. Precedence: CLI > config request_timeout_s > ZODER_TIMEOUT_S > 120
+
+      --max-runtime-s <SECS>
+          Job-level wall-clock watchdog for `loop` and `review`, in seconds.
+          
+          Unlike `--loop-timeout` (one author/check/review phase) or `--deadline` (the loop's cooperative whole-run deadline), this watchdog bounds the entire process. When it expires, zoder writes one structured JSON diagnostic line to stderr and the watchdog ledger, then exits 71. Unset (and `0`) keeps the watchdog disabled. Fleet workers should set `ZODER_MAX_RUNTIME_S=6900` for a 7,200-second job budget.
+          
+          The environment variable is read ONLY on the `review`/`loop` dispatch, through the tolerant `runtime_watchdog::config_from_sources`; it is deliberately NOT a clap `env` default, because clap validates env values on EVERY invocation: a stray `ZODER_MAX_RUNTIME_S=7h` in a fleet worker image would then fail `zoder models`, `zoder status` and every other command with a parse error, instead of ignoring the typo on the one budget that reads it.
+
+      --max-idle-s <SECS>
+          Job-level idle watchdog for `loop` and `review`, in seconds.
+          
+          Activity means provider I/O, a tool call/result, a file write, or a phase/session transition observed by the command. If none occurs within this window, zoder writes the same structured diagnostic as `--max-runtime-s` and exits 71. Unset (and `0`) keeps this watchdog disabled. A fleet value such as `ZODER_MAX_IDLE_S=600` is recommended together with a positive runtime budget.
+          
+          Like `--max-runtime-s`, the environment variable is read only by the tolerant `review`/`loop` dispatch path and is deliberately NOT a clap `env` default (a malformed value must not break every zoder command).
 
   -C, --cd <DIR>
           Working directory for the agentic run (codex `-C`). Default: current dir
@@ -1003,6 +1074,20 @@ Options:
       --request-timeout <SECS>
           Provider request timeout in seconds. Includes upstream queue time before generation starts. Precedence: CLI > config request_timeout_s > ZODER_TIMEOUT_S > 120
 
+      --max-runtime-s <SECS>
+          Job-level wall-clock watchdog for `loop` and `review`, in seconds.
+          
+          Unlike `--loop-timeout` (one author/check/review phase) or `--deadline` (the loop's cooperative whole-run deadline), this watchdog bounds the entire process. When it expires, zoder writes one structured JSON diagnostic line to stderr and the watchdog ledger, then exits 71. Unset (and `0`) keeps the watchdog disabled. Fleet workers should set `ZODER_MAX_RUNTIME_S=6900` for a 7,200-second job budget.
+          
+          The environment variable is read ONLY on the `review`/`loop` dispatch, through the tolerant `runtime_watchdog::config_from_sources`; it is deliberately NOT a clap `env` default, because clap validates env values on EVERY invocation: a stray `ZODER_MAX_RUNTIME_S=7h` in a fleet worker image would then fail `zoder models`, `zoder status` and every other command with a parse error, instead of ignoring the typo on the one budget that reads it.
+
+      --max-idle-s <SECS>
+          Job-level idle watchdog for `loop` and `review`, in seconds.
+          
+          Activity means provider I/O, a tool call/result, a file write, or a phase/session transition observed by the command. If none occurs within this window, zoder writes the same structured diagnostic as `--max-runtime-s` and exits 71. Unset (and `0`) keeps this watchdog disabled. A fleet value such as `ZODER_MAX_IDLE_S=600` is recommended together with a positive runtime budget.
+          
+          Like `--max-runtime-s`, the environment variable is read only by the tolerant `review`/`loop` dispatch path and is deliberately NOT a clap `env` default (a malformed value must not break every zoder command).
+
   -C, --cd <DIR>
           Working directory for the agentic run (codex `-C`). Default: current dir
 
@@ -1171,6 +1256,20 @@ Options:
 
       --request-timeout <SECS>
           Provider request timeout in seconds. Includes upstream queue time before generation starts. Precedence: CLI > config request_timeout_s > ZODER_TIMEOUT_S > 120
+
+      --max-runtime-s <SECS>
+          Job-level wall-clock watchdog for `loop` and `review`, in seconds.
+          
+          Unlike `--loop-timeout` (one author/check/review phase) or `--deadline` (the loop's cooperative whole-run deadline), this watchdog bounds the entire process. When it expires, zoder writes one structured JSON diagnostic line to stderr and the watchdog ledger, then exits 71. Unset (and `0`) keeps the watchdog disabled. Fleet workers should set `ZODER_MAX_RUNTIME_S=6900` for a 7,200-second job budget.
+          
+          The environment variable is read ONLY on the `review`/`loop` dispatch, through the tolerant `runtime_watchdog::config_from_sources`; it is deliberately NOT a clap `env` default, because clap validates env values on EVERY invocation: a stray `ZODER_MAX_RUNTIME_S=7h` in a fleet worker image would then fail `zoder models`, `zoder status` and every other command with a parse error, instead of ignoring the typo on the one budget that reads it.
+
+      --max-idle-s <SECS>
+          Job-level idle watchdog for `loop` and `review`, in seconds.
+          
+          Activity means provider I/O, a tool call/result, a file write, or a phase/session transition observed by the command. If none occurs within this window, zoder writes the same structured diagnostic as `--max-runtime-s` and exits 71. Unset (and `0`) keeps this watchdog disabled. A fleet value such as `ZODER_MAX_IDLE_S=600` is recommended together with a positive runtime budget.
+          
+          Like `--max-runtime-s`, the environment variable is read only by the tolerant `review`/`loop` dispatch path and is deliberately NOT a clap `env` default (a malformed value must not break every zoder command).
 
   -C, --cd <DIR>
           Working directory for the agentic run (codex `-C`). Default: current dir
@@ -1344,6 +1443,20 @@ Options:
       --request-timeout <SECS>
           Provider request timeout in seconds. Includes upstream queue time before generation starts. Precedence: CLI > config request_timeout_s > ZODER_TIMEOUT_S > 120
 
+      --max-runtime-s <SECS>
+          Job-level wall-clock watchdog for `loop` and `review`, in seconds.
+          
+          Unlike `--loop-timeout` (one author/check/review phase) or `--deadline` (the loop's cooperative whole-run deadline), this watchdog bounds the entire process. When it expires, zoder writes one structured JSON diagnostic line to stderr and the watchdog ledger, then exits 71. Unset (and `0`) keeps the watchdog disabled. Fleet workers should set `ZODER_MAX_RUNTIME_S=6900` for a 7,200-second job budget.
+          
+          The environment variable is read ONLY on the `review`/`loop` dispatch, through the tolerant `runtime_watchdog::config_from_sources`; it is deliberately NOT a clap `env` default, because clap validates env values on EVERY invocation: a stray `ZODER_MAX_RUNTIME_S=7h` in a fleet worker image would then fail `zoder models`, `zoder status` and every other command with a parse error, instead of ignoring the typo on the one budget that reads it.
+
+      --max-idle-s <SECS>
+          Job-level idle watchdog for `loop` and `review`, in seconds.
+          
+          Activity means provider I/O, a tool call/result, a file write, or a phase/session transition observed by the command. If none occurs within this window, zoder writes the same structured diagnostic as `--max-runtime-s` and exits 71. Unset (and `0`) keeps this watchdog disabled. A fleet value such as `ZODER_MAX_IDLE_S=600` is recommended together with a positive runtime budget.
+          
+          Like `--max-runtime-s`, the environment variable is read only by the tolerant `review`/`loop` dispatch path and is deliberately NOT a clap `env` default (a malformed value must not break every zoder command).
+
   -C, --cd <DIR>
           Working directory for the agentic run (codex `-C`). Default: current dir
 
@@ -1516,6 +1629,20 @@ Options:
       --request-timeout <SECS>
           Provider request timeout in seconds. Includes upstream queue time before generation starts. Precedence: CLI > config request_timeout_s > ZODER_TIMEOUT_S > 120
 
+      --max-runtime-s <SECS>
+          Job-level wall-clock watchdog for `loop` and `review`, in seconds.
+          
+          Unlike `--loop-timeout` (one author/check/review phase) or `--deadline` (the loop's cooperative whole-run deadline), this watchdog bounds the entire process. When it expires, zoder writes one structured JSON diagnostic line to stderr and the watchdog ledger, then exits 71. Unset (and `0`) keeps the watchdog disabled. Fleet workers should set `ZODER_MAX_RUNTIME_S=6900` for a 7,200-second job budget.
+          
+          The environment variable is read ONLY on the `review`/`loop` dispatch, through the tolerant `runtime_watchdog::config_from_sources`; it is deliberately NOT a clap `env` default, because clap validates env values on EVERY invocation: a stray `ZODER_MAX_RUNTIME_S=7h` in a fleet worker image would then fail `zoder models`, `zoder status` and every other command with a parse error, instead of ignoring the typo on the one budget that reads it.
+
+      --max-idle-s <SECS>
+          Job-level idle watchdog for `loop` and `review`, in seconds.
+          
+          Activity means provider I/O, a tool call/result, a file write, or a phase/session transition observed by the command. If none occurs within this window, zoder writes the same structured diagnostic as `--max-runtime-s` and exits 71. Unset (and `0`) keeps this watchdog disabled. A fleet value such as `ZODER_MAX_IDLE_S=600` is recommended together with a positive runtime budget.
+          
+          Like `--max-runtime-s`, the environment variable is read only by the tolerant `review`/`loop` dispatch path and is deliberately NOT a clap `env` default (a malformed value must not break every zoder command).
+
   -C, --cd <DIR>
           Working directory for the agentic run (codex `-C`). Default: current dir
 
@@ -1685,6 +1812,20 @@ Options:
 
       --request-timeout <SECS>
           Provider request timeout in seconds. Includes upstream queue time before generation starts. Precedence: CLI > config request_timeout_s > ZODER_TIMEOUT_S > 120
+
+      --max-runtime-s <SECS>
+          Job-level wall-clock watchdog for `loop` and `review`, in seconds.
+          
+          Unlike `--loop-timeout` (one author/check/review phase) or `--deadline` (the loop's cooperative whole-run deadline), this watchdog bounds the entire process. When it expires, zoder writes one structured JSON diagnostic line to stderr and the watchdog ledger, then exits 71. Unset (and `0`) keeps the watchdog disabled. Fleet workers should set `ZODER_MAX_RUNTIME_S=6900` for a 7,200-second job budget.
+          
+          The environment variable is read ONLY on the `review`/`loop` dispatch, through the tolerant `runtime_watchdog::config_from_sources`; it is deliberately NOT a clap `env` default, because clap validates env values on EVERY invocation: a stray `ZODER_MAX_RUNTIME_S=7h` in a fleet worker image would then fail `zoder models`, `zoder status` and every other command with a parse error, instead of ignoring the typo on the one budget that reads it.
+
+      --max-idle-s <SECS>
+          Job-level idle watchdog for `loop` and `review`, in seconds.
+          
+          Activity means provider I/O, a tool call/result, a file write, or a phase/session transition observed by the command. If none occurs within this window, zoder writes the same structured diagnostic as `--max-runtime-s` and exits 71. Unset (and `0`) keeps this watchdog disabled. A fleet value such as `ZODER_MAX_IDLE_S=600` is recommended together with a positive runtime budget.
+          
+          Like `--max-runtime-s`, the environment variable is read only by the tolerant `review`/`loop` dispatch path and is deliberately NOT a clap `env` default (a malformed value must not break every zoder command).
 
   -C, --cd <DIR>
           Working directory for the agentic run (codex `-C`). Default: current dir
@@ -1868,6 +2009,20 @@ Options:
 
       --request-timeout <SECS>
           Provider request timeout in seconds. Includes upstream queue time before generation starts. Precedence: CLI > config request_timeout_s > ZODER_TIMEOUT_S > 120
+
+      --max-runtime-s <SECS>
+          Job-level wall-clock watchdog for `loop` and `review`, in seconds.
+          
+          Unlike `--loop-timeout` (one author/check/review phase) or `--deadline` (the loop's cooperative whole-run deadline), this watchdog bounds the entire process. When it expires, zoder writes one structured JSON diagnostic line to stderr and the watchdog ledger, then exits 71. Unset (and `0`) keeps the watchdog disabled. Fleet workers should set `ZODER_MAX_RUNTIME_S=6900` for a 7,200-second job budget.
+          
+          The environment variable is read ONLY on the `review`/`loop` dispatch, through the tolerant `runtime_watchdog::config_from_sources`; it is deliberately NOT a clap `env` default, because clap validates env values on EVERY invocation: a stray `ZODER_MAX_RUNTIME_S=7h` in a fleet worker image would then fail `zoder models`, `zoder status` and every other command with a parse error, instead of ignoring the typo on the one budget that reads it.
+
+      --max-idle-s <SECS>
+          Job-level idle watchdog for `loop` and `review`, in seconds.
+          
+          Activity means provider I/O, a tool call/result, a file write, or a phase/session transition observed by the command. If none occurs within this window, zoder writes the same structured diagnostic as `--max-runtime-s` and exits 71. Unset (and `0`) keeps this watchdog disabled. A fleet value such as `ZODER_MAX_IDLE_S=600` is recommended together with a positive runtime budget.
+          
+          Like `--max-runtime-s`, the environment variable is read only by the tolerant `review`/`loop` dispatch path and is deliberately NOT a clap `env` default (a malformed value must not break every zoder command).
 
   -C, --cd <DIR>
           Working directory for the agentic run (codex `-C`). Default: current dir
@@ -2053,6 +2208,20 @@ Options:
       --request-timeout <SECS>
           Provider request timeout in seconds. Includes upstream queue time before generation starts. Precedence: CLI > config request_timeout_s > ZODER_TIMEOUT_S > 120
 
+      --max-runtime-s <SECS>
+          Job-level wall-clock watchdog for `loop` and `review`, in seconds.
+          
+          Unlike `--loop-timeout` (one author/check/review phase) or `--deadline` (the loop's cooperative whole-run deadline), this watchdog bounds the entire process. When it expires, zoder writes one structured JSON diagnostic line to stderr and the watchdog ledger, then exits 71. Unset (and `0`) keeps the watchdog disabled. Fleet workers should set `ZODER_MAX_RUNTIME_S=6900` for a 7,200-second job budget.
+          
+          The environment variable is read ONLY on the `review`/`loop` dispatch, through the tolerant `runtime_watchdog::config_from_sources`; it is deliberately NOT a clap `env` default, because clap validates env values on EVERY invocation: a stray `ZODER_MAX_RUNTIME_S=7h` in a fleet worker image would then fail `zoder models`, `zoder status` and every other command with a parse error, instead of ignoring the typo on the one budget that reads it.
+
+      --max-idle-s <SECS>
+          Job-level idle watchdog for `loop` and `review`, in seconds.
+          
+          Activity means provider I/O, a tool call/result, a file write, or a phase/session transition observed by the command. If none occurs within this window, zoder writes the same structured diagnostic as `--max-runtime-s` and exits 71. Unset (and `0`) keeps this watchdog disabled. A fleet value such as `ZODER_MAX_IDLE_S=600` is recommended together with a positive runtime budget.
+          
+          Like `--max-runtime-s`, the environment variable is read only by the tolerant `review`/`loop` dispatch path and is deliberately NOT a clap `env` default (a malformed value must not break every zoder command).
+
   -C, --cd <DIR>
           Working directory for the agentic run (codex `-C`). Default: current dir
 
@@ -2231,6 +2400,20 @@ Options:
       --request-timeout <SECS>
           Provider request timeout in seconds. Includes upstream queue time before generation starts. Precedence: CLI > config request_timeout_s > ZODER_TIMEOUT_S > 120
 
+      --max-runtime-s <SECS>
+          Job-level wall-clock watchdog for `loop` and `review`, in seconds.
+          
+          Unlike `--loop-timeout` (one author/check/review phase) or `--deadline` (the loop's cooperative whole-run deadline), this watchdog bounds the entire process. When it expires, zoder writes one structured JSON diagnostic line to stderr and the watchdog ledger, then exits 71. Unset (and `0`) keeps the watchdog disabled. Fleet workers should set `ZODER_MAX_RUNTIME_S=6900` for a 7,200-second job budget.
+          
+          The environment variable is read ONLY on the `review`/`loop` dispatch, through the tolerant `runtime_watchdog::config_from_sources`; it is deliberately NOT a clap `env` default, because clap validates env values on EVERY invocation: a stray `ZODER_MAX_RUNTIME_S=7h` in a fleet worker image would then fail `zoder models`, `zoder status` and every other command with a parse error, instead of ignoring the typo on the one budget that reads it.
+
+      --max-idle-s <SECS>
+          Job-level idle watchdog for `loop` and `review`, in seconds.
+          
+          Activity means provider I/O, a tool call/result, a file write, or a phase/session transition observed by the command. If none occurs within this window, zoder writes the same structured diagnostic as `--max-runtime-s` and exits 71. Unset (and `0`) keeps this watchdog disabled. A fleet value such as `ZODER_MAX_IDLE_S=600` is recommended together with a positive runtime budget.
+          
+          Like `--max-runtime-s`, the environment variable is read only by the tolerant `review`/`loop` dispatch path and is deliberately NOT a clap `env` default (a malformed value must not break every zoder command).
+
   -C, --cd <DIR>
           Working directory for the agentic run (codex `-C`). Default: current dir
 
@@ -2408,6 +2591,20 @@ Options:
       --request-timeout <SECS>
           Provider request timeout in seconds. Includes upstream queue time before generation starts. Precedence: CLI > config request_timeout_s > ZODER_TIMEOUT_S > 120
 
+      --max-runtime-s <SECS>
+          Job-level wall-clock watchdog for `loop` and `review`, in seconds.
+          
+          Unlike `--loop-timeout` (one author/check/review phase) or `--deadline` (the loop's cooperative whole-run deadline), this watchdog bounds the entire process. When it expires, zoder writes one structured JSON diagnostic line to stderr and the watchdog ledger, then exits 71. Unset (and `0`) keeps the watchdog disabled. Fleet workers should set `ZODER_MAX_RUNTIME_S=6900` for a 7,200-second job budget.
+          
+          The environment variable is read ONLY on the `review`/`loop` dispatch, through the tolerant `runtime_watchdog::config_from_sources`; it is deliberately NOT a clap `env` default, because clap validates env values on EVERY invocation: a stray `ZODER_MAX_RUNTIME_S=7h` in a fleet worker image would then fail `zoder models`, `zoder status` and every other command with a parse error, instead of ignoring the typo on the one budget that reads it.
+
+      --max-idle-s <SECS>
+          Job-level idle watchdog for `loop` and `review`, in seconds.
+          
+          Activity means provider I/O, a tool call/result, a file write, or a phase/session transition observed by the command. If none occurs within this window, zoder writes the same structured diagnostic as `--max-runtime-s` and exits 71. Unset (and `0`) keeps this watchdog disabled. A fleet value such as `ZODER_MAX_IDLE_S=600` is recommended together with a positive runtime budget.
+          
+          Like `--max-runtime-s`, the environment variable is read only by the tolerant `review`/`loop` dispatch path and is deliberately NOT a clap `env` default (a malformed value must not break every zoder command).
+
   -C, --cd <DIR>
           Working directory for the agentic run (codex `-C`). Default: current dir
 
@@ -2578,6 +2775,20 @@ Options:
 
       --request-timeout <SECS>
           Provider request timeout in seconds. Includes upstream queue time before generation starts. Precedence: CLI > config request_timeout_s > ZODER_TIMEOUT_S > 120
+
+      --max-runtime-s <SECS>
+          Job-level wall-clock watchdog for `loop` and `review`, in seconds.
+          
+          Unlike `--loop-timeout` (one author/check/review phase) or `--deadline` (the loop's cooperative whole-run deadline), this watchdog bounds the entire process. When it expires, zoder writes one structured JSON diagnostic line to stderr and the watchdog ledger, then exits 71. Unset (and `0`) keeps the watchdog disabled. Fleet workers should set `ZODER_MAX_RUNTIME_S=6900` for a 7,200-second job budget.
+          
+          The environment variable is read ONLY on the `review`/`loop` dispatch, through the tolerant `runtime_watchdog::config_from_sources`; it is deliberately NOT a clap `env` default, because clap validates env values on EVERY invocation: a stray `ZODER_MAX_RUNTIME_S=7h` in a fleet worker image would then fail `zoder models`, `zoder status` and every other command with a parse error, instead of ignoring the typo on the one budget that reads it.
+
+      --max-idle-s <SECS>
+          Job-level idle watchdog for `loop` and `review`, in seconds.
+          
+          Activity means provider I/O, a tool call/result, a file write, or a phase/session transition observed by the command. If none occurs within this window, zoder writes the same structured diagnostic as `--max-runtime-s` and exits 71. Unset (and `0`) keeps this watchdog disabled. A fleet value such as `ZODER_MAX_IDLE_S=600` is recommended together with a positive runtime budget.
+          
+          Like `--max-runtime-s`, the environment variable is read only by the tolerant `review`/`loop` dispatch path and is deliberately NOT a clap `env` default (a malformed value must not break every zoder command).
 
   -C, --cd <DIR>
           Working directory for the agentic run (codex `-C`). Default: current dir
@@ -2795,6 +3006,20 @@ Options:
       --request-timeout <SECS>
           Provider request timeout in seconds. Includes upstream queue time before generation starts. Precedence: CLI > config request_timeout_s > ZODER_TIMEOUT_S > 120
 
+      --max-runtime-s <SECS>
+          Job-level wall-clock watchdog for `loop` and `review`, in seconds.
+          
+          Unlike `--loop-timeout` (one author/check/review phase) or `--deadline` (the loop's cooperative whole-run deadline), this watchdog bounds the entire process. When it expires, zoder writes one structured JSON diagnostic line to stderr and the watchdog ledger, then exits 71. Unset (and `0`) keeps the watchdog disabled. Fleet workers should set `ZODER_MAX_RUNTIME_S=6900` for a 7,200-second job budget.
+          
+          The environment variable is read ONLY on the `review`/`loop` dispatch, through the tolerant `runtime_watchdog::config_from_sources`; it is deliberately NOT a clap `env` default, because clap validates env values on EVERY invocation: a stray `ZODER_MAX_RUNTIME_S=7h` in a fleet worker image would then fail `zoder models`, `zoder status` and every other command with a parse error, instead of ignoring the typo on the one budget that reads it.
+
+      --max-idle-s <SECS>
+          Job-level idle watchdog for `loop` and `review`, in seconds.
+          
+          Activity means provider I/O, a tool call/result, a file write, or a phase/session transition observed by the command. If none occurs within this window, zoder writes the same structured diagnostic as `--max-runtime-s` and exits 71. Unset (and `0`) keeps this watchdog disabled. A fleet value such as `ZODER_MAX_IDLE_S=600` is recommended together with a positive runtime budget.
+          
+          Like `--max-runtime-s`, the environment variable is read only by the tolerant `review`/`loop` dispatch path and is deliberately NOT a clap `env` default (a malformed value must not break every zoder command).
+
   -C, --cd <DIR>
           Working directory for the agentic run (codex `-C`). Default: current dir
 
@@ -2967,6 +3192,20 @@ Options:
       --request-timeout <SECS>
           Provider request timeout in seconds. Includes upstream queue time before generation starts. Precedence: CLI > config request_timeout_s > ZODER_TIMEOUT_S > 120
 
+      --max-runtime-s <SECS>
+          Job-level wall-clock watchdog for `loop` and `review`, in seconds.
+          
+          Unlike `--loop-timeout` (one author/check/review phase) or `--deadline` (the loop's cooperative whole-run deadline), this watchdog bounds the entire process. When it expires, zoder writes one structured JSON diagnostic line to stderr and the watchdog ledger, then exits 71. Unset (and `0`) keeps the watchdog disabled. Fleet workers should set `ZODER_MAX_RUNTIME_S=6900` for a 7,200-second job budget.
+          
+          The environment variable is read ONLY on the `review`/`loop` dispatch, through the tolerant `runtime_watchdog::config_from_sources`; it is deliberately NOT a clap `env` default, because clap validates env values on EVERY invocation: a stray `ZODER_MAX_RUNTIME_S=7h` in a fleet worker image would then fail `zoder models`, `zoder status` and every other command with a parse error, instead of ignoring the typo on the one budget that reads it.
+
+      --max-idle-s <SECS>
+          Job-level idle watchdog for `loop` and `review`, in seconds.
+          
+          Activity means provider I/O, a tool call/result, a file write, or a phase/session transition observed by the command. If none occurs within this window, zoder writes the same structured diagnostic as `--max-runtime-s` and exits 71. Unset (and `0`) keeps this watchdog disabled. A fleet value such as `ZODER_MAX_IDLE_S=600` is recommended together with a positive runtime budget.
+          
+          Like `--max-runtime-s`, the environment variable is read only by the tolerant `review`/`loop` dispatch path and is deliberately NOT a clap `env` default (a malformed value must not break every zoder command).
+
   -C, --cd <DIR>
           Working directory for the agentic run (codex `-C`). Default: current dir
 
@@ -3132,6 +3371,20 @@ Options:
 
       --request-timeout <SECS>
           Provider request timeout in seconds. Includes upstream queue time before generation starts. Precedence: CLI > config request_timeout_s > ZODER_TIMEOUT_S > 120
+
+      --max-runtime-s <SECS>
+          Job-level wall-clock watchdog for `loop` and `review`, in seconds.
+          
+          Unlike `--loop-timeout` (one author/check/review phase) or `--deadline` (the loop's cooperative whole-run deadline), this watchdog bounds the entire process. When it expires, zoder writes one structured JSON diagnostic line to stderr and the watchdog ledger, then exits 71. Unset (and `0`) keeps the watchdog disabled. Fleet workers should set `ZODER_MAX_RUNTIME_S=6900` for a 7,200-second job budget.
+          
+          The environment variable is read ONLY on the `review`/`loop` dispatch, through the tolerant `runtime_watchdog::config_from_sources`; it is deliberately NOT a clap `env` default, because clap validates env values on EVERY invocation: a stray `ZODER_MAX_RUNTIME_S=7h` in a fleet worker image would then fail `zoder models`, `zoder status` and every other command with a parse error, instead of ignoring the typo on the one budget that reads it.
+
+      --max-idle-s <SECS>
+          Job-level idle watchdog for `loop` and `review`, in seconds.
+          
+          Activity means provider I/O, a tool call/result, a file write, or a phase/session transition observed by the command. If none occurs within this window, zoder writes the same structured diagnostic as `--max-runtime-s` and exits 71. Unset (and `0`) keeps this watchdog disabled. A fleet value such as `ZODER_MAX_IDLE_S=600` is recommended together with a positive runtime budget.
+          
+          Like `--max-runtime-s`, the environment variable is read only by the tolerant `review`/`loop` dispatch path and is deliberately NOT a clap `env` default (a malformed value must not break every zoder command).
 
   -C, --cd <DIR>
           Working directory for the agentic run (codex `-C`). Default: current dir
@@ -3304,6 +3557,20 @@ Options:
 
       --request-timeout <SECS>
           Provider request timeout in seconds. Includes upstream queue time before generation starts. Precedence: CLI > config request_timeout_s > ZODER_TIMEOUT_S > 120
+
+      --max-runtime-s <SECS>
+          Job-level wall-clock watchdog for `loop` and `review`, in seconds.
+          
+          Unlike `--loop-timeout` (one author/check/review phase) or `--deadline` (the loop's cooperative whole-run deadline), this watchdog bounds the entire process. When it expires, zoder writes one structured JSON diagnostic line to stderr and the watchdog ledger, then exits 71. Unset (and `0`) keeps the watchdog disabled. Fleet workers should set `ZODER_MAX_RUNTIME_S=6900` for a 7,200-second job budget.
+          
+          The environment variable is read ONLY on the `review`/`loop` dispatch, through the tolerant `runtime_watchdog::config_from_sources`; it is deliberately NOT a clap `env` default, because clap validates env values on EVERY invocation: a stray `ZODER_MAX_RUNTIME_S=7h` in a fleet worker image would then fail `zoder models`, `zoder status` and every other command with a parse error, instead of ignoring the typo on the one budget that reads it.
+
+      --max-idle-s <SECS>
+          Job-level idle watchdog for `loop` and `review`, in seconds.
+          
+          Activity means provider I/O, a tool call/result, a file write, or a phase/session transition observed by the command. If none occurs within this window, zoder writes the same structured diagnostic as `--max-runtime-s` and exits 71. Unset (and `0`) keeps this watchdog disabled. A fleet value such as `ZODER_MAX_IDLE_S=600` is recommended together with a positive runtime budget.
+          
+          Like `--max-runtime-s`, the environment variable is read only by the tolerant `review`/`loop` dispatch path and is deliberately NOT a clap `env` default (a malformed value must not break every zoder command).
 
   -C, --cd <DIR>
           Working directory for the agentic run (codex `-C`). Default: current dir
@@ -3480,6 +3747,20 @@ Options:
       --request-timeout <SECS>
           Provider request timeout in seconds. Includes upstream queue time before generation starts. Precedence: CLI > config request_timeout_s > ZODER_TIMEOUT_S > 120
 
+      --max-runtime-s <SECS>
+          Job-level wall-clock watchdog for `loop` and `review`, in seconds.
+          
+          Unlike `--loop-timeout` (one author/check/review phase) or `--deadline` (the loop's cooperative whole-run deadline), this watchdog bounds the entire process. When it expires, zoder writes one structured JSON diagnostic line to stderr and the watchdog ledger, then exits 71. Unset (and `0`) keeps the watchdog disabled. Fleet workers should set `ZODER_MAX_RUNTIME_S=6900` for a 7,200-second job budget.
+          
+          The environment variable is read ONLY on the `review`/`loop` dispatch, through the tolerant `runtime_watchdog::config_from_sources`; it is deliberately NOT a clap `env` default, because clap validates env values on EVERY invocation: a stray `ZODER_MAX_RUNTIME_S=7h` in a fleet worker image would then fail `zoder models`, `zoder status` and every other command with a parse error, instead of ignoring the typo on the one budget that reads it.
+
+      --max-idle-s <SECS>
+          Job-level idle watchdog for `loop` and `review`, in seconds.
+          
+          Activity means provider I/O, a tool call/result, a file write, or a phase/session transition observed by the command. If none occurs within this window, zoder writes the same structured diagnostic as `--max-runtime-s` and exits 71. Unset (and `0`) keeps this watchdog disabled. A fleet value such as `ZODER_MAX_IDLE_S=600` is recommended together with a positive runtime budget.
+          
+          Like `--max-runtime-s`, the environment variable is read only by the tolerant `review`/`loop` dispatch path and is deliberately NOT a clap `env` default (a malformed value must not break every zoder command).
+
   -C, --cd <DIR>
           Working directory for the agentic run (codex `-C`). Default: current dir
 
@@ -3651,6 +3932,20 @@ Options:
       --request-timeout <SECS>
           Provider request timeout in seconds. Includes upstream queue time before generation starts. Precedence: CLI > config request_timeout_s > ZODER_TIMEOUT_S > 120
 
+      --max-runtime-s <SECS>
+          Job-level wall-clock watchdog for `loop` and `review`, in seconds.
+          
+          Unlike `--loop-timeout` (one author/check/review phase) or `--deadline` (the loop's cooperative whole-run deadline), this watchdog bounds the entire process. When it expires, zoder writes one structured JSON diagnostic line to stderr and the watchdog ledger, then exits 71. Unset (and `0`) keeps the watchdog disabled. Fleet workers should set `ZODER_MAX_RUNTIME_S=6900` for a 7,200-second job budget.
+          
+          The environment variable is read ONLY on the `review`/`loop` dispatch, through the tolerant `runtime_watchdog::config_from_sources`; it is deliberately NOT a clap `env` default, because clap validates env values on EVERY invocation: a stray `ZODER_MAX_RUNTIME_S=7h` in a fleet worker image would then fail `zoder models`, `zoder status` and every other command with a parse error, instead of ignoring the typo on the one budget that reads it.
+
+      --max-idle-s <SECS>
+          Job-level idle watchdog for `loop` and `review`, in seconds.
+          
+          Activity means provider I/O, a tool call/result, a file write, or a phase/session transition observed by the command. If none occurs within this window, zoder writes the same structured diagnostic as `--max-runtime-s` and exits 71. Unset (and `0`) keeps this watchdog disabled. A fleet value such as `ZODER_MAX_IDLE_S=600` is recommended together with a positive runtime budget.
+          
+          Like `--max-runtime-s`, the environment variable is read only by the tolerant `review`/`loop` dispatch path and is deliberately NOT a clap `env` default (a malformed value must not break every zoder command).
+
   -C, --cd <DIR>
           Working directory for the agentic run (codex `-C`). Default: current dir
 
@@ -3816,6 +4111,20 @@ Options:
 
       --request-timeout <SECS>
           Provider request timeout in seconds. Includes upstream queue time before generation starts. Precedence: CLI > config request_timeout_s > ZODER_TIMEOUT_S > 120
+
+      --max-runtime-s <SECS>
+          Job-level wall-clock watchdog for `loop` and `review`, in seconds.
+          
+          Unlike `--loop-timeout` (one author/check/review phase) or `--deadline` (the loop's cooperative whole-run deadline), this watchdog bounds the entire process. When it expires, zoder writes one structured JSON diagnostic line to stderr and the watchdog ledger, then exits 71. Unset (and `0`) keeps the watchdog disabled. Fleet workers should set `ZODER_MAX_RUNTIME_S=6900` for a 7,200-second job budget.
+          
+          The environment variable is read ONLY on the `review`/`loop` dispatch, through the tolerant `runtime_watchdog::config_from_sources`; it is deliberately NOT a clap `env` default, because clap validates env values on EVERY invocation: a stray `ZODER_MAX_RUNTIME_S=7h` in a fleet worker image would then fail `zoder models`, `zoder status` and every other command with a parse error, instead of ignoring the typo on the one budget that reads it.
+
+      --max-idle-s <SECS>
+          Job-level idle watchdog for `loop` and `review`, in seconds.
+          
+          Activity means provider I/O, a tool call/result, a file write, or a phase/session transition observed by the command. If none occurs within this window, zoder writes the same structured diagnostic as `--max-runtime-s` and exits 71. Unset (and `0`) keeps this watchdog disabled. A fleet value such as `ZODER_MAX_IDLE_S=600` is recommended together with a positive runtime budget.
+          
+          Like `--max-runtime-s`, the environment variable is read only by the tolerant `review`/`loop` dispatch path and is deliberately NOT a clap `env` default (a malformed value must not break every zoder command).
 
   -C, --cd <DIR>
           Working directory for the agentic run (codex `-C`). Default: current dir
@@ -3992,6 +4301,20 @@ Options:
       --request-timeout <SECS>
           Provider request timeout in seconds. Includes upstream queue time before generation starts. Precedence: CLI > config request_timeout_s > ZODER_TIMEOUT_S > 120
 
+      --max-runtime-s <SECS>
+          Job-level wall-clock watchdog for `loop` and `review`, in seconds.
+          
+          Unlike `--loop-timeout` (one author/check/review phase) or `--deadline` (the loop's cooperative whole-run deadline), this watchdog bounds the entire process. When it expires, zoder writes one structured JSON diagnostic line to stderr and the watchdog ledger, then exits 71. Unset (and `0`) keeps the watchdog disabled. Fleet workers should set `ZODER_MAX_RUNTIME_S=6900` for a 7,200-second job budget.
+          
+          The environment variable is read ONLY on the `review`/`loop` dispatch, through the tolerant `runtime_watchdog::config_from_sources`; it is deliberately NOT a clap `env` default, because clap validates env values on EVERY invocation: a stray `ZODER_MAX_RUNTIME_S=7h` in a fleet worker image would then fail `zoder models`, `zoder status` and every other command with a parse error, instead of ignoring the typo on the one budget that reads it.
+
+      --max-idle-s <SECS>
+          Job-level idle watchdog for `loop` and `review`, in seconds.
+          
+          Activity means provider I/O, a tool call/result, a file write, or a phase/session transition observed by the command. If none occurs within this window, zoder writes the same structured diagnostic as `--max-runtime-s` and exits 71. Unset (and `0`) keeps this watchdog disabled. A fleet value such as `ZODER_MAX_IDLE_S=600` is recommended together with a positive runtime budget.
+          
+          Like `--max-runtime-s`, the environment variable is read only by the tolerant `review`/`loop` dispatch path and is deliberately NOT a clap `env` default (a malformed value must not break every zoder command).
+
   -C, --cd <DIR>
           Working directory for the agentic run (codex `-C`). Default: current dir
 
@@ -4163,6 +4486,20 @@ Options:
 
       --request-timeout <SECS>
           Provider request timeout in seconds. Includes upstream queue time before generation starts. Precedence: CLI > config request_timeout_s > ZODER_TIMEOUT_S > 120
+
+      --max-runtime-s <SECS>
+          Job-level wall-clock watchdog for `loop` and `review`, in seconds.
+          
+          Unlike `--loop-timeout` (one author/check/review phase) or `--deadline` (the loop's cooperative whole-run deadline), this watchdog bounds the entire process. When it expires, zoder writes one structured JSON diagnostic line to stderr and the watchdog ledger, then exits 71. Unset (and `0`) keeps the watchdog disabled. Fleet workers should set `ZODER_MAX_RUNTIME_S=6900` for a 7,200-second job budget.
+          
+          The environment variable is read ONLY on the `review`/`loop` dispatch, through the tolerant `runtime_watchdog::config_from_sources`; it is deliberately NOT a clap `env` default, because clap validates env values on EVERY invocation: a stray `ZODER_MAX_RUNTIME_S=7h` in a fleet worker image would then fail `zoder models`, `zoder status` and every other command with a parse error, instead of ignoring the typo on the one budget that reads it.
+
+      --max-idle-s <SECS>
+          Job-level idle watchdog for `loop` and `review`, in seconds.
+          
+          Activity means provider I/O, a tool call/result, a file write, or a phase/session transition observed by the command. If none occurs within this window, zoder writes the same structured diagnostic as `--max-runtime-s` and exits 71. Unset (and `0`) keeps this watchdog disabled. A fleet value such as `ZODER_MAX_IDLE_S=600` is recommended together with a positive runtime budget.
+          
+          Like `--max-runtime-s`, the environment variable is read only by the tolerant `review`/`loop` dispatch path and is deliberately NOT a clap `env` default (a malformed value must not break every zoder command).
 
   -C, --cd <DIR>
           Working directory for the agentic run (codex `-C`). Default: current dir
@@ -4339,6 +4676,20 @@ Options:
       --request-timeout <SECS>
           Provider request timeout in seconds. Includes upstream queue time before generation starts. Precedence: CLI > config request_timeout_s > ZODER_TIMEOUT_S > 120
 
+      --max-runtime-s <SECS>
+          Job-level wall-clock watchdog for `loop` and `review`, in seconds.
+          
+          Unlike `--loop-timeout` (one author/check/review phase) or `--deadline` (the loop's cooperative whole-run deadline), this watchdog bounds the entire process. When it expires, zoder writes one structured JSON diagnostic line to stderr and the watchdog ledger, then exits 71. Unset (and `0`) keeps the watchdog disabled. Fleet workers should set `ZODER_MAX_RUNTIME_S=6900` for a 7,200-second job budget.
+          
+          The environment variable is read ONLY on the `review`/`loop` dispatch, through the tolerant `runtime_watchdog::config_from_sources`; it is deliberately NOT a clap `env` default, because clap validates env values on EVERY invocation: a stray `ZODER_MAX_RUNTIME_S=7h` in a fleet worker image would then fail `zoder models`, `zoder status` and every other command with a parse error, instead of ignoring the typo on the one budget that reads it.
+
+      --max-idle-s <SECS>
+          Job-level idle watchdog for `loop` and `review`, in seconds.
+          
+          Activity means provider I/O, a tool call/result, a file write, or a phase/session transition observed by the command. If none occurs within this window, zoder writes the same structured diagnostic as `--max-runtime-s` and exits 71. Unset (and `0`) keeps this watchdog disabled. A fleet value such as `ZODER_MAX_IDLE_S=600` is recommended together with a positive runtime budget.
+          
+          Like `--max-runtime-s`, the environment variable is read only by the tolerant `review`/`loop` dispatch path and is deliberately NOT a clap `env` default (a malformed value must not break every zoder command).
+
   -C, --cd <DIR>
           Working directory for the agentic run (codex `-C`). Default: current dir
 
@@ -4507,6 +4858,20 @@ Options:
 
       --request-timeout <SECS>
           Provider request timeout in seconds. Includes upstream queue time before generation starts. Precedence: CLI > config request_timeout_s > ZODER_TIMEOUT_S > 120
+
+      --max-runtime-s <SECS>
+          Job-level wall-clock watchdog for `loop` and `review`, in seconds.
+          
+          Unlike `--loop-timeout` (one author/check/review phase) or `--deadline` (the loop's cooperative whole-run deadline), this watchdog bounds the entire process. When it expires, zoder writes one structured JSON diagnostic line to stderr and the watchdog ledger, then exits 71. Unset (and `0`) keeps the watchdog disabled. Fleet workers should set `ZODER_MAX_RUNTIME_S=6900` for a 7,200-second job budget.
+          
+          The environment variable is read ONLY on the `review`/`loop` dispatch, through the tolerant `runtime_watchdog::config_from_sources`; it is deliberately NOT a clap `env` default, because clap validates env values on EVERY invocation: a stray `ZODER_MAX_RUNTIME_S=7h` in a fleet worker image would then fail `zoder models`, `zoder status` and every other command with a parse error, instead of ignoring the typo on the one budget that reads it.
+
+      --max-idle-s <SECS>
+          Job-level idle watchdog for `loop` and `review`, in seconds.
+          
+          Activity means provider I/O, a tool call/result, a file write, or a phase/session transition observed by the command. If none occurs within this window, zoder writes the same structured diagnostic as `--max-runtime-s` and exits 71. Unset (and `0`) keeps this watchdog disabled. A fleet value such as `ZODER_MAX_IDLE_S=600` is recommended together with a positive runtime budget.
+          
+          Like `--max-runtime-s`, the environment variable is read only by the tolerant `review`/`loop` dispatch path and is deliberately NOT a clap `env` default (a malformed value must not break every zoder command).
 
   -C, --cd <DIR>
           Working directory for the agentic run (codex `-C`). Default: current dir
@@ -4695,6 +5060,20 @@ Options:
       --request-timeout <SECS>
           Provider request timeout in seconds. Includes upstream queue time before generation starts. Precedence: CLI > config request_timeout_s > ZODER_TIMEOUT_S > 120
 
+      --max-runtime-s <SECS>
+          Job-level wall-clock watchdog for `loop` and `review`, in seconds.
+          
+          Unlike `--loop-timeout` (one author/check/review phase) or `--deadline` (the loop's cooperative whole-run deadline), this watchdog bounds the entire process. When it expires, zoder writes one structured JSON diagnostic line to stderr and the watchdog ledger, then exits 71. Unset (and `0`) keeps the watchdog disabled. Fleet workers should set `ZODER_MAX_RUNTIME_S=6900` for a 7,200-second job budget.
+          
+          The environment variable is read ONLY on the `review`/`loop` dispatch, through the tolerant `runtime_watchdog::config_from_sources`; it is deliberately NOT a clap `env` default, because clap validates env values on EVERY invocation: a stray `ZODER_MAX_RUNTIME_S=7h` in a fleet worker image would then fail `zoder models`, `zoder status` and every other command with a parse error, instead of ignoring the typo on the one budget that reads it.
+
+      --max-idle-s <SECS>
+          Job-level idle watchdog for `loop` and `review`, in seconds.
+          
+          Activity means provider I/O, a tool call/result, a file write, or a phase/session transition observed by the command. If none occurs within this window, zoder writes the same structured diagnostic as `--max-runtime-s` and exits 71. Unset (and `0`) keeps this watchdog disabled. A fleet value such as `ZODER_MAX_IDLE_S=600` is recommended together with a positive runtime budget.
+          
+          Like `--max-runtime-s`, the environment variable is read only by the tolerant `review`/`loop` dispatch path and is deliberately NOT a clap `env` default (a malformed value must not break every zoder command).
+
   -C, --cd <DIR>
           Working directory for the agentic run (codex `-C`). Default: current dir
 
@@ -4868,6 +5247,20 @@ Options:
       --request-timeout <SECS>
           Provider request timeout in seconds. Includes upstream queue time before generation starts. Precedence: CLI > config request_timeout_s > ZODER_TIMEOUT_S > 120
 
+      --max-runtime-s <SECS>
+          Job-level wall-clock watchdog for `loop` and `review`, in seconds.
+          
+          Unlike `--loop-timeout` (one author/check/review phase) or `--deadline` (the loop's cooperative whole-run deadline), this watchdog bounds the entire process. When it expires, zoder writes one structured JSON diagnostic line to stderr and the watchdog ledger, then exits 71. Unset (and `0`) keeps the watchdog disabled. Fleet workers should set `ZODER_MAX_RUNTIME_S=6900` for a 7,200-second job budget.
+          
+          The environment variable is read ONLY on the `review`/`loop` dispatch, through the tolerant `runtime_watchdog::config_from_sources`; it is deliberately NOT a clap `env` default, because clap validates env values on EVERY invocation: a stray `ZODER_MAX_RUNTIME_S=7h` in a fleet worker image would then fail `zoder models`, `zoder status` and every other command with a parse error, instead of ignoring the typo on the one budget that reads it.
+
+      --max-idle-s <SECS>
+          Job-level idle watchdog for `loop` and `review`, in seconds.
+          
+          Activity means provider I/O, a tool call/result, a file write, or a phase/session transition observed by the command. If none occurs within this window, zoder writes the same structured diagnostic as `--max-runtime-s` and exits 71. Unset (and `0`) keeps this watchdog disabled. A fleet value such as `ZODER_MAX_IDLE_S=600` is recommended together with a positive runtime budget.
+          
+          Like `--max-runtime-s`, the environment variable is read only by the tolerant `review`/`loop` dispatch path and is deliberately NOT a clap `env` default (a malformed value must not break every zoder command).
+
   -C, --cd <DIR>
           Working directory for the agentic run (codex `-C`). Default: current dir
 
@@ -5037,6 +5430,20 @@ Options:
 
       --request-timeout <SECS>
           Provider request timeout in seconds. Includes upstream queue time before generation starts. Precedence: CLI > config request_timeout_s > ZODER_TIMEOUT_S > 120
+
+      --max-runtime-s <SECS>
+          Job-level wall-clock watchdog for `loop` and `review`, in seconds.
+          
+          Unlike `--loop-timeout` (one author/check/review phase) or `--deadline` (the loop's cooperative whole-run deadline), this watchdog bounds the entire process. When it expires, zoder writes one structured JSON diagnostic line to stderr and the watchdog ledger, then exits 71. Unset (and `0`) keeps the watchdog disabled. Fleet workers should set `ZODER_MAX_RUNTIME_S=6900` for a 7,200-second job budget.
+          
+          The environment variable is read ONLY on the `review`/`loop` dispatch, through the tolerant `runtime_watchdog::config_from_sources`; it is deliberately NOT a clap `env` default, because clap validates env values on EVERY invocation: a stray `ZODER_MAX_RUNTIME_S=7h` in a fleet worker image would then fail `zoder models`, `zoder status` and every other command with a parse error, instead of ignoring the typo on the one budget that reads it.
+
+      --max-idle-s <SECS>
+          Job-level idle watchdog for `loop` and `review`, in seconds.
+          
+          Activity means provider I/O, a tool call/result, a file write, or a phase/session transition observed by the command. If none occurs within this window, zoder writes the same structured diagnostic as `--max-runtime-s` and exits 71. Unset (and `0`) keeps this watchdog disabled. A fleet value such as `ZODER_MAX_IDLE_S=600` is recommended together with a positive runtime budget.
+          
+          Like `--max-runtime-s`, the environment variable is read only by the tolerant `review`/`loop` dispatch path and is deliberately NOT a clap `env` default (a malformed value must not break every zoder command).
 
   -C, --cd <DIR>
           Working directory for the agentic run (codex `-C`). Default: current dir
@@ -5235,6 +5642,20 @@ Options:
       --request-timeout <SECS>
           Provider request timeout in seconds. Includes upstream queue time before generation starts. Precedence: CLI > config request_timeout_s > ZODER_TIMEOUT_S > 120
 
+      --max-runtime-s <SECS>
+          Job-level wall-clock watchdog for `loop` and `review`, in seconds.
+          
+          Unlike `--loop-timeout` (one author/check/review phase) or `--deadline` (the loop's cooperative whole-run deadline), this watchdog bounds the entire process. When it expires, zoder writes one structured JSON diagnostic line to stderr and the watchdog ledger, then exits 71. Unset (and `0`) keeps the watchdog disabled. Fleet workers should set `ZODER_MAX_RUNTIME_S=6900` for a 7,200-second job budget.
+          
+          The environment variable is read ONLY on the `review`/`loop` dispatch, through the tolerant `runtime_watchdog::config_from_sources`; it is deliberately NOT a clap `env` default, because clap validates env values on EVERY invocation: a stray `ZODER_MAX_RUNTIME_S=7h` in a fleet worker image would then fail `zoder models`, `zoder status` and every other command with a parse error, instead of ignoring the typo on the one budget that reads it.
+
+      --max-idle-s <SECS>
+          Job-level idle watchdog for `loop` and `review`, in seconds.
+          
+          Activity means provider I/O, a tool call/result, a file write, or a phase/session transition observed by the command. If none occurs within this window, zoder writes the same structured diagnostic as `--max-runtime-s` and exits 71. Unset (and `0`) keeps this watchdog disabled. A fleet value such as `ZODER_MAX_IDLE_S=600` is recommended together with a positive runtime budget.
+          
+          Like `--max-runtime-s`, the environment variable is read only by the tolerant `review`/`loop` dispatch path and is deliberately NOT a clap `env` default (a malformed value must not break every zoder command).
+
   -C, --cd <DIR>
           Working directory for the agentic run (codex `-C`). Default: current dir
 
@@ -5404,6 +5825,20 @@ Options:
 
       --request-timeout <SECS>
           Provider request timeout in seconds. Includes upstream queue time before generation starts. Precedence: CLI > config request_timeout_s > ZODER_TIMEOUT_S > 120
+
+      --max-runtime-s <SECS>
+          Job-level wall-clock watchdog for `loop` and `review`, in seconds.
+          
+          Unlike `--loop-timeout` (one author/check/review phase) or `--deadline` (the loop's cooperative whole-run deadline), this watchdog bounds the entire process. When it expires, zoder writes one structured JSON diagnostic line to stderr and the watchdog ledger, then exits 71. Unset (and `0`) keeps the watchdog disabled. Fleet workers should set `ZODER_MAX_RUNTIME_S=6900` for a 7,200-second job budget.
+          
+          The environment variable is read ONLY on the `review`/`loop` dispatch, through the tolerant `runtime_watchdog::config_from_sources`; it is deliberately NOT a clap `env` default, because clap validates env values on EVERY invocation: a stray `ZODER_MAX_RUNTIME_S=7h` in a fleet worker image would then fail `zoder models`, `zoder status` and every other command with a parse error, instead of ignoring the typo on the one budget that reads it.
+
+      --max-idle-s <SECS>
+          Job-level idle watchdog for `loop` and `review`, in seconds.
+          
+          Activity means provider I/O, a tool call/result, a file write, or a phase/session transition observed by the command. If none occurs within this window, zoder writes the same structured diagnostic as `--max-runtime-s` and exits 71. Unset (and `0`) keeps this watchdog disabled. A fleet value such as `ZODER_MAX_IDLE_S=600` is recommended together with a positive runtime budget.
+          
+          Like `--max-runtime-s`, the environment variable is read only by the tolerant `review`/`loop` dispatch path and is deliberately NOT a clap `env` default (a malformed value must not break every zoder command).
 
   -C, --cd <DIR>
           Working directory for the agentic run (codex `-C`). Default: current dir
@@ -5575,6 +6010,20 @@ Options:
       --request-timeout <SECS>
           Provider request timeout in seconds. Includes upstream queue time before generation starts. Precedence: CLI > config request_timeout_s > ZODER_TIMEOUT_S > 120
 
+      --max-runtime-s <SECS>
+          Job-level wall-clock watchdog for `loop` and `review`, in seconds.
+          
+          Unlike `--loop-timeout` (one author/check/review phase) or `--deadline` (the loop's cooperative whole-run deadline), this watchdog bounds the entire process. When it expires, zoder writes one structured JSON diagnostic line to stderr and the watchdog ledger, then exits 71. Unset (and `0`) keeps the watchdog disabled. Fleet workers should set `ZODER_MAX_RUNTIME_S=6900` for a 7,200-second job budget.
+          
+          The environment variable is read ONLY on the `review`/`loop` dispatch, through the tolerant `runtime_watchdog::config_from_sources`; it is deliberately NOT a clap `env` default, because clap validates env values on EVERY invocation: a stray `ZODER_MAX_RUNTIME_S=7h` in a fleet worker image would then fail `zoder models`, `zoder status` and every other command with a parse error, instead of ignoring the typo on the one budget that reads it.
+
+      --max-idle-s <SECS>
+          Job-level idle watchdog for `loop` and `review`, in seconds.
+          
+          Activity means provider I/O, a tool call/result, a file write, or a phase/session transition observed by the command. If none occurs within this window, zoder writes the same structured diagnostic as `--max-runtime-s` and exits 71. Unset (and `0`) keeps this watchdog disabled. A fleet value such as `ZODER_MAX_IDLE_S=600` is recommended together with a positive runtime budget.
+          
+          Like `--max-runtime-s`, the environment variable is read only by the tolerant `review`/`loop` dispatch path and is deliberately NOT a clap `env` default (a malformed value must not break every zoder command).
+
   -C, --cd <DIR>
           Working directory for the agentic run (codex `-C`). Default: current dir
 
@@ -5740,6 +6189,20 @@ Options:
 
       --request-timeout <SECS>
           Provider request timeout in seconds. Includes upstream queue time before generation starts. Precedence: CLI > config request_timeout_s > ZODER_TIMEOUT_S > 120
+
+      --max-runtime-s <SECS>
+          Job-level wall-clock watchdog for `loop` and `review`, in seconds.
+          
+          Unlike `--loop-timeout` (one author/check/review phase) or `--deadline` (the loop's cooperative whole-run deadline), this watchdog bounds the entire process. When it expires, zoder writes one structured JSON diagnostic line to stderr and the watchdog ledger, then exits 71. Unset (and `0`) keeps the watchdog disabled. Fleet workers should set `ZODER_MAX_RUNTIME_S=6900` for a 7,200-second job budget.
+          
+          The environment variable is read ONLY on the `review`/`loop` dispatch, through the tolerant `runtime_watchdog::config_from_sources`; it is deliberately NOT a clap `env` default, because clap validates env values on EVERY invocation: a stray `ZODER_MAX_RUNTIME_S=7h` in a fleet worker image would then fail `zoder models`, `zoder status` and every other command with a parse error, instead of ignoring the typo on the one budget that reads it.
+
+      --max-idle-s <SECS>
+          Job-level idle watchdog for `loop` and `review`, in seconds.
+          
+          Activity means provider I/O, a tool call/result, a file write, or a phase/session transition observed by the command. If none occurs within this window, zoder writes the same structured diagnostic as `--max-runtime-s` and exits 71. Unset (and `0`) keeps this watchdog disabled. A fleet value such as `ZODER_MAX_IDLE_S=600` is recommended together with a positive runtime budget.
+          
+          Like `--max-runtime-s`, the environment variable is read only by the tolerant `review`/`loop` dispatch path and is deliberately NOT a clap `env` default (a malformed value must not break every zoder command).
 
   -C, --cd <DIR>
           Working directory for the agentic run (codex `-C`). Default: current dir
@@ -5914,6 +6377,20 @@ Options:
 
       --request-timeout <SECS>
           Provider request timeout in seconds. Includes upstream queue time before generation starts. Precedence: CLI > config request_timeout_s > ZODER_TIMEOUT_S > 120
+
+      --max-runtime-s <SECS>
+          Job-level wall-clock watchdog for `loop` and `review`, in seconds.
+          
+          Unlike `--loop-timeout` (one author/check/review phase) or `--deadline` (the loop's cooperative whole-run deadline), this watchdog bounds the entire process. When it expires, zoder writes one structured JSON diagnostic line to stderr and the watchdog ledger, then exits 71. Unset (and `0`) keeps the watchdog disabled. Fleet workers should set `ZODER_MAX_RUNTIME_S=6900` for a 7,200-second job budget.
+          
+          The environment variable is read ONLY on the `review`/`loop` dispatch, through the tolerant `runtime_watchdog::config_from_sources`; it is deliberately NOT a clap `env` default, because clap validates env values on EVERY invocation: a stray `ZODER_MAX_RUNTIME_S=7h` in a fleet worker image would then fail `zoder models`, `zoder status` and every other command with a parse error, instead of ignoring the typo on the one budget that reads it.
+
+      --max-idle-s <SECS>
+          Job-level idle watchdog for `loop` and `review`, in seconds.
+          
+          Activity means provider I/O, a tool call/result, a file write, or a phase/session transition observed by the command. If none occurs within this window, zoder writes the same structured diagnostic as `--max-runtime-s` and exits 71. Unset (and `0`) keeps this watchdog disabled. A fleet value such as `ZODER_MAX_IDLE_S=600` is recommended together with a positive runtime budget.
+          
+          Like `--max-runtime-s`, the environment variable is read only by the tolerant `review`/`loop` dispatch path and is deliberately NOT a clap `env` default (a malformed value must not break every zoder command).
 
   -C, --cd <DIR>
           Working directory for the agentic run (codex `-C`). Default: current dir
@@ -6099,6 +6576,20 @@ Options:
       --request-timeout <SECS>
           Provider request timeout in seconds. Includes upstream queue time before generation starts. Precedence: CLI > config request_timeout_s > ZODER_TIMEOUT_S > 120
 
+      --max-runtime-s <SECS>
+          Job-level wall-clock watchdog for `loop` and `review`, in seconds.
+          
+          Unlike `--loop-timeout` (one author/check/review phase) or `--deadline` (the loop's cooperative whole-run deadline), this watchdog bounds the entire process. When it expires, zoder writes one structured JSON diagnostic line to stderr and the watchdog ledger, then exits 71. Unset (and `0`) keeps the watchdog disabled. Fleet workers should set `ZODER_MAX_RUNTIME_S=6900` for a 7,200-second job budget.
+          
+          The environment variable is read ONLY on the `review`/`loop` dispatch, through the tolerant `runtime_watchdog::config_from_sources`; it is deliberately NOT a clap `env` default, because clap validates env values on EVERY invocation: a stray `ZODER_MAX_RUNTIME_S=7h` in a fleet worker image would then fail `zoder models`, `zoder status` and every other command with a parse error, instead of ignoring the typo on the one budget that reads it.
+
+      --max-idle-s <SECS>
+          Job-level idle watchdog for `loop` and `review`, in seconds.
+          
+          Activity means provider I/O, a tool call/result, a file write, or a phase/session transition observed by the command. If none occurs within this window, zoder writes the same structured diagnostic as `--max-runtime-s` and exits 71. Unset (and `0`) keeps this watchdog disabled. A fleet value such as `ZODER_MAX_IDLE_S=600` is recommended together with a positive runtime budget.
+          
+          Like `--max-runtime-s`, the environment variable is read only by the tolerant `review`/`loop` dispatch path and is deliberately NOT a clap `env` default (a malformed value must not break every zoder command).
+
   -C, --cd <DIR>
           Working directory for the agentic run (codex `-C`). Default: current dir
 
@@ -6272,6 +6763,20 @@ Options:
       --request-timeout <SECS>
           Provider request timeout in seconds. Includes upstream queue time before generation starts. Precedence: CLI > config request_timeout_s > ZODER_TIMEOUT_S > 120
 
+      --max-runtime-s <SECS>
+          Job-level wall-clock watchdog for `loop` and `review`, in seconds.
+          
+          Unlike `--loop-timeout` (one author/check/review phase) or `--deadline` (the loop's cooperative whole-run deadline), this watchdog bounds the entire process. When it expires, zoder writes one structured JSON diagnostic line to stderr and the watchdog ledger, then exits 71. Unset (and `0`) keeps the watchdog disabled. Fleet workers should set `ZODER_MAX_RUNTIME_S=6900` for a 7,200-second job budget.
+          
+          The environment variable is read ONLY on the `review`/`loop` dispatch, through the tolerant `runtime_watchdog::config_from_sources`; it is deliberately NOT a clap `env` default, because clap validates env values on EVERY invocation: a stray `ZODER_MAX_RUNTIME_S=7h` in a fleet worker image would then fail `zoder models`, `zoder status` and every other command with a parse error, instead of ignoring the typo on the one budget that reads it.
+
+      --max-idle-s <SECS>
+          Job-level idle watchdog for `loop` and `review`, in seconds.
+          
+          Activity means provider I/O, a tool call/result, a file write, or a phase/session transition observed by the command. If none occurs within this window, zoder writes the same structured diagnostic as `--max-runtime-s` and exits 71. Unset (and `0`) keeps this watchdog disabled. A fleet value such as `ZODER_MAX_IDLE_S=600` is recommended together with a positive runtime budget.
+          
+          Like `--max-runtime-s`, the environment variable is read only by the tolerant `review`/`loop` dispatch path and is deliberately NOT a clap `env` default (a malformed value must not break every zoder command).
+
   -C, --cd <DIR>
           Working directory for the agentic run (codex `-C`). Default: current dir
 
@@ -6437,6 +6942,20 @@ Options:
 
       --request-timeout <SECS>
           Provider request timeout in seconds. Includes upstream queue time before generation starts. Precedence: CLI > config request_timeout_s > ZODER_TIMEOUT_S > 120
+
+      --max-runtime-s <SECS>
+          Job-level wall-clock watchdog for `loop` and `review`, in seconds.
+          
+          Unlike `--loop-timeout` (one author/check/review phase) or `--deadline` (the loop's cooperative whole-run deadline), this watchdog bounds the entire process. When it expires, zoder writes one structured JSON diagnostic line to stderr and the watchdog ledger, then exits 71. Unset (and `0`) keeps the watchdog disabled. Fleet workers should set `ZODER_MAX_RUNTIME_S=6900` for a 7,200-second job budget.
+          
+          The environment variable is read ONLY on the `review`/`loop` dispatch, through the tolerant `runtime_watchdog::config_from_sources`; it is deliberately NOT a clap `env` default, because clap validates env values on EVERY invocation: a stray `ZODER_MAX_RUNTIME_S=7h` in a fleet worker image would then fail `zoder models`, `zoder status` and every other command with a parse error, instead of ignoring the typo on the one budget that reads it.
+
+      --max-idle-s <SECS>
+          Job-level idle watchdog for `loop` and `review`, in seconds.
+          
+          Activity means provider I/O, a tool call/result, a file write, or a phase/session transition observed by the command. If none occurs within this window, zoder writes the same structured diagnostic as `--max-runtime-s` and exits 71. Unset (and `0`) keeps this watchdog disabled. A fleet value such as `ZODER_MAX_IDLE_S=600` is recommended together with a positive runtime budget.
+          
+          Like `--max-runtime-s`, the environment variable is read only by the tolerant `review`/`loop` dispatch path and is deliberately NOT a clap `env` default (a malformed value must not break every zoder command).
 
   -C, --cd <DIR>
           Working directory for the agentic run (codex `-C`). Default: current dir
@@ -6608,6 +7127,20 @@ Options:
       --request-timeout <SECS>
           Provider request timeout in seconds. Includes upstream queue time before generation starts. Precedence: CLI > config request_timeout_s > ZODER_TIMEOUT_S > 120
 
+      --max-runtime-s <SECS>
+          Job-level wall-clock watchdog for `loop` and `review`, in seconds.
+          
+          Unlike `--loop-timeout` (one author/check/review phase) or `--deadline` (the loop's cooperative whole-run deadline), this watchdog bounds the entire process. When it expires, zoder writes one structured JSON diagnostic line to stderr and the watchdog ledger, then exits 71. Unset (and `0`) keeps the watchdog disabled. Fleet workers should set `ZODER_MAX_RUNTIME_S=6900` for a 7,200-second job budget.
+          
+          The environment variable is read ONLY on the `review`/`loop` dispatch, through the tolerant `runtime_watchdog::config_from_sources`; it is deliberately NOT a clap `env` default, because clap validates env values on EVERY invocation: a stray `ZODER_MAX_RUNTIME_S=7h` in a fleet worker image would then fail `zoder models`, `zoder status` and every other command with a parse error, instead of ignoring the typo on the one budget that reads it.
+
+      --max-idle-s <SECS>
+          Job-level idle watchdog for `loop` and `review`, in seconds.
+          
+          Activity means provider I/O, a tool call/result, a file write, or a phase/session transition observed by the command. If none occurs within this window, zoder writes the same structured diagnostic as `--max-runtime-s` and exits 71. Unset (and `0`) keeps this watchdog disabled. A fleet value such as `ZODER_MAX_IDLE_S=600` is recommended together with a positive runtime budget.
+          
+          Like `--max-runtime-s`, the environment variable is read only by the tolerant `review`/`loop` dispatch path and is deliberately NOT a clap `env` default (a malformed value must not break every zoder command).
+
   -C, --cd <DIR>
           Working directory for the agentic run (codex `-C`). Default: current dir
 
@@ -6776,6 +7309,20 @@ Options:
 
       --request-timeout <SECS>
           Provider request timeout in seconds. Includes upstream queue time before generation starts. Precedence: CLI > config request_timeout_s > ZODER_TIMEOUT_S > 120
+
+      --max-runtime-s <SECS>
+          Job-level wall-clock watchdog for `loop` and `review`, in seconds.
+          
+          Unlike `--loop-timeout` (one author/check/review phase) or `--deadline` (the loop's cooperative whole-run deadline), this watchdog bounds the entire process. When it expires, zoder writes one structured JSON diagnostic line to stderr and the watchdog ledger, then exits 71. Unset (and `0`) keeps the watchdog disabled. Fleet workers should set `ZODER_MAX_RUNTIME_S=6900` for a 7,200-second job budget.
+          
+          The environment variable is read ONLY on the `review`/`loop` dispatch, through the tolerant `runtime_watchdog::config_from_sources`; it is deliberately NOT a clap `env` default, because clap validates env values on EVERY invocation: a stray `ZODER_MAX_RUNTIME_S=7h` in a fleet worker image would then fail `zoder models`, `zoder status` and every other command with a parse error, instead of ignoring the typo on the one budget that reads it.
+
+      --max-idle-s <SECS>
+          Job-level idle watchdog for `loop` and `review`, in seconds.
+          
+          Activity means provider I/O, a tool call/result, a file write, or a phase/session transition observed by the command. If none occurs within this window, zoder writes the same structured diagnostic as `--max-runtime-s` and exits 71. Unset (and `0`) keeps this watchdog disabled. A fleet value such as `ZODER_MAX_IDLE_S=600` is recommended together with a positive runtime budget.
+          
+          Like `--max-runtime-s`, the environment variable is read only by the tolerant `review`/`loop` dispatch path and is deliberately NOT a clap `env` default (a malformed value must not break every zoder command).
 
   -C, --cd <DIR>
           Working directory for the agentic run (codex `-C`). Default: current dir
