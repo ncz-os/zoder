@@ -1268,6 +1268,23 @@ mod tests {
     }
 
     #[test]
+    fn served_model_claim_line_shows_header_body_and_unverified() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert("x-hanzo-served", "zen-coder".parse().unwrap());
+        let body = serde_json::json!({"model": "zen-coder"});
+        let claim = ServedModelClaim::from_response(&headers, &body);
+        assert_eq!(claim.as_line(), "header=zen-coder body=zen-coder verified=false");
+        let missing = ServedModelClaim::from_response(
+            &reqwest::header::HeaderMap::new(),
+            &serde_json::json!({}),
+        );
+        assert_eq!(missing.as_line(), "header=- body=unknown verified=false");
+        // The ledger field name is stable: `served_model_claimed`, never
+        // `served_model`, which the ledger uses for a verified identity.
+        assert_eq!(SERVED_MODEL_CLAIMED_FIELD, "served_model_claimed");
+    }
+
+    #[test]
     fn spend_report_treats_failed_read_as_unknown() {
         // A 503 balance read is unknown, never zero.
         let report = spend_from_reads(Some(503), None, false, None);
