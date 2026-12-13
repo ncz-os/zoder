@@ -664,14 +664,14 @@ fn existing_workspace_lease_blocks_creation(lease: &ScratchLease) -> bool {
     if lease.state != ScratchState::Running {
         return false;
     }
-    
+
     let local_host = ScratchDir::local_hostname();
     let is_local = lease.host == local_host;
     let now = now_unix();
     let heartbeat_age = now.saturating_sub(lease.heartbeat_unix);
     // Foreign leases: stale window is 3x the local window
     let stale_threshold = if is_local { 600 } else { 1800 };
-    
+
     if is_local {
         // Local lease: reap only when pid is confirmed dead
         is_pid_alive(lease.pid) != Some(false)

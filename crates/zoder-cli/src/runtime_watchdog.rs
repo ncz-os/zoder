@@ -661,7 +661,10 @@ impl RuntimeWatchdog {
                     "[zoder] watchdog timer thread could not be spawned ({error}); \
                      runtime/idle budgets are NOT enforced for this run"
                 );
-                TimerHandle { control, join: None }
+                TimerHandle {
+                    control,
+                    join: None,
+                }
             }
         }
     }

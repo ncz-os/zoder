@@ -27,13 +27,13 @@ pub enum ScratchCommand {
         /// Override scratch root path
         #[arg(long)]
         root: Option<PathBuf>,
-    /// Only reap directories with a dead lease (local: pid gone AND heartbeat
-    /// stale; foreign host: heartbeat stale 3x the window, since a pid on
-    /// another host says nothing about liveness here). Skips trash completion
-    /// and keep expiration. Useful for reapers that want to clean up crashed
-    /// runs without touching completed or kept directories.
-    #[arg(long)]
-    leases_only: bool,
+        /// Only reap directories with a dead lease (local: pid gone AND heartbeat
+        /// stale; foreign host: heartbeat stale 3x the window, since a pid on
+        /// another host says nothing about liveness here). Skips trash completion
+        /// and keep expiration. Useful for reapers that want to clean up crashed
+        /// runs without touching completed or kept directories.
+        #[arg(long)]
+        leases_only: bool,
     },
     /// Show scratch status (volume tracking, runs, last operations)
     Status {
@@ -814,10 +814,10 @@ fn refuse_new_action(
     let Some(pct) = free_pct else {
         return RefuseNew::Keep;
     };
-    
+
     match (pct < target_pct, exists) {
         (true, false) if level == "emergency" => RefuseNew::Create,
-        (false, true) => RefuseNew::Remove,  // All levels remove when recovered
+        (false, true) => RefuseNew::Remove, // All levels remove when recovered
         _ => RefuseNew::Keep,
     }
 }

@@ -2735,8 +2735,7 @@ static WATCHDOG_DUMP_PENDING: std::sync::atomic::AtomicBool =
 /// An enabled watchdog exists for this process for the rest of its life, so the
 /// reaper handler must wait (bounded) for its dump on a signal even before the
 /// watchdog's signal task has run. Set once at install; never cleared.
-static WATCHDOG_ENABLED: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+static WATCHDOG_ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The exit code the reaper's handler decided for the observed signal, if any.
 /// Published before `REAPER_CLEANUP_DONE` fires so a watcher reads a coherent
@@ -7309,10 +7308,7 @@ mod tests {
         let started = std::time::Instant::now();
         let finished = run_teardown_bounded(deadline, std::future::pending::<()>());
         let elapsed = started.elapsed();
-        assert!(
-            !finished,
-            "a teardown that blocks forever must be cut off"
-        );
+        assert!(!finished, "a teardown that blocks forever must be cut off");
         assert!(
             elapsed >= deadline && elapsed < deadline + Duration::from_secs(1),
             "the bound must hold at the deadline plus slack, got {elapsed:?}"
@@ -7323,13 +7319,13 @@ mod tests {
     /// the deadline still has room for the whole cancel + reap + close budget.
     #[test]
     fn teardown_bounded_reports_a_finishing_teardown() {
-        let finished = run_teardown_bounded(
-            Duration::from_secs(5),
-            async {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            },
+        let finished = run_teardown_bounded(Duration::from_secs(5), async {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        });
+        assert!(
+            finished,
+            "a teardown that finishes inside the deadline is done"
         );
-        assert!(finished, "a teardown that finishes inside the deadline is done");
         assert!(
             watchdog_teardown_deadline() >= WATCHDOG_TEARDOWN_BUDGET + REAP_CANCEL_BUDGET,
             "the whole-teardown deadline covers the phases it bounds"

@@ -98,10 +98,9 @@ async fn parses_the_model_catalog_from_a_mock_server() {
     let parsed = hanzo::parse_models(&body).unwrap();
     let free: Vec<_> = parsed.iter().filter(|m| m.free).collect();
     assert_eq!(free.len(), 2);
-    assert!(
-        free.iter()
-            .any(|m| m.id == "mistralai/mistral-large-4-1t-a52b")
-    );
+    assert!(free
+        .iter()
+        .any(|m| m.id == "mistralai/mistral-large-4-1t-a52b"));
     assert!(free.iter().any(|m| m.id == "moonshotai/kimi-k3.1-pro"));
     assert!(!free.iter().any(|m| m.id == "premium-model"));
 }
