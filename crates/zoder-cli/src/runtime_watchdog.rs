@@ -1693,6 +1693,10 @@ mod tests {
         assert_eq!(watchdog.decided_exit_code(), Some(SIGTERM_EXIT_CODE));
     }
 
+    // The reaper identifies a child by its start time read from /proc, which
+    // only exists on Linux; elsewhere it cannot identify the pid and skips it,
+    // so there is no child teardown to assert.
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     #[allow(clippy::await_holding_lock)]
     async fn watchdog_exit_waits_for_a_spawned_child_to_be_reaped() {

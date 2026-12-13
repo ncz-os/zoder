@@ -3400,6 +3400,9 @@ mod tests {
         assert!(dir.exists());
     }
 
+    // Pid liveness is only decidable on Linux (`/proc`); elsewhere a lease is
+    // never confirmed dead, so there is nothing to reap.
+    #[cfg(target_os = "linux")]
     #[test]
     fn test_local_dead_lease_is_reaped() {
         let mut env = EnvGuard::new();
@@ -4582,6 +4585,8 @@ mod tests {
         assert_eq!(lease_at(&workspace).state, ScratchState::Done);
     }
 
+    // Needs a pid confirmed dead, which is only decidable on Linux (`/proc`).
+    #[cfg(target_os = "linux")]
     #[test]
     fn test_job_workspace_lease_replaces_terminal_but_not_live_running() {
         // A terminal lease (`done`) is available for reuse; a RUNNING lease
@@ -4650,6 +4655,8 @@ mod tests {
         drop(lease);
     }
 
+    // Needs a pid confirmed dead, which is only decidable on Linux (`/proc`).
+    #[cfg(target_os = "linux")]
     #[test]
     fn test_sweep_leases_only_dry_run_reports_what_it_would_free() {
         // Regression: the disposed count and bytes were only accumulated
@@ -4719,6 +4726,8 @@ mod tests {
         assert!(!run.exists(), "the dead run must have been disposed");
     }
 
+    // Needs a pid confirmed dead, which is only decidable on Linux (`/proc`).
+    #[cfg(target_os = "linux")]
     #[test]
     fn test_sweep_leases_only_keeps_dirty_tree_without_merging_into_existing_keep() {
         // Regression: a dead tree with uncommitted work must move into
