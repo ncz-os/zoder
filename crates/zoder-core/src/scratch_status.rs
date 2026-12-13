@@ -158,8 +158,19 @@ impl ScratchStatus {
         }
 
         let stat = unsafe { stat.assume_init() };
-        let total = stat.f_blocks.saturating_mul(stat.f_frsize);
-        let free = stat.f_bavail.saturating_mul(stat.f_frsize);
+        // The statvfs field widths differ by platform (the block and inode
+        // counts are u32 on macOS and u64 on Linux), so widen them all to u64
+        // explicitly. The casts are no-ops on Linux.
+        #[allow(clippy::unnecessary_cast)]
+        let (blocks, bavail, frsize, files, ffree) = (
+            stat.f_blocks as u64,
+            stat.f_bavail as u64,
+            stat.f_frsize as u64,
+            stat.f_files as u64,
+            stat.f_ffree as u64,
+        );
+        let total = blocks.saturating_mul(frsize);
+        let free = bavail.saturating_mul(frsize);
         let used = total.saturating_sub(free);
 
         self.total_bytes = total;
@@ -170,9 +181,9 @@ impl ScratchStatus {
             0.0
         };
 
-        if stat.f_files > 0 {
-            let inodes_used = stat.f_files.saturating_sub(stat.f_ffree);
-            self.inodes_used_pct = (inodes_used as f64 / stat.f_files as f64) * 100.0;
+        if files > 0 {
+            let inodes_used = files.saturating_sub(ffree);
+            self.inodes_used_pct = (inodes_used as f64 / files as f64) * 100.0;
         }
 
         Ok(())

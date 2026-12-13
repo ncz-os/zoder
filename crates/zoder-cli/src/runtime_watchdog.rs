@@ -1122,6 +1122,9 @@ async fn handle_sigterm_bounded(watchdog: &RuntimeWatchdog, handoff: Duration) -
 /// and return the code it would exit with (or `None` when it stands down),
 /// instead of exiting the test process.
 #[cfg(test)]
+// Its only callers are the Linux-only reaper teardown tests, so it is unused
+// when the tests are built on other platforms.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) async fn handle_sigterm_bounded_for_test(
     watchdog: &RuntimeWatchdog,
     handoff: Duration,

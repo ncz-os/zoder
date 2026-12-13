@@ -1558,7 +1558,12 @@ impl ScratchDir {
         if result == 0 {
             // Safe: a zero return value means statfs fully initialised the
             // struct. Reading `f_type` afterwards is well-defined.
-            Some(unsafe { stat.assume_init().f_type })
+            //
+            // `f_type` is i64 on Linux but u32 on macOS; widen it to i64
+            // explicitly. The cast is a no-op on Linux.
+            #[allow(clippy::unnecessary_cast)]
+            let magic = unsafe { stat.assume_init().f_type } as i64;
+            Some(magic)
         } else {
             None
         }
