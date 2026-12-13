@@ -4281,8 +4281,13 @@ mod tests {
         let prev_cwd = std::env::current_dir().ok();
         std::env::set_current_dir(&workspace).ok();
 
+        // The scratch root is derived from the canonical workspace path, so
+        // compare against it: a temp dir under a symlink (macOS /var is a link
+        // to /private/var) differs from its canonical form.
+        let canonical = fs::canonicalize(&workspace).unwrap();
+
         let root = ScratchManager::hive_job_scratch_root();
-        assert_eq!(root, Some(workspace.join(".scratch")));
+        assert_eq!(root, Some(canonical.join(".scratch")));
 
         // A base that already ends in `hive-workspaces` names the same
         // directory and must be honoured unchanged.
@@ -4291,7 +4296,7 @@ mod tests {
             workspace.parent().unwrap().to_string_lossy().to_string(),
         );
         let root = ScratchManager::hive_job_scratch_root();
-        assert_eq!(root, Some(workspace.join(".scratch")));
+        assert_eq!(root, Some(canonical.join(".scratch")));
 
         // Restore cwd.
         if let Some(prev) = prev_cwd {
