@@ -3156,13 +3156,16 @@ mod tests {
         let path = scratch.path().to_path_buf();
         let dir_name = path.file_name().unwrap().to_string_lossy().to_string();
 
+        // Cancel the background trash remover BEFORE disposing: left running
+        // it can delete the entry between the existence check and the lease
+        // read below. Production never cancels.
+        scratch.cancel_trash_removal();
         scratch
             .dispose(ScratchOutcome::Success, "tests passed")
             .unwrap();
 
         assert!(!path.exists());
         let trash_entry = scratch.root.join(".trash").join(&dir_name);
-        // The background remover may lag; wait for the entry to appear.
         wait_for("disposed trash entry", || {
             trash_entry.exists().then_some(())
         });
@@ -3185,6 +3188,8 @@ mod tests {
         let path = scratch.path().to_path_buf();
         let dir_name = path.file_name().unwrap().to_string_lossy().to_string();
 
+        // Keep the entry settled for inspection (see the success test).
+        scratch.cancel_trash_removal();
         scratch
             .dispose(ScratchOutcome::Failure, "build failed")
             .unwrap();
@@ -3880,13 +3885,16 @@ mod tests {
 
         let dir_name;
         {
-            let scratch = ScratchDir::with_heartbeat(
+            let mut scratch = ScratchDir::with_heartbeat(
                 root.clone(),
                 "dropme".to_string(),
                 0,
                 Duration::from_millis(50),
             )
             .unwrap();
+            // The drop guard disposes through the same handle, so cancelling
+            // here keeps the trash entry from being removed under the test.
+            scratch.cancel_trash_removal();
             dir_name = scratch
                 .path()
                 .file_name()
@@ -3897,8 +3905,8 @@ mod tests {
         }
 
         // The drop guard disposed it as a FAILURE (abnormal end), not a
-        // success, and moved it to .trash. The background remover may lag;
-        // wait for the entry to appear, then check its recorded state.
+        // success, and moved it to .trash (removal was cancelled above, so
+        // the entry stays for the check).
         let trash_entry = root.join(".trash").join(&dir_name);
         wait_for("drop-guarded trash entry", || {
             trash_entry.exists().then_some(())
