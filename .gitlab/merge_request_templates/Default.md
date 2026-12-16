@@ -44,6 +44,6 @@ flags/toggles (or `None`), observable failure symptoms.
 
 ---
 
-**No bot/AI attribution footers** (`Co-authored-by: Claude …`, "Generated with …") in
+**No bot/AI attribution footers** in
 the PR body or commit tails. **Never** commit real identities, secrets, personal emails,
 or PII in diff, tests, fixtures, or docs — this is a merge gate.

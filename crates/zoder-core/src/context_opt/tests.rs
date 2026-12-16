@@ -659,7 +659,9 @@ fn a_leading_word_longer_than_the_budget_is_cut_not_dropped() {
     // case: the old loop broke before writing anything and returned "...", so
     // the file the agent had to re-read was lost from the digest entirely.
     let path = format!("/home/jperlow/{}/src/main.rs", "deep/".repeat(60));
-    let out = squash(&format!("{path} changed because the buffer overflowed"));
+    let out = squash(&format!(
+        "{path} changed because the input ran past the limit"
+    ));
     assert!(out.len() <= SQUASH_MAX, "{} bytes", out.len());
     assert!(out.starts_with("/home/jperlow/"), "the path is kept: {out}");
     assert!(out.ends_with("..."), "{out}");

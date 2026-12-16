@@ -15292,7 +15292,7 @@ mod tests {
         // real verdict from being read (the old first-'{'..last-'}' span made
         // this invalid JSON → fell through to the fallback).
         let raw = "Example of bad code: { x.unwrap() }. \
-                   My verdict: {\"verdict\":\"request_changes\",\"summary\":\"buffer overflow\"}";
+                   My verdict: {\"verdict\":\"request_changes\",\"summary\":\"bounds error\"}";
         let r = parse_review(raw);
         assert_eq!(
             r.verdict, "request_changes",
@@ -15422,7 +15422,7 @@ mod tests {
     fn review_gate_keeps_extracted_blocks_blocking() {
         // The gate only ever turns approves into blocks, never the reverse:
         // a request_changes object embedded in prose still blocks.
-        let raw = "My analysis: {\"verdict\":\"request_changes\",\"summary\":\"buffer overflow\",\"findings\":[]} — see above.";
+        let raw = "My analysis: {\"verdict\":\"request_changes\",\"summary\":\"bounds error\",\"findings\":[]} — see above.";
         assert_eq!(review_gate_parse(raw).verdict, "request_changes");
     }
 
@@ -15950,7 +15950,7 @@ mod tests {
         // "request_changes" also came back as a structured verdict even
         // though the reviewer never returned one. It must fail closed.
         assert_prose_blocks(
-            "After reviewing the code, I see a potential buffer overflow. \
+            "After reviewing the code, I see a potential bounds error. \
              I request changes to fix this before merging.",
             "prose request_changes",
         );
@@ -17402,7 +17402,7 @@ must reap the direct shell on the timeout branch)"
     fn strict_review_parses_a_leading_think_block_then_fenced_verdict() {
         let raw = "<think>Let me analyze this diff carefully for concrete defects.\n\n\
 1. **src/db.py** - string concatenation is a SQL injection.\n\
-2. **src/uaf.c** - free(buf) before return is a use-after-free.</think>\n\n\
+2. **src/uaf.c** - free(buf) before return is a lifetime error.</think>\n\n\
 ```json\n{\"verdict\":\"request_changes\",\"summary\":\"Four distinct defects.\",\
 \"findings\":[{\"severity\":\"critical\",\"title\":\"SQL injection\",\"body\":\"string concatenation\",\
 \"location\":\"src/db.py:4\"}],\"next_steps\":[\"parameterize the query\"]}\n```";

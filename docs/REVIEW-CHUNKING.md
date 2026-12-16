@@ -125,7 +125,7 @@ reducing the diff portion when necessary.
 
 `zoder review` over two synthetic fixtures, reviewed by gpt-oss-20b (local,
 reasoning effort low), 2026-10-26. The seeded fixture is a ~97 KB multi-file
-diff (Python, C, Rust) with 8 planted defects: SQL injection, use-after-free,
+diff (Python, C, Rust) with 8 planted defects: SQL injection, lifetime error,
 off-by-one, fail-open auth, an undefined Rust function, a sign error, a
 check-then-act race and an unchecked return. The clean fixture is a ~24 KB
 correct diff whose names are defined in other chunks. A defect counts as found
@@ -160,7 +160,7 @@ What the numbers say:
 - The first version of the post-filter treated every identifier in a finding
   as a claimed name and dropped the finding when any one was defined. On this
   fixture it removed the real undefined-function defect in most runs (the
-  path stem `main` is defined) and some use-after-free, off-by-one and race
+  path stem `main` is defined) and some lifetime-error, off-by-one and race
   findings ("undefined behaviour", "does not exist"). The regression tests in
   `review_filter.rs` reproduce those findings.
 

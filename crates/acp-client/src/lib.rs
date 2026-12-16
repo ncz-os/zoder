@@ -4232,7 +4232,7 @@ fn canonicalize_for_write(p: &Path) -> Option<PathBuf> {
     // stack (so `<canon_prefix>/sub/../../outside/secret.txt` becomes
     // `<canon_prefix>/outside/secret.txt`) without any filesystem
     // access — which is essential for paths whose tail does not exist
-    // yet. Symlinks in the non-existing tail cannot be exploited
+    // yet. Symlinks in the non-existing tail are harmless
     // because the tail doesn't exist (no kernel-level symlink to
     // follow); symlinks in the existing prefix were already resolved
     // by `canon_prefix`.

@@ -161,7 +161,7 @@ const STOPWORDS: &[&str] = &[
 ];
 
 /// Uses of "undefined" that describe runtime behaviour, not a missing name.
-/// A use-after-free or an off-by-one finding routinely says "undefined
+/// A lifetime error or an off-by-one finding routinely says "undefined
 /// behaviour"; it is not a claim that a symbol is missing.
 const NOT_A_CLAIM: &[&str] = &[
     "undefined behaviour",
@@ -2350,7 +2350,7 @@ pub(crate) mod tests {
     }
 
     /// "Undefined behaviour" describes a memory-safety defect, not a missing
-    /// name: a use-after-free or an off-by-one finding must never be filtered.
+    /// name: a lifetime error or an off-by-one finding must never be filtered.
     #[test]
     fn undefined_behaviour_is_not_an_undefined_symbol_claim() {
         let source = "size_t parse_len_and_release(char *buf) {\n    xfree(buf);\n    return strlen(buf);\n}\n";
