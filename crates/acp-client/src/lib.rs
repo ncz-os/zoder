@@ -130,9 +130,64 @@ fn record_active_session(session: &str) {
     });
 }
 
+/// Shared helpers for the socket tests.
+#[cfg(all(test, unix))]
+mod test_support {
+    use std::path::{Path, PathBuf};
+
+    /// Longest socket file name the suite binds (`pre-prompt-config-change.sock`
+    /// is 30 bytes) plus room for a nested join and slack.
+    const SOCKET_NAME_BUDGET: usize = 48;
+    /// `sun_path` is 108 bytes including the NUL terminator: a socket path must
+    /// be strictly shorter than that.
+    const SUN_LEN_MAX: usize = 108;
+    /// `tempfile`'s default directory name is `.tmp` plus 6 random characters.
+    const TEMPDIR_NAME_LEN: usize = 10;
+
+    fn fits(base: &Path) -> bool {
+        base.as_os_str().len() + 1 + TEMPDIR_NAME_LEN + 1 + SOCKET_NAME_BUDGET < SUN_LEN_MAX
+    }
+
+    /// A temp dir whose path can hold an AF_UNIX socket.
+    ///
+    /// The kernel caps a socket path at 108 bytes (`path must be shorter than
+    /// SUN_LEN`). The verify host runs the suite with `TMPDIR` inside a long
+    /// workspace path (`…/hive-worker-slot-10/.vt-…/h/<hash>`), so a socket
+    /// under `tempfile::tempdir()` fits or overflows depending only on how deep
+    /// that workspace is: the same test passes on one worker slot and fails on
+    /// the next. The ambient temp dir stays in use when the whole path fits;
+    /// otherwise this falls back to a short base so the socket tests do not
+    /// depend on the host's directory depth.
+    pub(crate) fn socket_tempdir() -> std::io::Result<tempfile::TempDir> {
+        let ambient = std::env::temp_dir();
+        if fits(&ambient) {
+            return tempfile::tempdir();
+        }
+        let candidates: Vec<PathBuf> = [
+            Some(PathBuf::from("/dev/shm")),
+            std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        for base in candidates {
+            if !fits(&base) || std::fs::create_dir_all(&base).is_err() {
+                continue;
+            }
+            if let Ok(dir) = tempfile::tempdir_in(&base) {
+                return Ok(dir);
+            }
+        }
+        // Nothing shorter is writable: keep the old behaviour rather than
+        // skipping the test; the bind error says what is wrong.
+        tempfile::tempdir()
+    }
+}
+
 #[cfg(all(test, unix))]
 mod watchdog_session_tests {
     use super::*;
+    use crate::test_support::socket_tempdir;
 
     /// The reap scope learns a session id from this hook, and it has to fire
     /// while the turn is still running: a SIGTERM mid-turn can only cancel a
@@ -157,7 +212,7 @@ mod watchdog_session_tests {
 
     #[tokio::test]
     async fn fresh_session_is_available_to_watchdog_before_prompt() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = socket_tempdir().unwrap();
         let socket = dir.path().join("s.sock");
         let listener = tokio::net::UnixListener::bind(&socket).unwrap();
         let tracker = std::sync::Arc::new(std::sync::Mutex::new(None));
@@ -233,7 +288,7 @@ mod watchdog_session_tests {
     /// the real one (and thus still succeed).
     #[tokio::test]
     async fn cancel_session_ignores_a_turn_complete_for_another_session() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = socket_tempdir().unwrap();
         let socket = dir.path().join("s.sock");
         let listener = tokio::net::UnixListener::bind(&socket).unwrap();
         let server = tokio::spawn(async move {
@@ -278,7 +333,7 @@ mod watchdog_session_tests {
     /// and this returned `Ok`, letting the loop review a possibly-active tree.
     #[tokio::test]
     async fn cancel_session_rejects_a_turn_complete_for_another_session() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = socket_tempdir().unwrap();
         let socket = dir.path().join("s.sock");
         let listener = tokio::net::UnixListener::bind(&socket).unwrap();
         let server = tokio::spawn(async move {
@@ -6392,6 +6447,7 @@ mod tests {
     // every call site.
     #![allow(clippy::cloned_ref_to_slice_refs)]
     use super::*;
+    use crate::test_support::socket_tempdir;
 
     /// Placeholder transport halves construct infallibly, allocate no
     /// descriptors, and are never part of a live I/O path: the reader
@@ -6553,7 +6609,7 @@ mod tests {
     async fn config_change_between_preflight_and_prompt_sends_no_session_prompt() {
         use tokio::net::UnixListener;
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = socket_tempdir().unwrap();
         let socket = dir.path().join("pre-prompt-config-change.sock");
         let listener = UnixListener::bind(&socket).unwrap();
         let gated_config = json!({
@@ -6669,7 +6725,7 @@ mod tests {
     async fn unchanged_final_config_uses_only_existing_rpc_fields_and_releases_prompt() {
         use tokio::net::UnixListener;
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = socket_tempdir().unwrap();
         // Short name: AF_UNIX paths are limited to ~108 bytes, and a tempdir
         // under a deep workspace path can otherwise push this past SUN_LEN.
         let socket = dir.path().join("p.sock");
@@ -6777,7 +6833,7 @@ mod tests {
     async fn aba_config_change_is_unobservable_and_releases_prompt() {
         use tokio::net::UnixListener;
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = socket_tempdir().unwrap();
         let socket = dir.path().join("aba-pre-prompt-config.sock");
         let listener = UnixListener::bind(&socket).unwrap();
         let config_a = json!({
@@ -6985,7 +7041,7 @@ mod tests {
     /// fresh session on B and finish the turn.
     #[tokio::test]
     async fn continuity_resume_ownership_rejection_starts_fresh_and_completes() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = socket_tempdir().unwrap();
         let socket = dir.path().join("ownership.sock");
         let server = ownership_rejecting_daemon(socket.clone()).await;
 
@@ -7023,7 +7079,7 @@ mod tests {
     /// persistence bug that cannot exist on this path.
     #[tokio::test]
     async fn fresh_session_new_rejection_is_not_called_a_resume() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = socket_tempdir().unwrap();
         let socket = dir.path().join("fresh-reject.sock");
         let server = ownership_rejecting_daemon(socket.clone()).await;
 
@@ -7052,7 +7108,7 @@ mod tests {
 
     #[tokio::test]
     async fn explicit_resume_ownership_rejection_remains_fatal() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = socket_tempdir().unwrap();
         let socket = dir.path().join("ownership-explicit.sock");
         let server = ownership_rejecting_daemon(socket.clone()).await;
 
@@ -7084,7 +7140,7 @@ mod tests {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
         use tokio::net::UnixListener;
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = socket_tempdir().unwrap();
         let socket = dir.path().join("quickstart.sock");
         let listener = UnixListener::bind(&socket).unwrap();
         let server = tokio::spawn(async move {
@@ -7144,7 +7200,7 @@ mod tests {
 
     #[tokio::test]
     async fn quickstart_diagnostics_falls_back_when_socket_is_unreachable() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = socket_tempdir().unwrap();
         let err = fetch_quickstart_diagnostics(&dir.path().join("missing.sock"), "model")
             .await
             .expect_err("unreachable daemon must remain a recoverable diagnostic error");
@@ -7156,7 +7212,7 @@ mod tests {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
         use tokio::net::UnixListener;
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = socket_tempdir().unwrap();
         let socket = dir.path().join("legacy.sock");
         let listener = UnixListener::bind(&socket).unwrap();
         let server = tokio::spawn(async move {
@@ -7200,7 +7256,7 @@ mod tests {
 
     #[tokio::test]
     async fn agent_inventory_rpc_uses_initialize_then_requested_method() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = socket_tempdir().unwrap();
         let socket = dir.path().join("agents.sock");
         let listener = tokio::net::UnixListener::bind(&socket).unwrap();
         let server = tokio::spawn(async move {
@@ -7260,7 +7316,7 @@ mod tests {
 
     #[tokio::test]
     async fn agents_list_rpc_decodes_list_shape() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = socket_tempdir().unwrap();
         let socket = dir.path().join("agents-list.sock");
         let listener = tokio::net::UnixListener::bind(&socket).unwrap();
         let server = tokio::spawn(async move {
@@ -9391,7 +9447,7 @@ mod tests {
         // would accept a resume = the loaded id (NOT the seeded mock
         // value) reaches `session/new` as `sessionId`, and the
         // returned id survives to AgentRun (engine passthrough).
-        let dir = tempfile::tempdir().unwrap();
+        let dir = socket_tempdir().unwrap();
         let store_path = dir.path().join("engine_sessions.json");
         let cfg = session_store::StoreConfig::new(&store_path);
         session_store::EngineSessionStore::save(
@@ -9436,7 +9492,7 @@ mod tests {
         // shape as the OFF path) AND save the returned id for the
         // next run. This is the non-breaking guarantee — enabling
         // persistence doesn't change what the first run sends.
-        let dir = tempfile::tempdir().unwrap();
+        let dir = socket_tempdir().unwrap();
         let store_path = dir.path().join("engine_sessions.json");
         let cfg = session_store::StoreConfig::new(&store_path);
 
@@ -9478,7 +9534,7 @@ mod tests {
         // If any of those change, the persistence guarantee is
         // silently broken (a "successful" run would still carry
         // the dead id), so each one is asserted independently.
-        let dir = tempfile::tempdir().unwrap();
+        let dir = socket_tempdir().unwrap();
         let store_path = dir.path().join("engine_sessions.json");
         let cfg = session_store::StoreConfig::new(&store_path);
         // Seed with a stale id.
@@ -9653,7 +9709,7 @@ mod tests {
     /// still present and still "session-A" after the failed run.
     #[tokio::test]
     async fn z24_resume_reject_with_failing_retry_does_not_evict_store_record() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = socket_tempdir().unwrap();
         let store_path = dir.path().join("engine_sessions.json");
         let cfg = session_store::StoreConfig::new(&store_path);
         // Seed with the SAME id the operator is going to ask us to
@@ -9723,7 +9779,7 @@ mod tests {
         // overwrite the stale record with whatever the engine
         // returns (so an unstick step happens implicitly on the
         // next run).
-        let dir = tempfile::tempdir().unwrap();
+        let dir = socket_tempdir().unwrap();
         let store_path = dir.path().join("engine_sessions.json");
         let seed_cfg = session_store::StoreConfig::new(&store_path);
         session_store::EngineSessionStore::save(
@@ -11194,7 +11250,7 @@ mod tests {
         use std::io::Write as _;
         use std::time::Duration;
 
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = socket_tempdir().expect("tempdir");
         let pidfile = dir.path().join("grandchild.pid");
         let pidfile_str = pidfile.to_str().expect("utf8 path").to_string();
 
@@ -11944,7 +12000,7 @@ mod tests {
     async fn spawn_cancel_test_daemon(
         received: std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
     ) -> tempfile::TempDir {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = socket_tempdir().expect("tempdir");
         let socket = dir.path().join("daemon.sock");
         let listener = UnixListener::bind(&socket).expect("bind");
         let recv = received.clone();
@@ -12080,7 +12136,7 @@ mod tests {
     #[tokio::test]
     async fn cancel_session_early_eof_is_treated_as_settle_failure() {
         use tokio::net::UnixListener;
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = socket_tempdir().expect("tempdir");
         let socket = dir.path().join("daemon.sock");
         let listener = UnixListener::bind(&socket).expect("bind");
         tokio::spawn(async move {
@@ -12131,7 +12187,7 @@ mod tests {
     /// than waiting forever.
     #[tokio::test]
     async fn cancel_session_times_out_when_initialize_response_never_arrives() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = socket_tempdir().expect("tempdir");
         let socket = dir.path().join("daemon.sock");
         let listener = UnixListener::bind(&socket).expect("bind");
         let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
@@ -12186,7 +12242,7 @@ mod tests {
     /// than blocking past `settle_budget`.
     #[tokio::test]
     async fn cancel_session_fails_fast_when_socket_missing() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = socket_tempdir().expect("tempdir");
         let socket = dir.path().join("nope.sock");
         // No listener bound -> connect returns ECONNREFUSED immediately.
         let start = std::time::Instant::now();
@@ -12212,7 +12268,7 @@ mod tests {
         acks: usize,
         error_reply: Option<&'static str>,
     ) -> tempfile::TempDir {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = socket_tempdir().expect("tempdir");
         let socket = dir.path().join("daemon.sock");
         let listener = UnixListener::bind(&socket).expect("bind");
         tokio::spawn(async move {
@@ -12346,7 +12402,7 @@ mod tests {
         result: serde_json::Value,
     ) -> tempfile::TempDir {
         use tokio::net::UnixListener;
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = socket_tempdir().expect("tempdir");
         let socket = dir.path().join("daemon.sock");
         let listener = UnixListener::bind(&socket).expect("bind");
         let recv = received.clone();
@@ -12455,7 +12511,7 @@ mod tests {
         use tokio::net::UnixListener;
         let received: std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>> =
             std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = socket_tempdir().expect("tempdir");
         let socket = dir.path().join("daemon.sock");
         let listener = UnixListener::bind(&socket).expect("bind");
         let recv = received.clone();
@@ -12701,7 +12757,7 @@ mod tests {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
         use tokio::net::UnixListener;
 
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = socket_tempdir().expect("tempdir");
         let socket = dir.path().join("daemon.sock");
         let listener = UnixListener::bind(&socket).expect("bind");
         let server = tokio::spawn(async move {
@@ -12850,7 +12906,7 @@ mod tests {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
         use tokio::net::UnixListener;
 
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = socket_tempdir().expect("tempdir");
         let socket = dir.path().join("daemon.sock");
         let listener = UnixListener::bind(&socket).expect("bind");
         let server = tokio::spawn(async move {
@@ -12972,7 +13028,7 @@ mod tests {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
         use tokio::net::UnixListener;
 
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = socket_tempdir().expect("tempdir");
         let socket = dir.path().join("daemon.sock");
         let listener = UnixListener::bind(&socket).expect("bind");
         let server = tokio::spawn(async move {
@@ -13232,7 +13288,7 @@ mod tests {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
         use tokio::net::UnixListener;
 
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = socket_tempdir().expect("tempdir");
         let socket = dir.path().join("daemon.sock");
         let listener = UnixListener::bind(&socket).expect("bind");
         let server = tokio::spawn(async move {
@@ -13439,7 +13495,7 @@ mod tests {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
         use tokio::net::UnixListener;
 
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = socket_tempdir().expect("tempdir");
         let socket = dir.path().join("daemon.sock");
         let listener = UnixListener::bind(&socket).expect("bind");
         let server = tokio::spawn(async move {
@@ -13619,7 +13675,7 @@ mod tests {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
         use tokio::net::UnixListener;
 
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = socket_tempdir().expect("tempdir");
         let socket = dir.path().join("daemon.sock");
         let listener = UnixListener::bind(&socket).expect("bind");
         let server = tokio::spawn(async move {
@@ -14205,7 +14261,7 @@ mod tests {
         // A tool call that takes LONGER than the idle window must not end
         // the turn: that wait is bounded by the turn's total budget, not
         // by the idle window.
-        let dir = tempfile::tempdir().unwrap();
+        let dir = socket_tempdir().unwrap();
         let socket = dir.path().join("tool-wait.sock");
         let listener = tokio::net::UnixListener::bind(&socket).unwrap();
         let server = tokio::spawn(run_fake_zeroclaw(
@@ -14244,7 +14300,7 @@ mod tests {
     /// reason must reach the caller whatever was streamed first.
     #[tokio::test]
     async fn a_failed_turn_after_streamed_text_still_carries_the_engine_reason() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = socket_tempdir().unwrap();
         let socket = dir.path().join("streamed-then-failed.sock");
         let listener = tokio::net::UnixListener::bind(&socket).unwrap();
         let server = tokio::spawn(run_fake_zeroclaw(
@@ -14280,7 +14336,7 @@ mod tests {
         // measured by the FIRST window: the next model turn is a new cold
         // start, so the long allowance applies again. If the phase were NOT
         // reset, the short between-events window would end this turn.
-        let dir = tempfile::tempdir().unwrap();
+        let dir = socket_tempdir().unwrap();
         let socket = dir.path().join("tool-reset.sock");
         let listener = tokio::net::UnixListener::bind(&socket).unwrap();
         let server = tokio::spawn(run_fake_zeroclaw(
@@ -14328,7 +14384,7 @@ mod tests {
         // window — a silent session must NOT be killed by the short
         // between-events window, which is exactly the cold-start bug this
         // change exists to fix.
-        let dir = tempfile::tempdir().unwrap();
+        let dir = socket_tempdir().unwrap();
         let socket = dir.path().join("idle-watchdog.sock");
         let listener = tokio::net::UnixListener::bind(&socket).unwrap();
         let server = tokio::spawn(run_fake_zeroclaw(listener, FakeEngine::Silent));
@@ -14386,7 +14442,7 @@ mod tests {
         // to produce its FIRST token must be given the long first-event
         // window (it survives the cold start), and the silence AFTER that
         // token must be measured by the SHORT between-events window.
-        let dir = tempfile::tempdir().unwrap();
+        let dir = socket_tempdir().unwrap();
         let socket = dir.path().join("late-start.sock");
         let listener = tokio::net::UnixListener::bind(&socket).unwrap();
         let server = tokio::spawn(run_fake_zeroclaw(
@@ -14436,7 +14492,7 @@ mod tests {
         // neither end the first-event phase nor restart any clock. A
         // metadata-only session must therefore still be caught — and it must
         // be caught by the FIRST window, because the phase never advanced.
-        let dir = tempfile::tempdir().unwrap();
+        let dir = socket_tempdir().unwrap();
         let socket = dir.path().join("metadata-only.sock");
         let listener = tokio::net::UnixListener::bind(&socket).unwrap();
         let server = tokio::spawn(run_fake_zeroclaw(
@@ -14478,7 +14534,7 @@ mod tests {
         // A stream that is SLOWER than the idle window but never silent for
         // longer than it must survive: the watchdog measures the gap BETWEEN
         // events, never the total runtime.
-        let dir = tempfile::tempdir().unwrap();
+        let dir = socket_tempdir().unwrap();
         let socket = dir.path().join("steady-stream.sock");
         let listener = tokio::net::UnixListener::bind(&socket).unwrap();
         let server = tokio::spawn(run_fake_zeroclaw(
@@ -14521,7 +14577,7 @@ mod tests {
         // `0` on BOTH windows disables the watchdog: the silent session is
         // ended by the TOTAL turn budget, exactly as before the watchdog
         // existed.
-        let dir = tempfile::tempdir().unwrap();
+        let dir = socket_tempdir().unwrap();
         let socket = dir.path().join("idle-disabled.sock");
         let listener = tokio::net::UnixListener::bind(&socket).unwrap();
         let server = tokio::spawn(run_fake_zeroclaw(listener, FakeEngine::Silent));
@@ -14554,7 +14610,7 @@ mod tests {
         // Disabling ONE window must not disable the other: with the
         // between-events window off, a silent session is still caught — by
         // the FIRST-event window.
-        let dir = tempfile::tempdir().unwrap();
+        let dir = socket_tempdir().unwrap();
         let socket = dir.path().join("between-disabled.sock");
         let listener = tokio::net::UnixListener::bind(&socket).unwrap();
         let server = tokio::spawn(run_fake_zeroclaw(listener, FakeEngine::Silent));
@@ -14729,6 +14785,7 @@ mod mr1_reliability_regression {
     //! dialect that `drive()` consumes (`agent_alias`, `chat_mode`,
     //! `session_id` snake_case in `session/update` params).
     use super::*;
+    use crate::test_support::socket_tempdir;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
     use tokio::net::UnixListener;
 
@@ -14744,7 +14801,7 @@ mod mr1_reliability_regression {
     async fn drive_ends_turn_with_failed_on_approval_rejection() {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
         use tokio::net::UnixListener;
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = socket_tempdir().expect("tempdir");
         let socket = dir.path().join("mr1-approve.sock");
         let listener = UnixListener::bind(&socket).expect("bind socket");
         // Build a zeroclaw-extensions daemon: replies to initialize /
@@ -15150,7 +15207,7 @@ mod mr1_reliability_regression {
     /// exactly once. The production backoff (~2 s) makes this a ~2 s test.
     #[tokio::test]
     async fn run_agent_rides_out_one_session_limit_then_succeeds() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = socket_tempdir().unwrap();
         let socket = dir.path().join("sess-limit-once.sock");
         let server = session_limit_then_success_daemon(socket.clone()).await;
 
@@ -15208,7 +15265,7 @@ mod mr1_reliability_regression {
     async fn read_result_times_out_within_budget_on_hung_socket() {
         // Build a "daemon" that accepts the connection but never
         // writes anything.
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = socket_tempdir().expect("tempdir");
         let socket = dir.path().join("hung.sock");
         let listener = UnixListener::bind(&socket).expect("bind socket");
         let server = tokio::spawn(async move {
@@ -15252,7 +15309,7 @@ mod mr1_reliability_regression {
     /// budget fired.
     #[tokio::test]
     async fn probe_ready_fails_on_socket_that_never_responds() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = socket_tempdir().expect("tempdir");
         let socket = dir.path().join("probe-hung.sock");
         let listener = UnixListener::bind(&socket).expect("bind socket");
         let server = tokio::spawn(async move {
@@ -15286,7 +15343,7 @@ mod mr1_reliability_regression {
     /// readiness check.
     #[tokio::test]
     async fn probe_ready_succeeds_against_responsive_daemon() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = socket_tempdir().expect("tempdir");
         let socket = dir.path().join("probe-ok.sock");
         let listener = UnixListener::bind(&socket).expect("bind socket");
         let server = tokio::spawn(async move {
@@ -15352,7 +15409,7 @@ mod mr1_reliability_regression {
     async fn drive_returns_completed_when_turn_complete_races_deadline() {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
         use tokio::net::UnixListener;
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = socket_tempdir().expect("tempdir");
         let socket = dir.path().join("mr1-drain.sock");
         let listener = UnixListener::bind(&socket).expect("bind socket");
         // Daemon: ack initialize / session/new / session/prompt,
@@ -15585,6 +15642,7 @@ mod goose_acp_real_turn {
     //! prompt-write-before-read deadlock would manifest if real). Skips if
     //! MINIMAX_API_KEY is absent. #[ignore]; run with `-- --ignored`.
     use super::*;
+    use crate::test_support::socket_tempdir;
 
     #[tokio::test]
     #[ignore]
@@ -15872,7 +15930,7 @@ mod goose_acp_real_turn {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
         use tokio::net::UnixListener;
 
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = socket_tempdir().expect("tempdir");
         let socket = dir.path().join("daemon.sock");
         let listener = UnixListener::bind(&socket).expect("bind");
         let server = tokio::spawn(async move {
@@ -16007,7 +16065,7 @@ mod goose_acp_real_turn {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
         use tokio::net::UnixListener;
 
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = socket_tempdir().expect("tempdir");
         let socket = dir.path().join("daemon.sock");
         let listener = UnixListener::bind(&socket).expect("bind");
         let server = tokio::spawn(async move {
@@ -16147,7 +16205,7 @@ mod goose_acp_real_turn {
     /// caller can safely proceed to spawn a fresh one.
     #[tokio::test]
     async fn probe_ready_classifies_missing_socket_as_truly_stale() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = socket_tempdir().expect("tempdir");
         let socket = dir.path().join("never-existed.sock");
         let out = probe_ready(&socket, Duration::from_secs(1)).await;
         match out {
@@ -16169,7 +16227,7 @@ mod goose_acp_real_turn {
     /// the path open.
     #[tokio::test]
     async fn probe_ready_classifies_socket_with_no_listener_as_truly_stale() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = socket_tempdir().expect("tempdir");
         let socket = dir.path().join("no-listener.sock");
         // Bind a REAL unix socket and immediately drop the listener.
         // Closing a bound unix socket leaves its inode on disk with
@@ -16206,7 +16264,7 @@ mod goose_acp_real_turn {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
         use tokio::net::UnixListener;
 
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = socket_tempdir().expect("tempdir");
         let socket = dir.path().join("daemon-healthy.sock");
         let listener = UnixListener::bind(&socket).expect("bind");
         let server = tokio::spawn(async move {
@@ -16252,7 +16310,7 @@ mod goose_acp_real_turn {
         use tokio::io::AsyncBufReadExt;
         use tokio::net::UnixListener;
 
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = socket_tempdir().expect("tempdir");
         let socket = dir.path().join("daemon-slow.sock");
         let listener = UnixListener::bind(&socket).expect("bind");
         let server = tokio::spawn(async move {
@@ -16311,7 +16369,7 @@ mod goose_acp_real_turn {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
         use tokio::net::UnixListener;
 
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = socket_tempdir().expect("tempdir");
         let socket = dir.path().join("daemon-malformed.sock");
         let listener = UnixListener::bind(&socket).expect("bind");
         let server = tokio::spawn(async move {
@@ -16352,7 +16410,7 @@ mod goose_acp_real_turn {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
         use tokio::net::UnixListener;
 
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = socket_tempdir().expect("tempdir");
         let socket = dir.path().join("daemon-jsonrpc-err.sock");
         let listener = UnixListener::bind(&socket).expect("bind");
         let server = tokio::spawn(async move {
