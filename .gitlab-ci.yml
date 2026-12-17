@@ -132,6 +132,9 @@ corpus-tests:
     # POOL-ZD-001: the x86_64 release baseline pin (x86-64-v2) plus the
     # startup CPU guard. Fails when the pin or the guard regresses.
     - python3 scripts/tests/cpu-baseline-tests.py
+    # Nightly-freshness watchdog: the published zoder-nightly pointer must be
+    # under 30 h old and carry both Linux target manifests (offline fakes).
+    - python3 scripts/tests/nightly-freshness-tests.py
   rules:
     - if: "$CI_PIPELINE_SOURCE == \"merge_request_event\""
     - if: "$CI_PIPELINE_SOURCE == \"push\" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH"
@@ -375,6 +378,36 @@ legacy-x86-build:
     - python3 scripts/tests/legacy-release-tests.py
     - python3 scripts/ci/legacy-release.py "$NCZ_LEGACY_BINARY"
     - printf '%s\n' "$NCZ_LEGACY_BINARY"
+  rules:
+    - if: "$CI_PIPELINE_SOURCE == \"schedule\""
+    - if: "$CI_PIPELINE_SOURCE == \"web\""
+
+# -- nightly-freshness: the published nightly must not silently go stale ----
+# From 2026-11-29 to 2026-12-15 the GitHub Actions workflow
+# `native-builds.yml` (09:15 UTC cron) did not run at all and nobody noticed:
+# the `zoder-nightly/master` channel pointer kept serving a three-week-old
+# release.json and hosts installed it.  This job reads that pointer, then
+# asks the packages API for the release.json file's upload time, and fails
+# when that is older than NIGHTLY_MAX_AGE_HOURS (default 30 h) or the pointer
+# lacks either target manifest.
+#
+# Timing: the GitLab schedule fires at 09:00 UTC and the GitHub build at
+# 09:15 UTC (~16 min to publish), so 30 h tolerates one late or delayed build
+# yet still catches a full missed day.
+#
+# Uses only the predefined CI_JOB_TOKEN / CI_API_V4_URL / CI_PROJECT_ID --
+# no new secrets.  Fails closed on any API error.  `legacy` is the last
+# check stage, so the alert fires after the rest of the scheduled pipeline
+# has reported.  See scripts/ci/nightly_freshness.py.
+nightly-freshness:
+  stage: legacy
+  image: python:3.12
+  needs: []
+  cache: {}
+  variables:
+    NIGHTLY_MAX_AGE_HOURS: "30"
+  script:
+    - python3 scripts/ci/nightly_freshness.py
   rules:
     - if: "$CI_PIPELINE_SOURCE == \"schedule\""
     - if: "$CI_PIPELINE_SOURCE == \"web\""
