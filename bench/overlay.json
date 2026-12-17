@@ -699,13 +699,13 @@
   "w_swe": 0.901
  },
  "deepseek-v4-1-flash": {
-  "agentic_score": 0.5,
+  "agentic_score": 0.62,
   "arena_coding_elo": 1709.6,
   "arena_webdev_elo": 1709.6,
   "capability": {
    "terminal_bench": {
-    "acc": 38.48,
-    "date": "2026-10-17",
+    "acc": 56.97,
+    "date": "2026-12-14",
     "harness": "Claude Code",
     "source": "terminal-bench"
    }

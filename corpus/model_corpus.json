@@ -1,10 +1,10 @@
 {
   "source": "public: litellm+openrouter pricing + public bench overlay + ncz known-good swe overlay",
-  "arena_date": "2026-12-16",
-  "generated": "2026-12-16",
-  "count": 4954,
-  "routable": 82,
-  "scored": 3260,
+  "arena_date": "2026-12-17",
+  "generated": "2026-12-17",
+  "count": 4976,
+  "routable": 81,
+  "scored": 3282,
   "models": [
     {
       "id": "abliteration/abliterated-model",
@@ -323,12 +323,12 @@
         "source": "litellm",
         "cache_read_usd_per_mtok": 0.02
       },
-      "agentic_score": 0.5,
+      "agentic_score": 0.62,
       "w_swe": 1.0,
       "capability": {
         "terminal_bench": {
-          "acc": 38.48,
-          "date": "2026-10-17",
+          "acc": 56.97,
+          "date": "2026-12-14",
           "harness": "Claude Code",
           "source": "terminal-bench"
         }
@@ -369,12 +369,12 @@
         "source": "litellm",
         "cache_read_usd_per_mtok": 0.02
       },
-      "agentic_score": 0.5,
+      "agentic_score": 0.62,
       "w_swe": 1.0,
       "capability": {
         "terminal_bench": {
-          "acc": 38.48,
-          "date": "2026-10-17",
+          "acc": 56.97,
+          "date": "2026-12-14",
           "harness": "Claude Code",
           "source": "terminal-bench"
         }
@@ -6087,6 +6087,734 @@
       "workflows": {
         "single_pass": 0.96,
         "grind": 0.96
+      }
+    },
+    {
+      "id": "anthropic_google_cloud/claude-fable-5",
+      "host": "anthropic_google_cloud",
+      "leaf": "claude-fable-5",
+      "family": "anthropic_google_cloud",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 10.0,
+        "output_usd_per_mtok": 50.0,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 1.0
+      },
+      "agentic_score": 0.714,
+      "w_swe": 0.938,
+      "capability": {
+        "swe_verified": {
+          "acc": 95.0,
+          "cost_per_test": 2.0467,
+          "latency_s": 356.2,
+          "source": "vals.ai"
+        },
+        "terminal_bench": {
+          "acc": 44.85,
+          "date": "2026-06-09",
+          "harness": "Claude Code",
+          "source": "terminal-bench"
+        }
+      },
+      "workflows": {
+        "single_pass": 0.94,
+        "grind": 0.93
+      },
+      "arena_coding_elo": 1625.3,
+      "arena_webdev_elo": 1625.3,
+      "preference": {
+        "arena_agent": {
+          "rank": 22,
+          "score": 0.0734,
+          "source": "arena.ai"
+        },
+        "arena_webdev": {
+          "rank": 40,
+          "rating": 1625.3,
+          "source": "arena.ai",
+          "votes": 16605
+        }
+      }
+    },
+    {
+      "id": "anthropic_google_cloud/claude-fable-5-1",
+      "host": "anthropic_google_cloud",
+      "leaf": "claude-fable-5-1",
+      "family": "anthropic_google_cloud",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 10.0,
+        "output_usd_per_mtok": 50.0,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.25
+      },
+      "agentic_score": 0.717,
+      "w_swe": 1.0,
+      "capability": {
+        "terminal_bench": {
+          "acc": 57.58,
+          "date": "2026-09-01",
+          "harness": "Claude Code",
+          "source": "terminal-bench"
+        }
+      },
+      "workflows": {
+        "single_pass": 0.94,
+        "grind": 0.93
+      },
+      "arena_coding_elo": 1743.0,
+      "arena_webdev_elo": 1743.0,
+      "preference": {
+        "arena_agent": {
+          "rank": 8,
+          "score": 0.1673,
+          "source": "arena.ai"
+        },
+        "arena_webdev": {
+          "rank": 11,
+          "rating": 1743.0,
+          "source": "arena.ai",
+          "votes": 12012
+        }
+      }
+    },
+    {
+      "id": "anthropic_google_cloud/claude-fable-5-2",
+      "host": "anthropic_google_cloud",
+      "leaf": "claude-fable-5-2",
+      "family": "anthropic_google_cloud",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 8.0,
+        "output_usd_per_mtok": 40.0,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.19999999999999998
+      },
+      "agentic_score": 0.777,
+      "w_swe": 1.0,
+      "capability": {
+        "terminal_bench": {
+          "acc": 65.76,
+          "date": "2026-11-09",
+          "harness": "Claude Code",
+          "source": "terminal-bench"
+        }
+      },
+      "workflows": {
+        "single_pass": 0.94,
+        "grind": 0.93
+      },
+      "arena_coding_elo": 1816.7,
+      "arena_webdev_elo": 1816.7,
+      "preference": {
+        "arena_agent": {
+          "rank": 1,
+          "score": 0.3328,
+          "source": "arena.ai"
+        },
+        "arena_webdev": {
+          "rank": 3,
+          "rating": 1816.7,
+          "source": "arena.ai",
+          "votes": 3333
+        }
+      }
+    },
+    {
+      "id": "anthropic_google_cloud/claude-haiku-4-5-20251001",
+      "host": "anthropic_google_cloud",
+      "leaf": "claude-haiku-4-5-20251001",
+      "family": "anthropic_google_cloud",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 1.0,
+        "output_usd_per_mtok": 5.0,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.09999999999999999
+      },
+      "agentic_score": 0.588,
+      "w_swe": 0.833,
+      "capability": {
+        "swe_verified": {
+          "acc": 66.6,
+          "cost_per_test": 0.3662,
+          "latency_s": 242.2,
+          "source": "vals.ai"
+        }
+      },
+      "workflows": {
+        "single_pass": 0.94,
+        "grind": 0.93
+      },
+      "arena_coding_elo": 1330.2,
+      "arena_webdev_elo": 1330.2,
+      "preference": {
+        "arena_webdev": {
+          "rank": 147,
+          "rating": 1330.2,
+          "source": "arena.ai",
+          "votes": 28488
+        }
+      }
+    },
+    {
+      "id": "anthropic_google_cloud/claude-haiku-5-5",
+      "host": "anthropic_google_cloud",
+      "leaf": "claude-haiku-5-5",
+      "family": "anthropic_google_cloud",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 0.09999999999999999,
+        "output_usd_per_mtok": 0.5,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.01
+      },
+      "agentic_score": 0.466,
+      "w_swe": 0.912,
+      "capability": {
+        "terminal_bench": {
+          "acc": 40.0,
+          "date": "2026-10-07",
+          "harness": "Claude Code",
+          "source": "terminal-bench"
+        }
+      },
+      "workflows": {
+        "single_pass": 0.94,
+        "grind": 0.93
+      },
+      "arena_coding_elo": 1594.8,
+      "arena_webdev_elo": 1594.8,
+      "preference": {
+        "arena_agent": {
+          "rank": 42,
+          "score": -0.0079,
+          "source": "arena.ai"
+        },
+        "arena_webdev": {
+          "rank": 50,
+          "rating": 1594.8,
+          "source": "arena.ai",
+          "votes": 11852
+        }
+      }
+    },
+    {
+      "id": "anthropic_google_cloud/claude-mythos-5",
+      "host": "anthropic_google_cloud",
+      "leaf": "claude-mythos-5",
+      "family": "anthropic_google_cloud",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 10.0,
+        "output_usd_per_mtok": 50.0,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 1.0
+      },
+      "agentic_score": 0.74,
+      "w_swe": 0.74,
+      "capability": {
+        "swe_verified": {
+          "acc": 74.0,
+          "source": "ncz-known-good",
+          "harness": "curated"
+        }
+      },
+      "workflows": {
+        "single_pass": 0.94,
+        "grind": 0.93
+      }
+    },
+    {
+      "id": "anthropic_google_cloud/claude-mythos-5-1",
+      "host": "anthropic_google_cloud",
+      "leaf": "claude-mythos-5-1",
+      "family": "anthropic_google_cloud",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 10.0,
+        "output_usd_per_mtok": 50.0,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.25
+      },
+      "agentic_score": 0.74,
+      "w_swe": 0.74,
+      "capability": {
+        "swe_verified": {
+          "acc": 74.0,
+          "source": "ncz-known-good",
+          "harness": "curated"
+        }
+      },
+      "workflows": {
+        "single_pass": 0.94,
+        "grind": 0.93
+      }
+    },
+    {
+      "id": "anthropic_google_cloud/claude-mythos-5-2",
+      "host": "anthropic_google_cloud",
+      "leaf": "claude-mythos-5-2",
+      "family": "anthropic_google_cloud",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 8.0,
+        "output_usd_per_mtok": 40.0,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.19999999999999998
+      },
+      "agentic_score": 0.74,
+      "w_swe": 0.74,
+      "capability": {
+        "swe_verified": {
+          "acc": 74.0,
+          "source": "ncz-known-good",
+          "harness": "curated"
+        }
+      },
+      "workflows": {
+        "single_pass": 0.94,
+        "grind": 0.93
+      }
+    },
+    {
+      "id": "anthropic_google_cloud/claude-opus-4-5-20251101",
+      "host": "anthropic_google_cloud",
+      "leaf": "claude-opus-4-5-20251101",
+      "family": "anthropic_google_cloud",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 5.0,
+        "output_usd_per_mtok": 25.0,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.5
+      },
+      "agentic_score": 0.734,
+      "w_swe": 0.882,
+      "capability": {
+        "swe_verified": {
+          "acc": 76.4,
+          "cost_per_test": 1.0548,
+          "latency_s": 320.5,
+          "source": "vals.ai"
+        }
+      },
+      "workflows": {
+        "single_pass": 0.98,
+        "grind": 0.98
+      },
+      "arena_coding_elo": 1493.7,
+      "arena_webdev_elo": 1493.7,
+      "preference": {
+        "arena_webdev": {
+          "rank": 86,
+          "rating": 1493.7,
+          "source": "arena.ai",
+          "votes": 10886
+        }
+      }
+    },
+    {
+      "id": "anthropic_google_cloud/claude-opus-4-6",
+      "host": "anthropic_google_cloud",
+      "leaf": "claude-opus-4-6",
+      "family": "anthropic_google_cloud",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 5.0,
+        "output_usd_per_mtok": 25.0,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.5
+      },
+      "agentic_score": 0.771,
+      "w_swe": 0.891,
+      "capability": {
+        "swe_verified": {
+          "acc": 78.2,
+          "cost_per_test": 1.2165,
+          "latency_s": 350.8,
+          "source": "vals.ai"
+        }
+      },
+      "workflows": {
+        "single_pass": 0.98,
+        "grind": 0.98
+      },
+      "arena_coding_elo": 1546.3,
+      "arena_webdev_elo": 1546.3,
+      "preference": {
+        "arena_webdev": {
+          "rank": 68,
+          "rating": 1546.3,
+          "source": "arena.ai",
+          "votes": 18841
+        }
+      }
+    },
+    {
+      "id": "anthropic_google_cloud/claude-opus-4-7",
+      "host": "anthropic_google_cloud",
+      "leaf": "claude-opus-4-7",
+      "family": "anthropic_google_cloud",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 5.0,
+        "output_usd_per_mtok": 25.0,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.5
+      },
+      "agentic_score": 0.804,
+      "w_swe": 0.91,
+      "capability": {
+        "swe_verified": {
+          "acc": 82.0,
+          "cost_per_test": 2.4234,
+          "latency_s": 442.0,
+          "source": "vals.ai"
+        }
+      },
+      "workflows": {
+        "single_pass": 0.98,
+        "grind": 0.98
+      },
+      "arena_coding_elo": 1557.6,
+      "arena_webdev_elo": 1557.6,
+      "preference": {
+        "arena_webdev": {
+          "rank": 64,
+          "rating": 1557.6,
+          "source": "arena.ai",
+          "votes": 17364
+        }
+      }
+    },
+    {
+      "id": "anthropic_google_cloud/claude-opus-4-8",
+      "host": "anthropic_google_cloud",
+      "leaf": "claude-opus-4-8",
+      "family": "anthropic_google_cloud",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 5.0,
+        "output_usd_per_mtok": 25.0,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.5
+      },
+      "agentic_score": 0.616,
+      "w_swe": 0.88,
+      "capability": {
+        "swe_verified": {
+          "acc": 88.6,
+          "cost_per_test": 1.9232,
+          "latency_s": 566.9,
+          "source": "vals.ai"
+        },
+        "terminal_bench": {
+          "acc": 23.64,
+          "date": "2026-05-28",
+          "harness": "Claude Code",
+          "source": "terminal-bench"
+        }
+      },
+      "workflows": {
+        "single_pass": 0.98,
+        "grind": 0.98
+      },
+      "arena_coding_elo": 1555.9,
+      "arena_webdev_elo": 1555.9,
+      "preference": {
+        "arena_webdev": {
+          "rank": 65,
+          "rating": 1555.9,
+          "source": "arena.ai",
+          "votes": 17717
+        }
+      }
+    },
+    {
+      "id": "anthropic_google_cloud/claude-opus-5",
+      "host": "anthropic_google_cloud",
+      "leaf": "claude-opus-5",
+      "family": "anthropic_google_cloud",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 5.0,
+        "output_usd_per_mtok": 25.0,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.5
+      },
+      "agentic_score": 0.789,
+      "w_swe": 0.993,
+      "capability": {
+        "swe_verified": {
+          "acc": 97.0,
+          "cost_per_test": 1.2908,
+          "latency_s": 577.0,
+          "source": "vals.ai"
+        },
+        "terminal_bench": {
+          "acc": 53.33,
+          "date": "2026-07-24",
+          "harness": "Claude Code",
+          "source": "terminal-bench"
+        }
+      },
+      "workflows": {
+        "single_pass": 0.98,
+        "grind": 0.98
+      },
+      "arena_coding_elo": 1692.0,
+      "arena_webdev_elo": 1692.0,
+      "preference": {
+        "arena_agent": {
+          "rank": 18,
+          "score": 0.0968,
+          "source": "arena.ai"
+        },
+        "arena_webdev": {
+          "rank": 20,
+          "rating": 1692.0,
+          "source": "arena.ai",
+          "votes": 19176
+        }
+      }
+    },
+    {
+      "id": "anthropic_google_cloud/claude-opus-5-5",
+      "host": "anthropic_google_cloud",
+      "leaf": "claude-opus-5-5",
+      "family": "anthropic_google_cloud",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 4.0,
+        "output_usd_per_mtok": 20.0,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.19999999999999998
+      },
+      "agentic_score": 0.777,
+      "w_swe": 1.0,
+      "capability": {
+        "terminal_bench": {
+          "acc": 65.76,
+          "date": "2026-09-22",
+          "harness": "Claude Code",
+          "source": "terminal-bench"
+        }
+      },
+      "workflows": {
+        "single_pass": 0.98,
+        "grind": 0.98
+      },
+      "arena_coding_elo": 1817.6,
+      "arena_webdev_elo": 1817.6,
+      "preference": {
+        "arena_agent": {
+          "rank": 2,
+          "score": 0.2616,
+          "source": "arena.ai"
+        },
+        "arena_webdev": {
+          "rank": 2,
+          "rating": 1817.6,
+          "source": "arena.ai",
+          "votes": 6333
+        }
+      }
+    },
+    {
+      "id": "anthropic_google_cloud/claude-sonnet-4-6",
+      "host": "anthropic_google_cloud",
+      "leaf": "claude-sonnet-4-6",
+      "family": "anthropic_google_cloud",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 3.0,
+        "output_usd_per_mtok": 15.0,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.3
+      },
+      "agentic_score": 0.754,
+      "w_swe": 0.887,
+      "capability": {
+        "swe_verified": {
+          "acc": 77.4,
+          "cost_per_test": 1.3039,
+          "latency_s": 511.8,
+          "source": "vals.ai"
+        }
+      },
+      "workflows": {
+        "single_pass": 0.96,
+        "grind": 0.96
+      },
+      "arena_coding_elo": 1522.1,
+      "arena_webdev_elo": 1522.1,
+      "preference": {
+        "arena_webdev": {
+          "rank": 76,
+          "rating": 1522.1,
+          "source": "arena.ai",
+          "votes": 22279
+        }
+      }
+    },
+    {
+      "id": "anthropic_google_cloud/claude-sonnet-5",
+      "host": "anthropic_google_cloud",
+      "leaf": "claude-sonnet-5",
+      "family": "anthropic_google_cloud",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 2.0,
+        "output_usd_per_mtok": 10.0,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.19999999999999998
+      },
+      "agentic_score": 0.49,
+      "w_swe": 0.867,
+      "capability": {
+        "swe_verified": {
+          "acc": 79.6,
+          "cost_per_test": 1.4899,
+          "latency_s": 962.4,
+          "source": "vals.ai"
+        },
+        "terminal_bench": {
+          "acc": 12.12,
+          "date": "2026-06-30",
+          "harness": "Claude Code",
+          "source": "terminal-bench"
+        }
+      },
+      "workflows": {
+        "single_pass": 0.96,
+        "grind": 0.96
+      },
+      "arena_coding_elo": 1540.4,
+      "arena_webdev_elo": 1540.4,
+      "preference": {
+        "arena_agent": {
+          "rank": 32,
+          "score": 0.0157,
+          "source": "arena.ai"
+        },
+        "arena_webdev": {
+          "rank": 70,
+          "rating": 1540.4,
+          "source": "arena.ai",
+          "votes": 16459
+        }
+      }
+    },
+    {
+      "id": "anthropic_google_cloud/claude-sonnet-5-5",
+      "host": "anthropic_google_cloud",
+      "leaf": "claude-sonnet-5-5",
+      "family": "anthropic_google_cloud",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 2.0,
+        "output_usd_per_mtok": 10.0,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.09999999999999999
+      },
+      "agentic_score": 0.764,
+      "w_swe": 1.0,
+      "capability": {
+        "terminal_bench": {
+          "acc": 63.94,
+          "date": "2026-09-28",
+          "harness": "Claude Code",
+          "source": "terminal-bench"
+        }
+      },
+      "workflows": {
+        "single_pass": 0.96,
+        "grind": 0.96
+      },
+      "arena_coding_elo": 1770.9,
+      "arena_webdev_elo": 1770.9,
+      "preference": {
+        "arena_agent": {
+          "rank": 7,
+          "score": 0.1776,
+          "source": "arena.ai"
+        },
+        "arena_webdev": {
+          "rank": 5,
+          "rating": 1770.9,
+          "source": "arena.ai",
+          "votes": 8426
+        }
       }
     },
     {
@@ -15660,12 +16388,12 @@
         "source": "litellm",
         "cache_read_usd_per_mtok": 0.006
       },
-      "agentic_score": 0.5,
+      "agentic_score": 0.62,
       "w_swe": 1.0,
       "capability": {
         "terminal_bench": {
-          "acc": 38.48,
-          "date": "2026-10-17",
+          "acc": 56.97,
+          "date": "2026-12-14",
           "harness": "Claude Code",
           "source": "terminal-bench"
         }
@@ -15706,12 +16434,12 @@
         "source": "litellm",
         "cache_read_usd_per_mtok": 0.006
       },
-      "agentic_score": 0.5,
+      "agentic_score": 0.62,
       "w_swe": 1.0,
       "capability": {
         "terminal_bench": {
-          "acc": 38.48,
-          "date": "2026-10-17",
+          "acc": 56.97,
+          "date": "2026-12-14",
           "harness": "Claude Code",
           "source": "terminal-bench"
         }
@@ -18027,12 +18755,12 @@
         "source": "litellm",
         "cache_read_usd_per_mtok": 0.007
       },
-      "agentic_score": 0.5,
+      "agentic_score": 0.62,
       "w_swe": 1.0,
       "capability": {
         "terminal_bench": {
-          "acc": 38.48,
-          "date": "2026-10-17",
+          "acc": 56.97,
+          "date": "2026-12-14",
           "harness": "Claude Code",
           "source": "terminal-bench"
         }
@@ -18073,12 +18801,12 @@
         "source": "litellm",
         "cache_read_usd_per_mtok": 0.007
       },
-      "agentic_score": 0.5,
+      "agentic_score": 0.62,
       "w_swe": 1.0,
       "capability": {
         "terminal_bench": {
-          "acc": 38.48,
-          "date": "2026-10-17",
+          "acc": 56.97,
+          "date": "2026-12-14",
           "harness": "Claude Code",
           "source": "terminal-bench"
         }
@@ -18119,12 +18847,12 @@
         "source": "litellm",
         "cache_read_usd_per_mtok": 0.014
       },
-      "agentic_score": 0.5,
+      "agentic_score": 0.62,
       "w_swe": 1.0,
       "capability": {
         "terminal_bench": {
-          "acc": 38.48,
-          "date": "2026-10-17",
+          "acc": 56.97,
+          "date": "2026-12-14",
           "harness": "Claude Code",
           "source": "terminal-bench"
         }
@@ -18160,17 +18888,63 @@
       "paid": true,
       "gated_reason": "paid (non-zero public price)",
       "economics": {
-        "input_usd_per_mtok": 0.3,
-        "output_usd_per_mtok": 1.2,
+        "input_usd_per_mtok": 0.25,
+        "output_usd_per_mtok": 1.0,
         "source": "litellm",
-        "cache_read_usd_per_mtok": 0.007
+        "cache_read_usd_per_mtok": 0.005
       },
-      "agentic_score": 0.5,
+      "agentic_score": 0.62,
       "w_swe": 1.0,
       "capability": {
         "terminal_bench": {
-          "acc": 38.48,
-          "date": "2026-10-17",
+          "acc": 56.97,
+          "date": "2026-12-14",
+          "harness": "Claude Code",
+          "source": "terminal-bench"
+        }
+      },
+      "workflows": {
+        "single_pass": 0.9,
+        "grind": 0.85
+      },
+      "arena_coding_elo": 1709.6,
+      "arena_webdev_elo": 1709.6,
+      "preference": {
+        "arena_agent": {
+          "rank": 41,
+          "score": -0.0044,
+          "source": "arena.ai"
+        },
+        "arena_webdev": {
+          "rank": 17,
+          "rating": 1709.6,
+          "source": "arena.ai",
+          "votes": 1146
+        }
+      }
+    },
+    {
+      "id": "baseten/deepseek-ai/DeepSeek-V4.1-Flash-1214-Fast",
+      "host": "baseten",
+      "leaf": "deepseek-ai/DeepSeek-V4.1-Flash-1214-Fast",
+      "family": "baseten",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 0.5,
+        "output_usd_per_mtok": 2.0,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.01
+      },
+      "agentic_score": 0.62,
+      "w_swe": 1.0,
+      "capability": {
+        "terminal_bench": {
+          "acc": 56.97,
+          "date": "2026-12-14",
           "harness": "Claude Code",
           "source": "terminal-bench"
         }
@@ -18211,12 +18985,12 @@
         "source": "litellm",
         "cache_read_usd_per_mtok": 0.014
       },
-      "agentic_score": 0.5,
+      "agentic_score": 0.62,
       "w_swe": 1.0,
       "capability": {
         "terminal_bench": {
-          "acc": 38.48,
-          "date": "2026-10-17",
+          "acc": 56.97,
+          "date": "2026-12-14",
           "harness": "Claude Code",
           "source": "terminal-bench"
         }
@@ -47609,12 +48383,12 @@
         "source": "litellm",
         "cache_read_usd_per_mtok": 0.002
       },
-      "agentic_score": 0.5,
+      "agentic_score": 0.62,
       "w_swe": 1.0,
       "capability": {
         "terminal_bench": {
-          "acc": 38.48,
-          "date": "2026-10-17",
+          "acc": 56.97,
+          "date": "2026-12-14",
           "harness": "Claude Code",
           "source": "terminal-bench"
         }
@@ -49098,12 +49872,12 @@
         "source": "litellm",
         "cache_read_usd_per_mtok": 0.0
       },
-      "agentic_score": 0.5,
+      "agentic_score": 0.62,
       "w_swe": 1.0,
       "capability": {
         "terminal_bench": {
-          "acc": 38.48,
-          "date": "2026-10-17",
+          "acc": 56.97,
+          "date": "2026-12-14",
           "harness": "Claude Code",
           "source": "terminal-bench"
         }
@@ -49144,12 +49918,12 @@
         "source": "litellm",
         "cache_read_usd_per_mtok": 0.0
       },
-      "agentic_score": 0.5,
+      "agentic_score": 0.62,
       "w_swe": 1.0,
       "capability": {
         "terminal_bench": {
-          "acc": 38.48,
-          "date": "2026-10-17",
+          "acc": 56.97,
+          "date": "2026-12-14",
           "harness": "Claude Code",
           "source": "terminal-bench"
         }
@@ -49792,12 +50566,12 @@
         "source": "litellm",
         "cache_read_usd_per_mtok": 0.006
       },
-      "agentic_score": 0.5,
+      "agentic_score": 0.62,
       "w_swe": 1.0,
       "capability": {
         "terminal_bench": {
-          "acc": 38.48,
-          "date": "2026-10-17",
+          "acc": 56.97,
+          "date": "2026-12-14",
           "harness": "Claude Code",
           "source": "terminal-bench"
         }
@@ -49838,12 +50612,12 @@
         "source": "litellm",
         "cache_read_usd_per_mtok": 0.006
       },
-      "agentic_score": 0.5,
+      "agentic_score": 0.62,
       "w_swe": 1.0,
       "capability": {
         "terminal_bench": {
-          "acc": 38.48,
-          "date": "2026-10-17",
+          "acc": 56.97,
+          "date": "2026-12-14",
           "harness": "Claude Code",
           "source": "terminal-bench"
         }
@@ -55329,12 +56103,12 @@
         "source": "litellm",
         "cache_read_usd_per_mtok": 0.004200000000000001
       },
-      "agentic_score": 0.5,
+      "agentic_score": 0.62,
       "w_swe": 1.0,
       "capability": {
         "terminal_bench": {
-          "acc": 38.48,
-          "date": "2026-10-17",
+          "acc": 56.97,
+          "date": "2026-12-14",
           "harness": "Claude Code",
           "source": "terminal-bench"
         }
@@ -55375,12 +56149,12 @@
         "source": "litellm",
         "cache_read_usd_per_mtok": 0.004200000000000001
       },
-      "agentic_score": 0.5,
+      "agentic_score": 0.62,
       "w_swe": 1.0,
       "capability": {
         "terminal_bench": {
-          "acc": 38.48,
-          "date": "2026-10-17",
+          "acc": 56.97,
+          "date": "2026-12-14",
           "harness": "Claude Code",
           "source": "terminal-bench"
         }
@@ -58339,12 +59113,12 @@
         "output_usd_per_mtok": 0.48,
         "source": "openrouter"
       },
-      "agentic_score": 0.5,
+      "agentic_score": 0.62,
       "w_swe": 1.0,
       "capability": {
         "terminal_bench": {
-          "acc": 38.48,
-          "date": "2026-10-17",
+          "acc": 56.97,
+          "date": "2026-12-14",
           "harness": "Claude Code",
           "source": "terminal-bench"
         }
@@ -58384,12 +59158,12 @@
         "output_usd_per_mtok": 0.25,
         "source": "openrouter"
       },
-      "agentic_score": 0.5,
+      "agentic_score": 0.62,
       "w_swe": 1.0,
       "capability": {
         "terminal_bench": {
-          "acc": 38.48,
-          "date": "2026-10-17",
+          "acc": 56.97,
+          "date": "2026-12-14",
           "harness": "Claude Code",
           "source": "terminal-bench"
         }
@@ -58483,16 +59257,16 @@
       "paid": true,
       "gated_reason": "paid (non-zero public price)",
       "economics": {
-        "input_usd_per_mtok": 0.3,
-        "output_usd_per_mtok": 1.2,
+        "input_usd_per_mtok": 0.034,
+        "output_usd_per_mtok": 0.45999999999999996,
         "source": "openrouter"
       },
-      "agentic_score": 0.5,
+      "agentic_score": 0.62,
       "w_swe": 1.0,
       "capability": {
         "terminal_bench": {
-          "acc": 38.48,
-          "date": "2026-10-17",
+          "acc": 56.97,
+          "date": "2026-12-14",
           "harness": "Claude Code",
           "source": "terminal-bench"
         }
@@ -58529,7 +59303,7 @@
       "gated_reason": "paid (non-zero public price)",
       "economics": {
         "input_usd_per_mtok": 0.049999999999999996,
-        "output_usd_per_mtok": 0.19999999999999998,
+        "output_usd_per_mtok": 0.15,
         "source": "openrouter"
       },
       "agentic_score": 0.7,
@@ -58623,12 +59397,12 @@
         "source": "litellm",
         "cache_read_usd_per_mtok": 0.02
       },
-      "agentic_score": 0.5,
+      "agentic_score": 0.62,
       "w_swe": 1.0,
       "capability": {
         "terminal_bench": {
-          "acc": 38.48,
-          "date": "2026-10-17",
+          "acc": 56.97,
+          "date": "2026-12-14",
           "harness": "Claude Code",
           "source": "terminal-bench"
         }
@@ -58669,12 +59443,12 @@
         "source": "litellm",
         "cache_read_usd_per_mtok": 0.00225
       },
-      "agentic_score": 0.5,
+      "agentic_score": 0.62,
       "w_swe": 1.0,
       "capability": {
         "terminal_bench": {
-          "acc": 38.48,
-          "date": "2026-10-17",
+          "acc": 56.97,
+          "date": "2026-12-14",
           "harness": "Claude Code",
           "source": "terminal-bench"
         }
@@ -66117,6 +66891,51 @@
       "workflows": {
         "single_pass": 0.8,
         "grind": 0.64
+      }
+    },
+    {
+      "id": "fireworks_ai/accounts/fireworks/models/minimax-m4",
+      "host": "fireworks_ai",
+      "leaf": "accounts/fireworks/models/minimax-m4",
+      "family": "fireworks_ai",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 0.7999999999999999,
+        "output_usd_per_mtok": 3.1,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.049999999999999996
+      },
+      "agentic_score": 0.846,
+      "w_swe": 1.0,
+      "capability": {
+        "swe_verified": {
+          "acc": 56.0,
+          "source": "ncz-known-good",
+          "harness": "curated"
+        }
+      },
+      "workflows": {
+        "single_pass": 0.74,
+        "grind": 0.58
+      },
+      "arena_coding_elo": 1731.6,
+      "arena_webdev_elo": 1731.6,
+      "preference": {
+        "arena_agent": {
+          "rank": 20,
+          "score": 0.0832,
+          "source": "arena.ai"
+        },
+        "arena_webdev": {
+          "rank": 14,
+          "rating": 1731.6,
+          "source": "arena.ai",
+          "votes": 2668
+        }
       }
     },
     {
@@ -77883,12 +78702,12 @@
         "source": "litellm",
         "cache_read_usd_per_mtok": 0.0036
       },
-      "agentic_score": 0.5,
+      "agentic_score": 0.62,
       "w_swe": 1.0,
       "capability": {
         "terminal_bench": {
-          "acc": 38.48,
-          "date": "2026-10-17",
+          "acc": 56.97,
+          "date": "2026-12-14",
           "harness": "Claude Code",
           "source": "terminal-bench"
         }
@@ -77959,12 +78778,12 @@
         "source": "litellm",
         "cache_read_usd_per_mtok": 0.0036
       },
-      "agentic_score": 0.5,
+      "agentic_score": 0.62,
       "w_swe": 1.0,
       "capability": {
         "terminal_bench": {
-          "acc": 38.48,
-          "date": "2026-10-17",
+          "acc": 56.97,
+          "date": "2026-12-14",
           "harness": "Claude Code",
           "source": "terminal-bench"
         }
@@ -84611,12 +85430,12 @@
         "source": "litellm",
         "cache_read_usd_per_mtok": 0.03
       },
-      "agentic_score": 0.5,
+      "agentic_score": 0.62,
       "w_swe": 1.0,
       "capability": {
         "terminal_bench": {
-          "acc": 38.48,
-          "date": "2026-10-17",
+          "acc": 56.97,
+          "date": "2026-12-14",
           "harness": "Claude Code",
           "source": "terminal-bench"
         }
@@ -84657,12 +85476,12 @@
         "source": "litellm",
         "cache_read_usd_per_mtok": 0.006
       },
-      "agentic_score": 0.5,
+      "agentic_score": 0.62,
       "w_swe": 1.0,
       "capability": {
         "terminal_bench": {
-          "acc": 38.48,
-          "date": "2026-10-17",
+          "acc": 56.97,
+          "date": "2026-12-14",
           "harness": "Claude Code",
           "source": "terminal-bench"
         }
@@ -85073,12 +85892,12 @@
         "source": "litellm",
         "cache_read_usd_per_mtok": 0.006
       },
-      "agentic_score": 0.5,
+      "agentic_score": 0.62,
       "w_swe": 1.0,
       "capability": {
         "terminal_bench": {
-          "acc": 38.48,
-          "date": "2026-10-17",
+          "acc": 56.97,
+          "date": "2026-12-14",
           "harness": "Claude Code",
           "source": "terminal-bench"
         }
@@ -86330,12 +87149,12 @@
         "source": "litellm",
         "cache_read_usd_per_mtok": 0.01
       },
-      "agentic_score": 0.5,
+      "agentic_score": 0.62,
       "w_swe": 1.0,
       "capability": {
         "terminal_bench": {
-          "acc": 38.48,
-          "date": "2026-10-17",
+          "acc": 56.97,
+          "date": "2026-12-14",
           "harness": "Claude Code",
           "source": "terminal-bench"
         }
@@ -86593,12 +87412,12 @@
         "source": "litellm",
         "cache_read_usd_per_mtok": 0.01
       },
-      "agentic_score": 0.5,
+      "agentic_score": 0.62,
       "w_swe": 1.0,
       "capability": {
         "terminal_bench": {
-          "acc": 38.48,
-          "date": "2026-10-17",
+          "acc": 56.97,
+          "date": "2026-12-14",
           "harness": "Claude Code",
           "source": "terminal-bench"
         }
@@ -87865,8 +88684,8 @@
       "paid": true,
       "gated_reason": "paid (non-zero public price)",
       "economics": {
-        "input_usd_per_mtok": 4.0,
-        "output_usd_per_mtok": 22.0,
+        "input_usd_per_mtok": 3.1999999999999997,
+        "output_usd_per_mtok": 17.6,
         "source": "openrouter"
       }
     },
@@ -88535,12 +89354,12 @@
         "output_usd_per_mtok": 0.8099999999999999,
         "source": "litellm"
       },
-      "agentic_score": 0.5,
+      "agentic_score": 0.62,
       "w_swe": 1.0,
       "capability": {
         "terminal_bench": {
-          "acc": 38.48,
-          "date": "2026-10-17",
+          "acc": 56.97,
+          "date": "2026-12-14",
           "harness": "Claude Code",
           "source": "terminal-bench"
         }
@@ -92408,12 +93227,12 @@
         "source": "litellm",
         "cache_read_usd_per_mtok": 0.032999999999999995
       },
-      "agentic_score": 0.5,
+      "agentic_score": 0.62,
       "w_swe": 1.0,
       "capability": {
         "terminal_bench": {
-          "acc": 38.48,
-          "date": "2026-10-17",
+          "acc": 56.97,
+          "date": "2026-12-14",
           "harness": "Claude Code",
           "source": "terminal-bench"
         }
@@ -92454,12 +93273,12 @@
         "source": "litellm",
         "cache_read_usd_per_mtok": 0.032999999999999995
       },
-      "agentic_score": 0.5,
+      "agentic_score": 0.62,
       "w_swe": 1.0,
       "capability": {
         "terminal_bench": {
-          "acc": 38.48,
-          "date": "2026-10-17",
+          "acc": 56.97,
+          "date": "2026-12-14",
           "harness": "Claude Code",
           "source": "terminal-bench"
         }
@@ -92500,12 +93319,12 @@
         "source": "litellm",
         "cache_read_usd_per_mtok": 0.032999999999999995
       },
-      "agentic_score": 0.5,
+      "agentic_score": 0.62,
       "w_swe": 1.0,
       "capability": {
         "terminal_bench": {
-          "acc": 38.48,
-          "date": "2026-10-17",
+          "acc": 56.97,
+          "date": "2026-12-14",
           "harness": "Claude Code",
           "source": "terminal-bench"
         }
@@ -93358,15 +94177,15 @@
       "leaf": "muse-ember-1.1",
       "family": "meta",
       "kind": "chat",
-      "route_candidate": true,
-      "free": true,
-      "paid": false,
-      "gated_reason": null,
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
       "economics": {
-        "input_usd_per_mtok": 0.0,
-        "output_usd_per_mtok": 0.0,
+        "input_usd_per_mtok": 0.07,
+        "output_usd_per_mtok": 0.35,
         "source": "litellm",
-        "cache_read_usd_per_mtok": 0.0
+        "cache_read_usd_per_mtok": 0.002
       },
       "agentic_score": 0.545,
       "arena_coding_elo": 1645.3,
@@ -94735,12 +95554,12 @@
         "source": "litellm",
         "cache_read_usd_per_mtok": 0.007
       },
-      "agentic_score": 0.5,
+      "agentic_score": 0.62,
       "w_swe": 1.0,
       "capability": {
         "terminal_bench": {
-          "acc": 38.48,
-          "date": "2026-10-17",
+          "acc": 56.97,
+          "date": "2026-12-14",
           "harness": "Claude Code",
           "source": "terminal-bench"
         }
@@ -97053,7 +97872,7 @@
       "paid": true,
       "gated_reason": "paid (non-zero public price)",
       "economics": {
-        "input_usd_per_mtok": 0.21,
+        "input_usd_per_mtok": 0.207,
         "output_usd_per_mtok": 8.1,
         "source": "openrouter"
       },
@@ -98398,12 +99217,12 @@
         "source": "litellm",
         "cache_read_usd_per_mtok": 0.01
       },
-      "agentic_score": 0.5,
+      "agentic_score": 0.62,
       "w_swe": 1.0,
       "capability": {
         "terminal_bench": {
-          "acc": 38.48,
-          "date": "2026-10-17",
+          "acc": 56.97,
+          "date": "2026-12-14",
           "harness": "Claude Code",
           "source": "terminal-bench"
         }
@@ -98444,12 +99263,12 @@
         "source": "litellm",
         "cache_read_usd_per_mtok": 0.006
       },
-      "agentic_score": 0.5,
+      "agentic_score": 0.62,
       "w_swe": 1.0,
       "capability": {
         "terminal_bench": {
-          "acc": 38.48,
-          "date": "2026-10-17",
+          "acc": 56.97,
+          "date": "2026-12-14",
           "harness": "Claude Code",
           "source": "terminal-bench"
         }
@@ -98490,12 +99309,12 @@
         "source": "litellm",
         "cache_read_usd_per_mtok": 0.012
       },
-      "agentic_score": 0.5,
+      "agentic_score": 0.62,
       "w_swe": 1.0,
       "capability": {
         "terminal_bench": {
-          "acc": 38.48,
-          "date": "2026-10-17",
+          "acc": 56.97,
+          "date": "2026-12-14",
           "harness": "Claude Code",
           "source": "terminal-bench"
         }
@@ -103948,8 +104767,8 @@
       "paid": true,
       "gated_reason": "paid (non-zero public price)",
       "economics": {
-        "input_usd_per_mtok": 0.5,
-        "output_usd_per_mtok": 2.2,
+        "input_usd_per_mtok": 0.3,
+        "output_usd_per_mtok": 1.2,
         "source": "openrouter"
       },
       "agentic_score": 0.69,
@@ -109019,12 +109838,12 @@
         "source": "litellm",
         "cache_read_usd_per_mtok": 0.006
       },
-      "agentic_score": 0.5,
+      "agentic_score": 0.62,
       "w_swe": 1.0,
       "capability": {
         "terminal_bench": {
-          "acc": 38.48,
-          "date": "2026-10-17",
+          "acc": 56.97,
+          "date": "2026-12-14",
           "harness": "Claude Code",
           "source": "terminal-bench"
         }
@@ -113594,12 +114413,12 @@
         "source": "litellm",
         "cache_read_usd_per_mtok": 0.07
       },
-      "agentic_score": 0.5,
+      "agentic_score": 0.62,
       "w_swe": 1.0,
       "capability": {
         "terminal_bench": {
-          "acc": 38.48,
-          "date": "2026-10-17",
+          "acc": 56.97,
+          "date": "2026-12-14",
           "harness": "Claude Code",
           "source": "terminal-bench"
         }
@@ -114307,7 +115126,7 @@
       "paid": true,
       "gated_reason": "paid (non-zero public price)",
       "economics": {
-        "input_usd_per_mtok": 0.09,
+        "input_usd_per_mtok": 0.09999999999999999,
         "output_usd_per_mtok": 1.1,
         "source": "openrouter"
       },
@@ -114336,8 +115155,8 @@
       "paid": true,
       "gated_reason": "paid (non-zero public price)",
       "economics": {
-        "input_usd_per_mtok": 0.19999999999999998,
-        "output_usd_per_mtok": 0.88,
+        "input_usd_per_mtok": 0.21,
+        "output_usd_per_mtok": 1.9,
         "source": "openrouter"
       },
       "agentic_score": 0.6,
@@ -114530,8 +115349,8 @@
       "paid": true,
       "gated_reason": "paid (non-zero public price)",
       "economics": {
-        "input_usd_per_mtok": 0.15,
-        "output_usd_per_mtok": 1.0,
+        "input_usd_per_mtok": 0.065,
+        "output_usd_per_mtok": 0.75,
         "source": "openrouter"
       },
       "agentic_score": 0.255,
@@ -114569,8 +115388,8 @@
       "paid": true,
       "gated_reason": "paid (non-zero public price)",
       "economics": {
-        "input_usd_per_mtok": 0.6,
-        "output_usd_per_mtok": 3.5999999999999996,
+        "input_usd_per_mtok": 0.44999999999999996,
+        "output_usd_per_mtok": 3.0,
         "source": "openrouter"
       },
       "agentic_score": 0.5,
@@ -114608,8 +115427,8 @@
       "paid": true,
       "gated_reason": "paid (non-zero public price)",
       "economics": {
-        "input_usd_per_mtok": 0.074,
-        "output_usd_per_mtok": 0.108,
+        "input_usd_per_mtok": 0.08499999999999999,
+        "output_usd_per_mtok": 0.125,
         "source": "openrouter"
       },
       "agentic_score": 0.7,
@@ -115172,50 +115991,6 @@
       }
     },
     {
-      "id": "qwen/qwen3.8-flash-next",
-      "host": "qwen",
-      "leaf": "qwen3.8-flash-next",
-      "family": "qwen",
-      "kind": "chat",
-      "route_candidate": false,
-      "free": false,
-      "paid": true,
-      "gated_reason": "paid (non-zero public price)",
-      "economics": {
-        "input_usd_per_mtok": 0.15,
-        "output_usd_per_mtok": 0.5,
-        "source": "openrouter"
-      },
-      "agentic_score": 0.627,
-      "w_swe": 0.939,
-      "capability": {
-        "swe_verified": {
-          "acc": 60.0,
-          "source": "ncz-known-good",
-          "harness": "curated"
-        }
-      },
-      "workflows": {
-        "single_pass": 0.78,
-        "grind": 0.66
-      },
-      "arena_coding_elo": 1626.3,
-      "arena_webdev_elo": 1626.3,
-      "preference": {
-        "arena_agent": {
-          "rank": 57,
-          "score": -0.0631,
-          "source": "arena.ai"
-        },
-        "arena_webdev": {
-          "rank": 38,
-          "rating": 1626.3,
-          "source": "arena.ai",
-          "votes": 13786
-        }
-      }
-    },
-    {
       "id": "qwen/qwen3.8-max-0902",
       "host": "qwen",
       "leaf": "qwen3.8-max-0902",
@@ -115364,8 +116139,8 @@
       "paid": true,
       "gated_reason": "paid (non-zero public price)",
       "economics": {
-        "input_usd_per_mtok": 0.024,
-        "output_usd_per_mtok": 0.144,
+        "input_usd_per_mtok": 0.02,
+        "output_usd_per_mtok": 0.15,
         "source": "openrouter"
       },
       "agentic_score": 0.553,
@@ -115653,12 +116428,12 @@
         "source": "litellm",
         "cache_read_usd_per_mtok": 0.00566
       },
-      "agentic_score": 0.5,
+      "agentic_score": 0.62,
       "w_swe": 1.0,
       "capability": {
         "terminal_bench": {
-          "acc": 38.48,
-          "date": "2026-10-17",
+          "acc": 56.97,
+          "date": "2026-12-14",
           "harness": "Claude Code",
           "source": "terminal-bench"
         }
@@ -115699,12 +116474,12 @@
         "source": "litellm",
         "cache_read_usd_per_mtok": 0.00566
       },
-      "agentic_score": 0.5,
+      "agentic_score": 0.62,
       "w_swe": 1.0,
       "capability": {
         "terminal_bench": {
-          "acc": 38.48,
-          "date": "2026-10-17",
+          "acc": 56.97,
+          "date": "2026-12-14",
           "harness": "Claude Code",
           "source": "terminal-bench"
         }
@@ -116869,12 +117644,12 @@
         "source": "litellm",
         "cache_read_usd_per_mtok": 0.006
       },
-      "agentic_score": 0.5,
+      "agentic_score": 0.62,
       "w_swe": 1.0,
       "capability": {
         "terminal_bench": {
-          "acc": 38.48,
-          "date": "2026-10-17",
+          "acc": 56.97,
+          "date": "2026-12-14",
           "harness": "Claude Code",
           "source": "terminal-bench"
         }
@@ -116915,12 +117690,12 @@
         "source": "litellm",
         "cache_read_usd_per_mtok": 0.006
       },
-      "agentic_score": 0.5,
+      "agentic_score": 0.62,
       "w_swe": 1.0,
       "capability": {
         "terminal_bench": {
-          "acc": 38.48,
-          "date": "2026-10-17",
+          "acc": 56.97,
+          "date": "2026-12-14",
           "harness": "Claude Code",
           "source": "terminal-bench"
         }
@@ -117882,8 +118657,8 @@
       "paid": true,
       "gated_reason": "paid (non-zero public price)",
       "economics": {
-        "input_usd_per_mtok": 0.3,
-        "output_usd_per_mtok": 1.0,
+        "input_usd_per_mtok": 0.125,
+        "output_usd_per_mtok": 0.39999999999999997,
         "source": "openrouter"
       },
       "agentic_score": 0.402,
@@ -117950,12 +118725,12 @@
         "source": "litellm",
         "cache_read_usd_per_mtok": 0.003
       },
-      "agentic_score": 0.5,
+      "agentic_score": 0.62,
       "w_swe": 1.0,
       "capability": {
         "terminal_bench": {
-          "acc": 38.48,
-          "date": "2026-10-17",
+          "acc": 56.97,
+          "date": "2026-12-14",
           "harness": "Claude Code",
           "source": "terminal-bench"
         }
@@ -120485,12 +121260,12 @@
         "source": "litellm",
         "cache_read_usd_per_mtok": 0.002905
       },
-      "agentic_score": 0.5,
+      "agentic_score": 0.62,
       "w_swe": 1.0,
       "capability": {
         "terminal_bench": {
-          "acc": 38.48,
-          "date": "2026-10-17",
+          "acc": 56.97,
+          "date": "2026-12-14",
           "harness": "Claude Code",
           "source": "terminal-bench"
         }
@@ -120876,12 +121651,104 @@
         "source": "litellm",
         "cache_read_usd_per_mtok": 0.006
       },
-      "agentic_score": 0.5,
+      "agentic_score": 0.62,
       "w_swe": 1.0,
       "capability": {
         "terminal_bench": {
-          "acc": 38.48,
-          "date": "2026-10-17",
+          "acc": 56.97,
+          "date": "2026-12-14",
+          "harness": "Claude Code",
+          "source": "terminal-bench"
+        }
+      },
+      "workflows": {
+        "single_pass": 0.9,
+        "grind": 0.85
+      },
+      "arena_coding_elo": 1709.6,
+      "arena_webdev_elo": 1709.6,
+      "preference": {
+        "arena_agent": {
+          "rank": 41,
+          "score": -0.0044,
+          "source": "arena.ai"
+        },
+        "arena_webdev": {
+          "rank": 17,
+          "rating": 1709.6,
+          "source": "arena.ai",
+          "votes": 1146
+        }
+      }
+    },
+    {
+      "id": "sail/deepseek-ai/DeepSeek-V4.1-Flash-1017",
+      "host": "sail",
+      "leaf": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+      "family": "sail",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 0.09,
+        "output_usd_per_mtok": 0.3,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.006
+      },
+      "agentic_score": 0.62,
+      "w_swe": 1.0,
+      "capability": {
+        "terminal_bench": {
+          "acc": 56.97,
+          "date": "2026-12-14",
+          "harness": "Claude Code",
+          "source": "terminal-bench"
+        }
+      },
+      "workflows": {
+        "single_pass": 0.9,
+        "grind": 0.85
+      },
+      "arena_coding_elo": 1709.6,
+      "arena_webdev_elo": 1709.6,
+      "preference": {
+        "arena_agent": {
+          "rank": 41,
+          "score": -0.0044,
+          "source": "arena.ai"
+        },
+        "arena_webdev": {
+          "rank": 17,
+          "rating": 1709.6,
+          "source": "arena.ai",
+          "votes": 1146
+        }
+      }
+    },
+    {
+      "id": "sail/deepseek-ai/DeepSeek-V4.1-Flash-1214",
+      "host": "sail",
+      "leaf": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+      "family": "sail",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 0.09,
+        "output_usd_per_mtok": 0.3,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.006
+      },
+      "agentic_score": 0.62,
+      "w_swe": 1.0,
+      "capability": {
+        "terminal_bench": {
+          "acc": 56.97,
+          "date": "2026-12-14",
           "harness": "Claude Code",
           "source": "terminal-bench"
         }
@@ -121004,10 +121871,10 @@
       "paid": true,
       "gated_reason": "paid (non-zero public price)",
       "economics": {
-        "input_usd_per_mtok": 2.5,
-        "output_usd_per_mtok": 12.5,
+        "input_usd_per_mtok": 1.5,
+        "output_usd_per_mtok": 10.0,
         "source": "litellm",
-        "cache_read_usd_per_mtok": 0.25
+        "cache_read_usd_per_mtok": 0.19999999999999998
       },
       "agentic_score": 0.616,
       "w_swe": 0.967,
@@ -121162,7 +122029,7 @@
       "gated_reason": "paid (non-zero public price)",
       "economics": {
         "input_usd_per_mtok": 0.11,
-        "output_usd_per_mtok": 0.35,
+        "output_usd_per_mtok": 0.5,
         "source": "litellm",
         "cache_read_usd_per_mtok": 0.02
       },
@@ -122216,12 +123083,12 @@
         "source": "litellm",
         "cache_read_usd_per_mtok": 0.01
       },
-      "agentic_score": 0.5,
+      "agentic_score": 0.62,
       "w_swe": 1.0,
       "capability": {
         "terminal_bench": {
-          "acc": 38.48,
-          "date": "2026-10-17",
+          "acc": 56.97,
+          "date": "2026-12-14",
           "harness": "Claude Code",
           "source": "terminal-bench"
         }
@@ -123961,12 +124828,12 @@
         "source": "litellm",
         "cache_read_usd_per_mtok": 0.006
       },
-      "agentic_score": 0.5,
+      "agentic_score": 0.62,
       "w_swe": 1.0,
       "capability": {
         "terminal_bench": {
-          "acc": 38.48,
-          "date": "2026-10-17",
+          "acc": 56.97,
+          "date": "2026-12-14",
           "harness": "Claude Code",
           "source": "terminal-bench"
         }
@@ -124007,12 +124874,12 @@
         "source": "litellm",
         "cache_read_usd_per_mtok": 0.006
       },
-      "agentic_score": 0.5,
+      "agentic_score": 0.62,
       "w_swe": 1.0,
       "capability": {
         "terminal_bench": {
-          "acc": 38.48,
-          "date": "2026-10-17",
+          "acc": 56.97,
+          "date": "2026-12-14",
           "harness": "Claude Code",
           "source": "terminal-bench"
         }
@@ -125450,12 +126317,12 @@
         "source": "litellm",
         "cache_read_usd_per_mtok": 0.006
       },
-      "agentic_score": 0.5,
+      "agentic_score": 0.62,
       "w_swe": 1.0,
       "capability": {
         "terminal_bench": {
-          "acc": 38.48,
-          "date": "2026-10-17",
+          "acc": 56.97,
+          "date": "2026-12-14",
           "harness": "Claude Code",
           "source": "terminal-bench"
         }
@@ -125496,12 +126363,12 @@
         "source": "litellm",
         "cache_read_usd_per_mtok": 0.006
       },
-      "agentic_score": 0.5,
+      "agentic_score": 0.62,
       "w_swe": 1.0,
       "capability": {
         "terminal_bench": {
-          "acc": 38.48,
-          "date": "2026-10-17",
+          "acc": 56.97,
+          "date": "2026-12-14",
           "harness": "Claude Code",
           "source": "terminal-bench"
         }
@@ -128107,12 +128974,12 @@
         "source": "litellm",
         "cache_read_usd_per_mtok": 0.006
       },
-      "agentic_score": 0.5,
+      "agentic_score": 0.62,
       "w_swe": 1.0,
       "capability": {
         "terminal_bench": {
-          "acc": 38.48,
-          "date": "2026-10-17",
+          "acc": 56.97,
+          "date": "2026-12-14",
           "harness": "Claude Code",
           "source": "terminal-bench"
         }
@@ -128153,12 +129020,12 @@
         "source": "litellm",
         "cache_read_usd_per_mtok": 0.006
       },
-      "agentic_score": 0.5,
+      "agentic_score": 0.62,
       "w_swe": 1.0,
       "capability": {
         "terminal_bench": {
-          "acc": 38.48,
-          "date": "2026-10-17",
+          "acc": 56.97,
+          "date": "2026-12-14",
           "harness": "Claude Code",
           "source": "terminal-bench"
         }
@@ -128199,12 +129066,12 @@
         "source": "litellm",
         "cache_read_usd_per_mtok": 0.012
       },
-      "agentic_score": 0.5,
+      "agentic_score": 0.62,
       "w_swe": 1.0,
       "capability": {
         "terminal_bench": {
-          "acc": 38.48,
-          "date": "2026-10-17",
+          "acc": 56.97,
+          "date": "2026-12-14",
           "harness": "Claude Code",
           "source": "terminal-bench"
         }
@@ -128244,6 +129111,82 @@
         "output_usd_per_mtok": 0.7999999999999999,
         "source": "litellm",
         "cache_read_usd_per_mtok": 0.004
+      },
+      "agentic_score": 0.7,
+      "w_swe": 0.7,
+      "capability": {
+        "swe_verified": {
+          "acc": 70.0,
+          "source": "ncz-known-good",
+          "harness": "curated"
+        }
+      },
+      "workflows": {
+        "single_pass": 0.9,
+        "grind": 0.85
+      }
+    },
+    {
+      "id": "together_ai/deepseek-ai/DeepSeek-V4.1-Flash-1214",
+      "host": "together_ai",
+      "leaf": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+      "family": "together_ai",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 0.24,
+        "output_usd_per_mtok": 0.96,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.0048
+      },
+      "agentic_score": 0.62,
+      "w_swe": 1.0,
+      "capability": {
+        "terminal_bench": {
+          "acc": 56.97,
+          "date": "2026-12-14",
+          "harness": "Claude Code",
+          "source": "terminal-bench"
+        }
+      },
+      "workflows": {
+        "single_pass": 0.9,
+        "grind": 0.85
+      },
+      "arena_coding_elo": 1709.6,
+      "arena_webdev_elo": 1709.6,
+      "preference": {
+        "arena_agent": {
+          "rank": 41,
+          "score": -0.0044,
+          "source": "arena.ai"
+        },
+        "arena_webdev": {
+          "rank": 17,
+          "rating": 1709.6,
+          "source": "arena.ai",
+          "votes": 1146
+        }
+      }
+    },
+    {
+      "id": "together_ai/deepseek-ai/DeepSeek-V4.1-Flash-1214-spot",
+      "host": "together_ai",
+      "leaf": "deepseek-ai/DeepSeek-V4.1-Flash-1214-spot",
+      "family": "together_ai",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 0.06,
+        "output_usd_per_mtok": 0.24,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.0012
       },
       "agentic_score": 0.7,
       "w_swe": 0.7,
@@ -138298,12 +139241,12 @@
         "source": "litellm",
         "cache_read_usd_per_mtok": 0.006
       },
-      "agentic_score": 0.5,
+      "agentic_score": 0.62,
       "w_swe": 1.0,
       "capability": {
         "terminal_bench": {
-          "acc": 38.48,
-          "date": "2026-10-17",
+          "acc": 56.97,
+          "date": "2026-12-14",
           "harness": "Claude Code",
           "source": "terminal-bench"
         }
@@ -138344,12 +139287,12 @@
         "source": "litellm",
         "cache_read_usd_per_mtok": 0.008
       },
-      "agentic_score": 0.5,
+      "agentic_score": 0.62,
       "w_swe": 1.0,
       "capability": {
         "terminal_bench": {
-          "acc": 38.48,
-          "date": "2026-10-17",
+          "acc": 56.97,
+          "date": "2026-12-14",
           "harness": "Claude Code",
           "source": "terminal-bench"
         }
@@ -138420,12 +139363,12 @@
         "source": "litellm",
         "cache_read_usd_per_mtok": 0.014
       },
-      "agentic_score": 0.5,
+      "agentic_score": 0.62,
       "w_swe": 1.0,
       "capability": {
         "terminal_bench": {
-          "acc": 38.48,
-          "date": "2026-10-17",
+          "acc": 56.97,
+          "date": "2026-12-14",
           "harness": "Claude Code",
           "source": "terminal-bench"
         }
@@ -139170,12 +140113,12 @@
         "source": "litellm",
         "cache_read_usd_per_mtok": 0.002
       },
-      "agentic_score": 0.5,
+      "agentic_score": 0.62,
       "w_swe": 1.0,
       "capability": {
         "terminal_bench": {
-          "acc": 38.48,
-          "date": "2026-10-17",
+          "acc": 56.97,
+          "date": "2026-12-14",
           "harness": "Claude Code",
           "source": "terminal-bench"
         }
@@ -139216,12 +140159,12 @@
         "source": "litellm",
         "cache_read_usd_per_mtok": 0.006
       },
-      "agentic_score": 0.5,
+      "agentic_score": 0.62,
       "w_swe": 1.0,
       "capability": {
         "terminal_bench": {
-          "acc": 38.48,
-          "date": "2026-10-17",
+          "acc": 56.97,
+          "date": "2026-12-14",
           "harness": "Claude Code",
           "source": "terminal-bench"
         }
@@ -143991,12 +144934,12 @@
         "source": "litellm",
         "cache_read_usd_per_mtok": 0.003
       },
-      "agentic_score": 0.5,
+      "agentic_score": 0.62,
       "w_swe": 1.0,
       "capability": {
         "terminal_bench": {
-          "acc": 38.48,
-          "date": "2026-10-17",
+          "acc": 56.97,
+          "date": "2026-12-14",
           "harness": "Claude Code",
           "source": "terminal-bench"
         }
@@ -144475,8 +145418,8 @@
       "paid": true,
       "gated_reason": "paid (non-zero public price)",
       "economics": {
-        "input_usd_per_mtok": 0.3,
-        "output_usd_per_mtok": 1.2,
+        "input_usd_per_mtok": 0.034,
+        "output_usd_per_mtok": 0.45999999999999996,
         "source": "openrouter"
       },
       "agentic_score": 0.68,
@@ -144720,7 +145663,7 @@
       "paid": true,
       "gated_reason": "paid (non-zero public price)",
       "economics": {
-        "input_usd_per_mtok": 0.21,
+        "input_usd_per_mtok": 0.207,
         "output_usd_per_mtok": 8.1,
         "source": "openrouter"
       },
