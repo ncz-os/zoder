@@ -8,6 +8,7 @@ use anyhow::Context;
 use fs2::FileExt;
 use serde_json::{json, Value};
 mod agentic;
+mod capacity_slots;
 mod child_env;
 mod config_cache;
 mod context_opt;

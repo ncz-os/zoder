@@ -2193,6 +2193,22 @@ operator pin",
         }
     }
 
+    // Rung skip: move reviewers whose swap slot the placement supervisor
+    // reports as not loaded to the tail (demote, never drop; fail open).
+    let unroutable = crate::capacity_slots::current_unroutable();
+    if !unroutable.is_empty() {
+        let (reordered, demoted) =
+            crate::capacity_slots::demote(out, &unroutable, resolved_override.as_deref());
+        out = reordered;
+        if !demoted.is_empty() && !cli.quiet {
+            crate::oplog!(
+                "zoder",
+                "[zoder] reviewer rung skip: {} not loaded per capacity slots; tried last",
+                demoted.join(", ")
+            );
+        }
+    }
+
     Ok(ReviewerPlan {
         candidates: out,
         skipped,
