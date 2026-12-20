@@ -1273,7 +1273,10 @@ mod tests {
         headers.insert("x-hanzo-served", "zen-coder".parse().unwrap());
         let body = serde_json::json!({"model": "zen-coder"});
         let claim = ServedModelClaim::from_response(&headers, &body);
-        assert_eq!(claim.as_line(), "header=zen-coder body=zen-coder verified=false");
+        assert_eq!(
+            claim.as_line(),
+            "header=zen-coder body=zen-coder verified=false"
+        );
         let missing = ServedModelClaim::from_response(
             &reqwest::header::HeaderMap::new(),
             &serde_json::json!({}),
