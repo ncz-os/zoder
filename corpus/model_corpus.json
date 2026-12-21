@@ -1,8 +1,8 @@
 {
   "source": "public: litellm+openrouter pricing + public bench overlay + ncz known-good swe overlay",
-  "arena_date": "2026-12-20",
-  "generated": "2026-12-20",
-  "count": 5015,
+  "arena_date": "2026-12-21",
+  "generated": "2026-12-21",
+  "count": 5016,
   "routable": 82,
   "scored": 3314,
   "models": [
@@ -3641,8 +3641,8 @@
       "paid": true,
       "gated_reason": "paid (non-zero public price)",
       "economics": {
-        "input_usd_per_mtok": 0.78,
-        "output_usd_per_mtok": 2.34,
+        "input_usd_per_mtok": 1.0,
+        "output_usd_per_mtok": 3.0,
         "source": "openrouter"
       }
     },
@@ -59433,8 +59433,8 @@
       "paid": true,
       "gated_reason": "paid (non-zero public price)",
       "economics": {
-        "input_usd_per_mtok": 0.66,
-        "output_usd_per_mtok": 1.9800000000000002,
+        "input_usd_per_mtok": 1.32,
+        "output_usd_per_mtok": 3.9600000000000004,
         "source": "openrouter"
       },
       "agentic_score": 0.536,
@@ -59483,8 +59483,8 @@
       "paid": true,
       "gated_reason": "paid (non-zero public price)",
       "economics": {
-        "input_usd_per_mtok": 0.049999999999999996,
-        "output_usd_per_mtok": 0.48,
+        "input_usd_per_mtok": 0.13,
+        "output_usd_per_mtok": 0.59,
         "source": "openrouter"
       },
       "agentic_score": 0.65,
@@ -59676,8 +59676,8 @@
       "paid": true,
       "gated_reason": "paid (non-zero public price)",
       "economics": {
-        "input_usd_per_mtok": 0.049999999999999996,
-        "output_usd_per_mtok": 0.15,
+        "input_usd_per_mtok": 0.045,
+        "output_usd_per_mtok": 0.191,
         "source": "openrouter"
       },
       "agentic_score": 0.7,
@@ -83087,7 +83087,7 @@
       "gated_reason": "paid (non-zero public price)",
       "economics": {
         "input_usd_per_mtok": 0.08,
-        "output_usd_per_mtok": 0.44999999999999996,
+        "output_usd_per_mtok": 0.16,
         "source": "openrouter"
       },
       "agentic_score": 0.049,
@@ -83127,8 +83127,8 @@
       "paid": true,
       "gated_reason": "paid (non-zero public price)",
       "economics": {
-        "input_usd_per_mtok": 0.056249999999999994,
-        "output_usd_per_mtok": 0.16875,
+        "input_usd_per_mtok": 0.075,
+        "output_usd_per_mtok": 0.22499999999999998,
         "source": "openrouter"
       },
       "agentic_score": 0.429,
@@ -98602,8 +98602,8 @@
       "paid": true,
       "gated_reason": "paid (non-zero public price)",
       "economics": {
-        "input_usd_per_mtok": 0.207,
-        "output_usd_per_mtok": 8.1,
+        "input_usd_per_mtok": 0.2298,
+        "output_usd_per_mtok": 8.991000000000001,
         "source": "openrouter"
       },
       "agentic_score": 0.661,
@@ -105780,8 +105780,8 @@
       "paid": true,
       "gated_reason": "paid (non-zero public price)",
       "economics": {
-        "input_usd_per_mtok": 0.02,
-        "output_usd_per_mtok": 0.096,
+        "input_usd_per_mtok": 0.024999999999999998,
+        "output_usd_per_mtok": 0.09999999999999999,
         "source": "openrouter"
       },
       "agentic_score": 0.58,
@@ -115866,8 +115866,8 @@
       "paid": true,
       "gated_reason": "paid (non-zero public price)",
       "economics": {
-        "input_usd_per_mtok": 0.09,
-        "output_usd_per_mtok": 0.55,
+        "input_usd_per_mtok": 0.14,
+        "output_usd_per_mtok": 0.7999999999999999,
         "source": "openrouter"
       },
       "agentic_score": 0.6,
@@ -116399,8 +116399,8 @@
       "paid": true,
       "gated_reason": "paid (non-zero public price)",
       "economics": {
-        "input_usd_per_mtok": 0.043000000000000003,
-        "output_usd_per_mtok": 0.063,
+        "input_usd_per_mtok": 0.08499999999999999,
+        "output_usd_per_mtok": 0.125,
         "source": "openrouter"
       },
       "agentic_score": 0.7,
@@ -116915,8 +116915,8 @@
       "paid": true,
       "gated_reason": "paid (non-zero public price)",
       "economics": {
-        "input_usd_per_mtok": 0.075,
-        "output_usd_per_mtok": 1.56,
+        "input_usd_per_mtok": 0.04,
+        "output_usd_per_mtok": 1.25,
         "source": "openrouter"
       },
       "agentic_score": 0.6,
@@ -128765,6 +128765,22 @@
         }
       },
       "w_swe": 0.949
+    },
+    {
+      "id": "thinkingmachines/inkling-2-small:tee",
+      "host": "thinkingmachines",
+      "leaf": "inkling-2-small:tee",
+      "family": "thinkingmachines",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 0.3,
+        "output_usd_per_mtok": 1.0,
+        "source": "openrouter"
+      }
     },
     {
       "id": "thinkingmachines/inkling-small",
@@ -144611,8 +144627,8 @@
       "paid": true,
       "gated_reason": "paid (non-zero public price)",
       "economics": {
-        "input_usd_per_mtok": 0.94,
-        "output_usd_per_mtok": 2.95,
+        "input_usd_per_mtok": 0.966,
+        "output_usd_per_mtok": 3.036,
         "source": "openrouter"
       },
       "agentic_score": 0.741,
@@ -144651,8 +144667,8 @@
       "paid": true,
       "gated_reason": "paid (non-zero public price)",
       "economics": {
-        "input_usd_per_mtok": 0.94,
-        "output_usd_per_mtok": 2.95,
+        "input_usd_per_mtok": 1.25,
+        "output_usd_per_mtok": 4.0,
         "source": "openrouter"
       },
       "agentic_score": 0.68,
@@ -144729,8 +144745,8 @@
       "paid": true,
       "gated_reason": "paid (non-zero public price)",
       "economics": {
-        "input_usd_per_mtok": 0.0697,
-        "output_usd_per_mtok": 1.4,
+        "input_usd_per_mtok": 0.07740000000000001,
+        "output_usd_per_mtok": 1.554,
         "source": "openrouter"
       },
       "agentic_score": 0.661,
@@ -146460,8 +146476,8 @@
       "paid": true,
       "gated_reason": "paid (non-zero public price)",
       "economics": {
-        "input_usd_per_mtok": 0.66,
-        "output_usd_per_mtok": 1.9800000000000002,
+        "input_usd_per_mtok": 1.32,
+        "output_usd_per_mtok": 3.9600000000000004,
         "source": "openrouter"
       },
       "agentic_score": 0.68,
@@ -146701,8 +146717,8 @@
       "paid": true,
       "gated_reason": "paid (non-zero public price)",
       "economics": {
-        "input_usd_per_mtok": 0.207,
-        "output_usd_per_mtok": 8.1,
+        "input_usd_per_mtok": 0.2298,
+        "output_usd_per_mtok": 8.991000000000001,
         "source": "openrouter"
       },
       "agentic_score": 0.6,
