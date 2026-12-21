@@ -95,7 +95,7 @@ if [ "$BUILD_FROM_SOURCE" = 1 ]; then
     log "build FAILED: $BIN (keeping existing)"
   fi
   # zerocode lives in the `zerocode` package; the `zeroclaw` daemon bin lives in
-  # the root `zeroclawlabs` package, so they need separate cargo invocations.
+  # the root `zeroclaw` package, so they need separate cargo invocations.
   # ZC_SRC must be a CLEAN dedicated fork checkout (a dirty working tree would
   # ship un-reviewed WIP). Skip gracefully when unset/missing.
   if [ -z "$ZC_SRC" ] || [ ! -d "$ZC_SRC" ]; then

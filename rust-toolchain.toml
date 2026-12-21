@@ -1,7 +1,7 @@
 [toolchain]
 # Pin the toolchain so fmt/clippy output is reproducible across developer
 # machines, CI runners, and mirrors. Bumped from 1.94.1 to 1.96.1 because
-# the vendored zeroclawlabs dependency raised its own MSRV to 1.96.1
+# the vendored zeroclaw engine raised its own MSRV to 1.96.1
 # upstream; building against 1.94.1 now fails outright.
 #
 # Bump this in a separate commit when intentionally upgrading the

@@ -29,19 +29,17 @@ cd "$(dirname "$0")/.."
 BIN="zoder"
 VERSION="$(awk -F'"' '/^version[[:space:]]*=/{print $2; exit}' Cargo.toml)"
 [ -n "$VERSION" ] || VERSION="0.0.0"
-# The engine/UI come from the ncz-os zeroclaw fork's `zoder-integration` branch:
-# upstream/master + our curated patch stack (offline pricing catalog + cost
-# engine, atomic-append cost ledger, panel-plugin/ReportPanel/theme picker).
-# That branch is a clean rebasing patch-stack — `master..zoder-integration` is
-# exactly our changes; see docs/VENDORING.md for the re-integration runbook.
+# The engine/UI come from the ncz-os zeroclaw fork's `master` branch, which is
+# synced daily with upstream zeroclaw-labs master. The old `zoder-integration`
+# side branch no longer exists. Set ZEROCLAW_REF to pin a commit or tag.
 # Override ZEROCLAW_REPO for a different mirror, or set ZEROCLAW_SRC_DIR to reuse
 # an existing local checkout (skips cloning and reuses its build cache).
 ZEROCLAW_REPO="${ZEROCLAW_REPO:-https://gitlab.com/ncz-os/zeroclaw.git}"
-ZEROCLAW_REF="${ZEROCLAW_REF:-zoder-integration}"
+ZEROCLAW_REF="${ZEROCLAW_REF:-master}"
 ZEROCLAW_SRC_DIR="${ZEROCLAW_SRC_DIR:-}"
 # In the zeroclaw workspace the two bins live in separate packages; name them so
 # cargo can build both from the workspace root. Override if upstream renames them.
-ZEROCLAW_BIN_PKG="${ZEROCLAW_BIN_PKG:-zeroclawlabs}"  # owns the `zeroclaw` engine bin
+ZEROCLAW_BIN_PKG="${ZEROCLAW_BIN_PKG:-zeroclaw}"      # root package; owns the `zeroclaw` engine bin
 ZEROCODE_BIN_PKG="${ZEROCODE_BIN_PKG:-zerocode}"      # owns the `zerocode` TUI bin
 # Goose (Block -> Linux Foundation / AAIF) is the SECOND engine: a per-turn
 # `goose acp` subprocess zoder/zodercode drive over stdio. Built CLI-ONLY
@@ -179,7 +177,7 @@ package_target() {
     local zcsrc; zcsrc="$(ensure_zeroclaw)"
     local feat=(); [ -n "${ZEROCLAW_BUILD_FEATURES:-}" ] && feat=(--features "$ZEROCLAW_BUILD_FEATURES")
     echo ">> [$tgt] build zerocode + zeroclaw ($b) from $zcsrc"
-    # Prefer a reproducible --locked build: the fork's zoder-integration
+    # Prefer a reproducible --locked build: the fork's master
     # Cargo.lock is kept in sync so exact transitive dep versions are pinned.
     # If it ever drifts out of sync with Cargo.toml again (git-dep churn →
     # "cannot update the lock file"), fall back to an unlocked build so the
@@ -187,7 +185,7 @@ package_target() {
     # ZEROCLAW_REF SHA (Finding #17), and the warning flags that the fork lock
     # needs regenerating.
     if ! ( cd "$zcsrc" && "$b" build --release --locked -p "$ZEROCLAW_BIN_PKG" -p "$ZEROCODE_BIN_PKG" --bin zeroclaw --bin zerocode ${tflag[@]+"${tflag[@]}"} ${feat[@]+"${feat[@]}"} ); then
-      echo ">> [$tgt] WARN: --locked engine build failed (fork Cargo.lock drift?); rebuilding unlocked — regenerate the zoder-integration lock" >&2
+      echo ">> [$tgt] WARN: --locked engine build failed (fork Cargo.lock drift?); rebuilding unlocked — regenerate the fork's Cargo.lock" >&2
       ( cd "$zcsrc" && "$b" build --release -p "$ZEROCLAW_BIN_PKG" -p "$ZEROCODE_BIN_PKG" --bin zeroclaw --bin zerocode ${tflag[@]+"${tflag[@]}"} ${feat[@]+"${feat[@]}"} )
     fi
     cp "$zcsrc/$reldir/zerocode" "$stage/zerocode"

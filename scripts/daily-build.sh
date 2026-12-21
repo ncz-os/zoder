@@ -125,7 +125,7 @@ build_linux_in_docker() {
 case "$MODE" in
   macos-arm64)
     log "darwin build (native cargo)"
-    ZEROCLAW_REPO="$ZC_URL" ZEROCLAW_REF=zoder-integration \
+    ZEROCLAW_REPO="$ZC_URL" ZEROCLAW_REF="${ZEROCLAW_REF:-master}" \
       bash scripts/package.sh aarch64-apple-darwin
     # arm64 linux in a native arm64 container (separate .zeroclaw-src/target).
     build_linux_in_docker linux/arm64

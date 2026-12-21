@@ -3,7 +3,7 @@
 #
 # Built weekly from master via scripts/package.sh — the SAME version-matched
 # bundle the release tarball ships (zoder from this repo; zerocode + zeroclaw
-# from the zoder-integration fork; goose CLI, pinned, lean features). Published
+# from the ncz-os zeroclaw fork master; goose CLI, pinned, lean features). Published
 # to the GitLab Container Registry and linked from a weekly GitLab Release.
 #
 # Build args let CI inject a job-token clone URL for the (possibly private)
@@ -16,7 +16,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 WORKDIR /src
 COPY . .
 ARG ZEROCLAW_REPO=https://gitlab.com/ncz-os/zeroclaw.git
-ARG ZEROCLAW_REF=zoder-integration
+ARG ZEROCLAW_REF=master
 ENV ZEROCLAW_REPO=${ZEROCLAW_REPO} \
     ZEROCLAW_REF=${ZEROCLAW_REF} \
     CARGO_TERM_COLOR=never
