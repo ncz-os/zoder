@@ -1,29 +1,29 @@
 {
   "overlay": {
-    "age_days": 0,
+    "age_days": 1,
     "built_at": "2026-12-21T09:08:27Z",
-    "candidate_models_with_score": 226,
+    "candidate_models_with_score": 178,
     "models_with_score": 226,
-    "reason": "",
-    "stale": false
+    "reason": "bench source(s) unavailable with no LKG: fetch-arena.py",
+    "stale": true
   },
-  "overlay_age_days": 0,
-  "overlay_stale": false,
+  "overlay_age_days": 1,
+  "overlay_stale": true,
   "prices": {
-    "catalog_models": 5016,
-    "generated": "2026-12-21",
+    "catalog_models": 5053,
+    "generated": "2026-12-22",
     "litellm": {
-      "models": 4556,
+      "models": 4585,
       "ok": true,
       "reason": ""
     },
     "ok": true,
     "openrouter": {
-      "added": 461,
+      "added": 469,
       "ok": true,
       "reason": ""
     },
-    "previous_catalog_models": 5015
+    "previous_catalog_models": 5016
   },
   "schema": 2,
   "sources": [
@@ -51,12 +51,12 @@
       "kind": "bench",
       "lkg": false,
       "name": "fetch-arena.py",
-      "ok": true,
+      "ok": false,
       "outputs": [
         "arena-webdev.json",
         "arena-agent.json"
       ],
-      "reason": ""
+      "reason": "arena: https://datasets-server.huggingface.co/rows?dataset=lmarena-ai/leaderboard-dataset&config=webdev&split=latest&offset=0&length=100 failed after 3 attempts (HTTP 503)"
     },
     {
       "kind": "bench",
@@ -79,5 +79,5 @@
       "reason": ""
     }
   ],
-  "ts": "2026-12-21T09:08:27Z"
+  "ts": "2026-12-22T09:07:53Z"
 }
