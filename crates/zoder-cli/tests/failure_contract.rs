@@ -77,6 +77,14 @@ fn exit_code(output: &Output) -> i32 {
 /// A git repository with one committed file and one uncommitted change, so
 /// `zoder review` has a real diff to work with.
 fn seed_repo(dir: &Path) -> PathBuf {
+    seed_repo_with(dir, false)
+}
+
+fn seed_repo_with_generated_file(dir: &Path) -> PathBuf {
+    seed_repo_with(dir, true)
+}
+
+fn seed_repo_with(dir: &Path, with_generated: bool) -> PathBuf {
     let repo = dir.join("repo");
     fs::create_dir_all(&repo).expect("create repo");
     let git = |args: &[&str]| {
@@ -101,6 +109,22 @@ fn seed_repo(dir: &Path) -> PathBuf {
     git(&["add", "src.txt"]);
     git(&["commit", "-q", "-m", "seed"]);
     fs::write(repo.join("src.txt"), "one\ntwo\n").expect("edit file");
+    if with_generated {
+        fs::create_dir_all(repo.join("src")).expect("create src");
+        fs::write(repo.join("src/big_gen.h"), "one\n").expect("write generated stub");
+        fs::write(repo.join("src/keep.rs"), "pub fn keep() -> u32 { 1 }\n").expect("write keep");
+        git(&["add", "src"]);
+        git(&["commit", "-q", "-m", "seed src"]);
+        // Large UNCOMMITTED edit to the tracked generated file, so the
+        // working-tree diff exceeds the 1 MiB acquisition cap until the
+        // `--exclude` glob drops it. Committing the large file would leave a
+        // small working-tree diff and the regression would not reproduce.
+        let mut body = String::from("one\n");
+        for i in 0..60_000 {
+            body.push_str(&format!("line-{i:05}-padding-padding-padding\n"));
+        }
+        fs::write(repo.join("src/big_gen.h"), body).expect("expand generated file");
+    }
     repo
 }
 
@@ -525,6 +549,87 @@ fn a_truncated_diff_is_classified_diff_truncated_in_the_result() {
             .as_str()
             .is_some_and(|m| m.contains("truncated during acquisition")),
         "{doc}"
+    );
+}
+
+/// REGRESSION: `--exclude` globs are applied when the diff is acquired, so a
+/// repo whose excluded files push the raw diff past the 1 MiB cap reviews the
+/// kept files instead of failing with `diff_truncated`. The unexcluded control
+/// run proves the fixture really is over the cap; the excluded run must reach
+/// the reviewer with the kept change only and be approved.
+#[tokio::test]
+async fn excluded_files_keep_a_raw_diff_over_the_cap_reviewable() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let repo = seed_repo_with_generated_file(dir.path());
+
+    let provider = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": "mock",
+            "object": "chat.completion",
+            "created": 0,
+            "model": "seed-model/one",
+            "choices": [{
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": "{\"verdict\":\"approve\",\"summary\":\"No concrete defects.\",\"findings\":[],\"next_steps\":[]}",
+                },
+                "finish_reason": "stop",
+            }],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+        })))
+        .mount(&provider)
+        .await;
+    seed_home_with_provider(dir.path(), &provider.uri());
+
+    let control = run(zoder(dir.path()).current_dir(&repo).args([
+        "--json",
+        "review",
+        "--scope",
+        "working-tree",
+    ]));
+    assert_eq!(
+        json_code(&control).as_deref(),
+        Some("diff_truncated"),
+        "fixture must be over the cap without --exclude: stdout:\n{}\nstderr:\n{}",
+        stdout(&control),
+        stderr(&control)
+    );
+
+    let output = run(zoder(dir.path()).current_dir(&repo).args([
+        "--json",
+        "review",
+        "--scope",
+        "working-tree",
+        "--exclude",
+        "src/*.h",
+    ]));
+    assert_eq!(
+        exit_code(&output),
+        exit_code::SUCCESS,
+        "excluded files must drop before the cap: stdout:\n{}\nstderr:\n{}",
+        stdout(&output),
+        stderr(&output)
+    );
+    let doc = single_json_document(&output);
+    assert!(doc.get("failure").is_none(), "{doc}");
+    assert_eq!(doc["verdict"], "approve", "{doc}");
+
+    let sent: String = provider
+        .received_requests()
+        .await
+        .expect("request recording is on")
+        .iter()
+        .map(|r| String::from_utf8_lossy(&r.body).into_owned())
+        .collect();
+    assert!(
+        sent.contains("+two"),
+        "the kept change must reach the reviewer"
+    );
+    assert!(
+        !sent.contains("padding-padding"),
+        "excluded content must not reach the reviewer"
     );
 }
 

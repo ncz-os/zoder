@@ -4427,6 +4427,81 @@ fn render_capped_git_diff(capped: CappedGitOutput, max_stdout: usize) -> String 
     stdout
 }
 
+/// Drop diff sections whose path matches one of `patterns`.
+///
+/// Acquisition-side exclusion filter: uses the same section boundaries
+/// (`review_diff::section_starts`) and path/glob helpers (`section_path`,
+/// `glob_match`) as the later `filter_diff` stage, so a path excluded here
+/// is excluded there too. Sections with no path (a leading preamble) are
+/// kept. Kept sections are copied byte-for-byte.
+fn drop_matching_diff_sections(diff: &str, patterns: &[String]) -> String {
+    if patterns.is_empty() {
+        return diff.to_string();
+    }
+    let starts = crate::review_diff::section_starts(diff);
+    let mut out = String::with_capacity(diff.len());
+    for (i, start) in starts.iter().enumerate() {
+        let end = starts.get(i + 1).copied().unwrap_or(diff.len());
+        let section = &diff[*start..end];
+        let excluded = crate::review_diff::section_path(section).is_some_and(|p| {
+            patterns
+                .iter()
+                .any(|pat| crate::review_diff::glob_match(pat, &p))
+        });
+        if !excluded {
+            out.push_str(section);
+        }
+    }
+    out
+}
+
+/// Retry budget for the exclusion-aware acquisition path: when a capped
+/// `git diff` truncates but exclusions are configured, the same diff is
+/// re-read up to this many bytes so excluded sections can be dropped before
+/// the 1 MiB cap is enforced. 32 MiB bounds the transient memory while
+/// covering the observed 1.1 MB case with headroom; a raw diff past this
+/// budget still fails closed as truncated.
+const EXCLUSION_RETRY_BYTES: usize = 32 << 20;
+
+/// `run_git_diff` with exclusions applied BEFORE the 1 MiB acquisition cap.
+///
+/// Fast path (no patterns, or the capped read fits): identical to
+/// `run_git_diff`, returning the diff unfiltered so the later
+/// `prepare_review_diff_with_chunks` stage filters and reports normally.
+///
+/// Slow path (capped read truncated AND patterns non-empty): re-read the
+/// same `git diff` up to `EXCLUSION_RETRY_BYTES`, drop matching sections,
+/// and enforce the 1 MiB cap on the FILTERED length. When the filtered diff
+/// fits, the FULL RAW diff is returned WITHOUT the truncation marker: the
+/// downstream stage re-applies the same patterns (idempotent) and reports
+/// what was excluded. When the filtered diff still exceeds the cap — or the
+/// raw diff exceeds the retry budget — the original truncated rendering is
+/// returned so the caller still refuses a partial diff.
+fn run_git_diff_with_exclusions(
+    cwd: &Path,
+    args: &[&str],
+    patterns: &[String],
+) -> anyhow::Result<String> {
+    if patterns.is_empty() {
+        return run_git_diff(cwd, args);
+    }
+    let capped = run_git_capped(cwd, args, MAX_GIT_DIFF_BYTES)?;
+    if !capped.limit_reached {
+        return Ok(capped.stdout);
+    }
+    // Past this point `capped.limit_reached` is true, so both fallbacks below
+    // render `capped` WITH the truncation marker.
+    let full = run_git_capped(cwd, args, EXCLUSION_RETRY_BYTES)?;
+    if full.limit_reached {
+        return Ok(render_capped_git_diff(capped, MAX_GIT_DIFF_BYTES));
+    }
+    let filtered = drop_matching_diff_sections(&full.stdout, patterns);
+    if filtered.len() > MAX_GIT_DIFF_BYTES {
+        return Ok(render_capped_git_diff(capped, MAX_GIT_DIFF_BYTES));
+    }
+    Ok(full.stdout)
+}
+
 /// Resolve a base ref for branch review: explicit `base`, else the upstream's
 /// merge-base, else `origin/HEAD`/`main`/`master`, else the root commit.
 fn detect_base(cwd: &Path, base: Option<&str>) -> String {
@@ -4690,6 +4765,15 @@ impl PatchJournal {
     /// emits synthetic "new file" hunks. When no baseline exists, it
     /// falls back to the last turn's raw diff.
     pub(crate) fn agent_diff(&self, cwd: &Path) -> String {
+        self.agent_diff_with_exclusions(cwd, &[])
+    }
+
+    /// [`agent_diff`] with exclusions applied before the 1 MiB acquisition
+    /// cap. The tree-to-tree `git diff` goes through
+    /// [`run_git_diff_with_exclusions`]; the uncapped HEAD fallback and the
+    /// synthetic untracked hunks carry no acquisition cap, so they are
+    /// returned whole for the downstream filter to report.
+    pub(crate) fn agent_diff_with_exclusions(&self, cwd: &Path, patterns: &[String]) -> String {
         // If we have a baseline, diff against it to get agent work.
         if let Some(baseline) = &self.baseline {
             let mut result = String::new();
@@ -4703,7 +4787,9 @@ impl PatchJournal {
             // was captured.
             if let Some(tree) = &self.baseline_tree {
                 if let Some(current) = Self::snapshot_tree(cwd) {
-                    if let Ok(output) = run_git_diff(cwd, &["diff", tree, &current]) {
+                    if let Ok(output) =
+                        run_git_diff_with_exclusions(cwd, &["diff", tree, &current], patterns)
+                    {
                         // Includes every tracked/non-ignored file, even when empty.
                         return output;
                     }
@@ -4859,10 +4945,26 @@ fn empty_diff_hides_uncommitted_work(
     })
 }
 
+#[cfg(test)]
 fn build_diff(
     cwd: &Path,
     scope: ReviewScope,
     base: Option<&str>,
+) -> anyhow::Result<(String, String)> {
+    build_diff_with_exclusions(cwd, scope, base, &[])
+}
+
+/// [`build_diff`] with exclusions applied before the 1 MiB acquisition cap.
+///
+/// Every tracked `git diff` goes through [`run_git_diff_with_exclusions`],
+/// so excluded generated files never push the raw diff past the cap. The
+/// synthetic untracked hunks carry no acquisition cap and are returned whole
+/// so the downstream filter reports them.
+fn build_diff_with_exclusions(
+    cwd: &Path,
+    scope: ReviewScope,
+    base: Option<&str>,
+    patterns: &[String],
 ) -> anyhow::Result<(String, String)> {
     let dirty = run_git(cwd, &["status", "--porcelain"])
         .map(|s| !s.trim().is_empty())
@@ -4879,11 +4981,14 @@ fn build_diff(
     };
     match effective {
         ReviewScope::WorkingTree => {
-            let mut d = run_git_diff(cwd, &["diff", "HEAD"]).unwrap_or_default();
+            let mut d =
+                run_git_diff_with_exclusions(cwd, &["diff", "HEAD"], patterns).unwrap_or_default();
             if d.trim().is_empty() {
                 // No tracked changes vs HEAD; fall back to staged + unstaged.
-                let staged = run_git_diff(cwd, &["diff", "--cached"]).unwrap_or_default();
-                let unstaged = run_git_diff(cwd, &["diff"]).unwrap_or_default();
+                let staged = run_git_diff_with_exclusions(cwd, &["diff", "--cached"], patterns)
+                    .unwrap_or_default();
+                let unstaged =
+                    run_git_diff_with_exclusions(cwd, &["diff"], patterns).unwrap_or_default();
                 d = format!("{staged}\n{unstaged}");
             }
             // Surface untracked-but-not-ignored files. `git diff` only sees
@@ -4906,7 +5011,7 @@ fn build_diff(
         }
         ReviewScope::Branch => {
             let b = detect_base(cwd, base);
-            let d = run_git_diff(cwd, &["diff", &format!("{b}...HEAD")])?;
+            let d = run_git_diff_with_exclusions(cwd, &["diff", &format!("{b}...HEAD")], patterns)?;
             Ok((format!("branch (base {b})"), d))
         }
         // `effective` is built from `scope` two matches up: `Auto` resolves
@@ -6831,7 +6936,36 @@ pub(crate) async fn cmd_review(
         });
         watchdog.note_phase("review", 0);
     }
-    let (label, diff) = build_diff(&cwd, scope, base.as_deref())?;
+    // Resolve the review caps and exclusions BEFORE acquiring the diff.
+    // Excluded paths drop out of the size check, including the 1 MiB
+    // acquisition cap: `build_diff_with_exclusions` re-reads a truncated
+    // `git diff` and enforces the cap on the filtered length, so the
+    // `--exclude` remedy the truncation refusal names can actually succeed.
+    // Loading the engine here (not just below for the reviewer chain) lets
+    // `[review]` config participate; a config problem degrades to the
+    // built-in defaults rather than blocking a review.
+    // ONE engine load for the whole review (D5.2): the panel fan-out, the
+    // chunk writers, the repair path and the confirmer all borrow this
+    // instance instead of re-reading the config, the engine TOML and the
+    // model corpus per dispatch. A failed load still degrades to the
+    // built-in defaults (as before), but it is now loaded ONCE.
+    let eng = Engine::load().ok();
+    let review_cfg = eng.as_ref().map(|e| e.cfg.review.clone());
+    let config_excludes = review_cfg
+        .as_ref()
+        .map(|r| r.exclude.clone())
+        .unwrap_or_default();
+    let root = crate::review_diff::repo_root(&cwd);
+    // Base/branch scopes read `.zoderignore` from the BASE revision so a change
+    // under review cannot exempt itself; only working-tree scope reads the
+    // working tree, where uncommitted edits are legitimately in scope.
+    let zoderignore = review_zoderignore_patterns(&cwd, &root, scope, base.as_deref());
+    // Same union order the downstream filter uses (repo, then config, then CLI).
+    let mut acquisition_patterns = zoderignore.clone();
+    acquisition_patterns.extend(config_excludes.iter().cloned());
+    acquisition_patterns.extend(opts.excludes.iter().cloned());
+    let (label, diff) =
+        build_diff_with_exclusions(&cwd, scope, base.as_deref(), &acquisition_patterns)?;
     let label = empty_branch_label(&cwd, scope, base.as_deref(), &label, &diff);
     // D4.4: `zoder review` refused nothing about a truncated diff — only the
     // loop did — so with `--max-diff-bytes` above the 1 MiB acquisition cap
@@ -6955,18 +7089,8 @@ pub(crate) async fn cmd_review(
         REVIEW_SYSTEM
     };
 
-    // Resolve the review caps and exclusions. Loading the engine here (not
-    // just below for the reviewer chain) lets `[review]` config participate;
-    // a config problem degrades to the built-in defaults rather than blocking
-    // a review.
-    // ONE engine load for the whole review (D5.2): the panel fan-out, the
-    // chunk writers, the repair path and the confirmer all borrow this
-    // instance instead of re-reading the config, the engine TOML and the
-    // model corpus per dispatch. A failed load still degrades to the
-    // built-in defaults (as before), but it is now loaded ONCE.
-    let eng = Engine::load().ok();
-    let review_cfg = eng.as_ref().map(|e| e.cfg.review.clone());
-
+    // The engine, review config, exclusions, root and zoderignore were
+    // resolved before diff acquisition above and are reused here.
     // Resolve which reviewer will serve the default slot *before* chunking, so
     // per-route size caps (`[review.route_defaults.<model>]`) can shape the
     // chunks. The route identity mirrors the call path: an explicit `-m`, then
@@ -6996,15 +7120,6 @@ pub(crate) async fn cmd_review(
         })
         .or_else(|| reviewer_chain.first().cloned());
 
-    let config_excludes = review_cfg
-        .as_ref()
-        .map(|r| r.exclude.clone())
-        .unwrap_or_default();
-    let root = crate::review_diff::repo_root(&cwd);
-    // Base/branch scopes read `.zoderignore` from the BASE revision so a change
-    // under review cannot exempt itself; only working-tree scope reads the
-    // working tree, where uncommitted edits are legitimately in scope.
-    let zoderignore = review_zoderignore_patterns(&cwd, &root, scope, base.as_deref());
     let focus_txt = focus.join(" ");
 
     // Per-reviewer sizing: every reviewer slot gets chunks sized for ITS
@@ -10651,14 +10766,21 @@ fn loop_start_state(cwd: &Path) -> LoopStartState {
 /// Errors when the CURRENT state cannot be snapshotted: an incomplete pair
 /// (start tree, no now-tree) would silently review nothing, and "no findings"
 /// from an empty diff is indistinguishable from an approval.
-fn loop_snapshot_diff(cwd: &Path, start_tree: &str) -> anyhow::Result<String> {
+///
+/// `patterns` (the loop's `.zoderignore` + `[review].exclude`) apply before
+/// the 1 MiB acquisition cap via [`run_git_diff_with_exclusions`].
+fn loop_snapshot_diff_with_exclusions(
+    cwd: &Path,
+    start_tree: &str,
+    patterns: &[String],
+) -> anyhow::Result<String> {
     let current = PatchJournal::snapshot_tree(cwd).ok_or_else(|| {
         anyhow!(
             "working-tree snapshot failed while computing the loop delta from {start_tree}; \
              refusing to review a partial delta"
         )
     })?;
-    run_git_diff(cwd, &["diff", start_tree, &current])
+    run_git_diff_with_exclusions(cwd, &["diff", start_tree, &current], patterns)
 }
 
 /// Auto uses a stable task baseline; explicit review scopes keep their contract,
@@ -10671,6 +10793,7 @@ fn loop_snapshot_diff(cwd: &Path, start_tree: &str) -> anyhow::Result<String> {
 /// working-tree SNAPSHOT (`loop_start`, captured before the first author turn)
 /// unless `--base` was given, so neither unrelated history nor edits that
 /// predate the loop is ever attributed to the author.
+#[cfg(test)]
 fn loop_task_diff(
     cwd: &Path,
     scope: ReviewScope,
@@ -10678,20 +10801,37 @@ fn loop_task_diff(
     loop_start: Option<&LoopStartState>,
     task_journal: &PatchJournal,
 ) -> anyhow::Result<(String, String)> {
+    loop_task_diff_with_exclusions(cwd, scope, base, loop_start, task_journal, &[])
+}
+
+/// [`loop_task_diff`] with exclusions applied before the acquisition cap.
+/// The loop passes its `.zoderignore` + `[review].exclude` patterns so an
+/// excluded generated file cannot truncate the task delta.
+fn loop_task_diff_with_exclusions(
+    cwd: &Path,
+    scope: ReviewScope,
+    base: Option<&str>,
+    loop_start: Option<&LoopStartState>,
+    task_journal: &PatchJournal,
+    patterns: &[String],
+) -> anyhow::Result<(String, String)> {
     match scope {
         ReviewScope::Auto => {
             anyhow::ensure!(
                 task_journal.baseline_tree.is_some(),
                 "task baseline snapshot unavailable"
             );
-            Ok(("task".into(), task_journal.agent_diff(cwd)))
+            Ok((
+                "task".into(),
+                task_journal.agent_diff_with_exclusions(cwd, patterns),
+            ))
         }
         ReviewScope::WorkingTree => {
-            let (label, diff) = build_diff(cwd, scope, base)?;
+            let (label, diff) = build_diff_with_exclusions(cwd, scope, base, patterns)?;
             if diff_has_content(&diff) || task_journal.baseline_tree.is_none() {
                 return Ok((label, diff));
             }
-            let task = task_journal.agent_diff(cwd);
+            let task = task_journal.agent_diff_with_exclusions(cwd, patterns);
             if diff_has_content(&task) {
                 crate::oplog!(
                     "loop",
@@ -10707,10 +10847,10 @@ fn loop_task_diff(
             }
         }
         ReviewScope::Branch => match (base, loop_start.and_then(|s| s.tree.as_deref())) {
-            (Some(b), _) => build_diff(cwd, scope, Some(b)),
+            (Some(b), _) => build_diff_with_exclusions(cwd, scope, Some(b), patterns),
             (None, Some(tree)) => Ok((
                 format!("branch (base {tree} = loop start working-tree snapshot)"),
-                loop_snapshot_diff(cwd, tree)?,
+                loop_snapshot_diff_with_exclusions(cwd, tree, patterns)?,
             )),
             // No snapshot means the loop cannot tell its own edits from the
             // ones already on disk. Falling back to the commit base is exactly
@@ -12375,12 +12515,35 @@ pick a faster model with `-m` for the loop. Preserving partial edits and continu
         //    A capture failure is a terminal iteration, not an early return:
         //    the run still commits the worktree and emits its JSON result, so
         //    the caller learns WHY it stopped. `?` here would skip both.
-        let (label, diff) = match loop_task_diff(
+        //    Exclusions resolve BEFORE capture so they apply before the 1 MiB
+        //    acquisition cap. This is a second lightweight engine read per
+        //    iteration (the reviewer chain below stays resolved after the
+        //    check so its idle view is fresh); a config read failure here
+        //    degrades to zoderignore-only rather than blocking the capture.
+        //    The `.zoderignore` source is deliberately the same expression the
+        //    downstream loop reviewer uses (`loop_base`, else the working
+        //    tree), so both stages exclude the same paths. `zoder loop` has no
+        //    `--exclude` option, so this list is the complete set.
+        let loop_acquisition_patterns = {
+            let cfg_excludes = Engine::load()
+                .ok()
+                .map(|e| e.cfg.review.exclude)
+                .unwrap_or_default();
+            let ignore = match loop_base.as_deref() {
+                Some(rev) => crate::review_diff::load_zoderignore_at(cwd, rev),
+                None => crate::review_diff::load_zoderignore(&review_root),
+            };
+            let mut pats = ignore;
+            pats.extend(cfg_excludes);
+            pats
+        };
+        let (label, diff) = match loop_task_diff_with_exclusions(
             cwd,
             scope,
             base.as_deref(),
             Some(&loop_start),
             &task_journal,
+            &loop_acquisition_patterns,
         ) {
             Ok(captured) => captured,
             Err(e) => {
@@ -20921,6 +21084,109 @@ mod review_diff_soundness_tests {
         assert!(
             rendered.contains("git diff truncated during acquisition at 512 bytes"),
             "capped review diff should carry a visible acquisition-truncation marker: {rendered}"
+        );
+    }
+
+    /// REGRESSION: `--exclude` globs must apply BEFORE the 1 MiB diff
+    /// acquisition cap. A repo whose excluded generated files push the raw
+    /// diff past the cap reviews the kept files instead of failing with
+    /// `diff_truncated`. On the base this fails: `run_git_diff` truncates
+    /// before any exclusion is known, so the `--exclude` remedy the refusal
+    /// names can never succeed.
+    #[test]
+    fn excluded_paths_apply_before_the_acquisition_cap() {
+        let (_dir, repo) = init_temp_repo_with_one_committed_file();
+        let run = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(args)
+                .envs(zoder_test_support::git::ISOLATED_ENV.iter().copied())
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::write(repo.join("src/big_gen.h"), "one\n").unwrap();
+        std::fs::write(repo.join("src/keep.rs"), "pub fn keep() -> u32 { 1 }\n").unwrap();
+        run(&["add", "src"]);
+        run(&["commit", "-q", "-m", "seed src"]);
+        // Large UNCOMMITTED edit to the tracked generated file: the raw
+        // working-tree diff exceeds 1 MiB until the glob drops it.
+        let mut body = String::from("one\n");
+        for i in 0..40_000 {
+            body.push_str(&format!("line-{i:05}-padding-padding-padding\n"));
+        }
+        std::fs::write(repo.join("src/big_gen.h"), &body).unwrap();
+        std::fs::write(repo.join("README.md"), "seed\nkept change\n").unwrap();
+
+        // Without exclusions the raw diff truncates at the cap.
+        let (_, raw) = build_diff(&repo, ReviewScope::WorkingTree, None).expect("build_diff");
+        assert!(
+            raw.len() > MAX_GIT_DIFF_BYTES,
+            "fixture raw diff must exceed the cap: len={}",
+            raw.len()
+        );
+        assert!(
+            diff_is_truncated(&raw),
+            "unexcluded over-cap diff must carry the truncation marker"
+        );
+
+        // With the exclusion the acquisition succeeds: no marker, kept file
+        // present, and the full raw diff is returned (unfiltered) so the
+        // downstream stage filters and reports normally.
+        let patterns = vec!["src/*.h".to_string()];
+        let (_, acquired) =
+            build_diff_with_exclusions(&repo, ReviewScope::WorkingTree, None, &patterns)
+                .expect("build_diff_with_exclusions");
+        assert!(
+            !diff_is_truncated(&acquired),
+            "excluded files must drop before the cap: len={}",
+            acquired.len()
+        );
+        assert!(
+            acquired.contains("README.md"),
+            "kept file must survive acquisition: len={}",
+            acquired.len()
+        );
+        assert!(
+            acquired.contains("src/big_gen.h"),
+            "acquisition returns the full raw diff for the downstream report: len={}",
+            acquired.len()
+        );
+
+        // Fail closed: exclusions that leave the diff over the cap (here the
+        // large file is not matched) keep the truncation marker.
+        let (_, still_over) = build_diff_with_exclusions(
+            &repo,
+            ReviewScope::WorkingTree,
+            None,
+            &["README.md".to_string()],
+        )
+        .expect("build_diff_with_exclusions");
+        assert!(
+            diff_is_truncated(&still_over),
+            "a filtered diff over the cap must stay truncated: len={}",
+            still_over.len()
+        );
+
+        // The acquisition-side filter drops the same section the later
+        // `filter_diff` stage would, under the cap.
+        let filtered = drop_matching_diff_sections(&acquired, &patterns);
+        assert!(
+            !filtered.contains("src/big_gen.h"),
+            "excluded section must drop: len={}",
+            filtered.len()
+        );
+        assert!(filtered.contains("README.md"), "kept file must stay");
+        assert!(
+            filtered.len() < MAX_GIT_DIFF_BYTES,
+            "filtered diff must fit the cap: len={}",
+            filtered.len()
         );
     }
 

@@ -238,7 +238,10 @@ fn segment_match(pat: &str, value: &str) -> bool {
 // ---------------------------------------------------------------------------
 
 /// File-section starts: index 0 plus the byte after each `\ndiff --git `.
-fn section_starts(diff: &str) -> Vec<usize> {
+///
+/// Shared with the acquisition-side section filter (`drop_matching_diff_sections`
+/// in `agentic.rs`) so both apply the same file boundaries.
+pub(crate) fn section_starts(diff: &str) -> Vec<usize> {
     let mut starts = vec![0usize];
     starts.extend(diff.match_indices("\ndiff --git ").map(|(i, _)| i + 1));
     starts
@@ -275,7 +278,7 @@ pub fn touched_paths(diff: &str) -> Vec<String> {
 /// Repo-relative path for one diff section, taken from the `+++`/`---` header
 /// (or `/dev/null` for pure adds/deletes). `None` when the section carries no
 /// path (e.g. a leading preamble).
-fn section_path(section: &str) -> Option<String> {
+pub(crate) fn section_path(section: &str) -> Option<String> {
     let mut minus: Option<&str> = None;
     let mut plus: Option<&str> = None;
     for line in section.lines() {
@@ -902,7 +905,7 @@ pub fn review_diff_chunks(
         last_header = Some(header);
         if chunks.len() > max_chunks {
             bail!(
-                "diff needs more than {max_chunks} review chunks at {cap} bytes each; raise --max-hunk-bytes (or --max-diff-bytes) or --exclude generated files"
+                "diff needs more than {max_chunks} review chunks at {cap} bytes each; raise --max-hunk-bytes for larger chunks (or --max-diff-bytes for more chunks), or --exclude generated files"
             );
         }
     }
