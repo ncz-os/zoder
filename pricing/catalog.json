@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "generated": "2026-12-22",
+  "generated": "2026-12-23",
   "source": "litellm+openrouter (public) + ncz peak-pricing overlay",
   "models": {
     "abliteration/abliterated-model": {
@@ -610,8 +610,8 @@
       "output_usd_per_mtok": 3.0
     },
     "amazon/ergo-1.0:batch": {
-      "input_usd_per_mtok": 0.475,
-      "output_usd_per_mtok": 1.437
+      "input_usd_per_mtok": 0.448,
+      "output_usd_per_mtok": 1.357
     },
     "amazon/ergo-1.0:tee": {
       "input_usd_per_mtok": 0.85,
@@ -903,6 +903,10 @@
       "input_usd_per_mtok": 4.0,
       "output_usd_per_mtok": 20.0
     },
+    "anthropic/claude-opus-5.6:batch": {
+      "input_usd_per_mtok": 2.0,
+      "output_usd_per_mtok": 10.0
+    },
     "anthropic/claude-opus-5:batch": {
       "input_usd_per_mtok": 2.5,
       "output_usd_per_mtok": 12.5
@@ -934,6 +938,10 @@
     "anthropic/claude-sonnet-5.6": {
       "input_usd_per_mtok": 2.0,
       "output_usd_per_mtok": 10.0
+    },
+    "anthropic/claude-sonnet-5.6:batch": {
+      "input_usd_per_mtok": 1.0,
+      "output_usd_per_mtok": 5.0
     },
     "anthropic/claude-sonnet-5:batch": {
       "input_usd_per_mtok": 1.0,
@@ -1009,6 +1017,11 @@
       "output_usd_per_mtok": 20.0,
       "cache_read_usd_per_mtok": 0.19999999999999998
     },
+    "anthropic_google_cloud/claude-opus-5-6": {
+      "input_usd_per_mtok": 4.0,
+      "output_usd_per_mtok": 20.0,
+      "cache_read_usd_per_mtok": 0.19999999999999998
+    },
     "anthropic_google_cloud/claude-sonnet-4-6": {
       "input_usd_per_mtok": 3.0,
       "output_usd_per_mtok": 15.0,
@@ -1020,6 +1033,11 @@
       "cache_read_usd_per_mtok": 0.19999999999999998
     },
     "anthropic_google_cloud/claude-sonnet-5-5": {
+      "input_usd_per_mtok": 2.0,
+      "output_usd_per_mtok": 10.0,
+      "cache_read_usd_per_mtok": 0.09999999999999999
+    },
+    "anthropic_google_cloud/claude-sonnet-5-6": {
       "input_usd_per_mtok": 2.0,
       "output_usd_per_mtok": 10.0,
       "cache_read_usd_per_mtok": 0.09999999999999999
@@ -8641,14 +8659,14 @@
       "cache_read_usd_per_mtok": 0.19999
     },
     "databricks/system.ai.claude-opus-5-6": {
-      "input_usd_per_mtok": 4.0,
-      "output_usd_per_mtok": 20.0,
-      "cache_read_usd_per_mtok": 0.19999999999999998
+      "input_usd_per_mtok": 4.00001,
+      "output_usd_per_mtok": 19.99998,
+      "cache_read_usd_per_mtok": 0.19999
     },
     "databricks/system.ai.claude-sonnet-5-6": {
-      "input_usd_per_mtok": 2.0,
-      "output_usd_per_mtok": 10.0,
-      "cache_read_usd_per_mtok": 0.09999999999999999
+      "input_usd_per_mtok": 1.99997,
+      "output_usd_per_mtok": 9.99999,
+      "cache_read_usd_per_mtok": 0.10003000000000001
     },
     "databricks/system.ai.gemini-4-carbon": {
       "input_usd_per_mtok": 5.00003,
@@ -8666,9 +8684,9 @@
       "cache_read_usd_per_mtok": 0.18753
     },
     "databricks/system.ai.gemini-helium": {
-      "input_usd_per_mtok": 1.5,
-      "output_usd_per_mtok": 7.5,
-      "cache_read_usd_per_mtok": 0.075
+      "input_usd_per_mtok": 1.50002,
+      "output_usd_per_mtok": 7.50002,
+      "cache_read_usd_per_mtok": 0.07498
     },
     "databricks/system.ai.gpt-6-2-astra": {
       "input_usd_per_mtok": 8.00002,
@@ -9771,21 +9789,21 @@
       }
     },
     "deepseek/deepseek-v4.1-flash-1214": {
-      "input_usd_per_mtok": 0.034,
-      "output_usd_per_mtok": 0.45999999999999996,
+      "input_usd_per_mtok": 0.019000000000000003,
+      "output_usd_per_mtok": 0.13,
       "off_peak": {
-        "input_usd_per_mtok": 0.017,
-        "output_usd_per_mtok": 0.23,
+        "input_usd_per_mtok": 0.0095,
+        "output_usd_per_mtok": 0.065,
         "window_start_utc_min": 990,
         "window_end_utc_min": 30
       }
     },
     "deepseek/deepseek-v4.1-flash-1214:batch": {
-      "input_usd_per_mtok": 0.045,
-      "output_usd_per_mtok": 0.19399999999999998,
+      "input_usd_per_mtok": 0.032,
+      "output_usd_per_mtok": 0.12200000000000001,
       "off_peak": {
-        "input_usd_per_mtok": 0.0225,
-        "output_usd_per_mtok": 0.097,
+        "input_usd_per_mtok": 0.016,
+        "output_usd_per_mtok": 0.061,
         "window_start_utc_min": 990,
         "window_end_utc_min": 30
       }
@@ -14094,6 +14112,10 @@
       "input_usd_per_mtok": 1.5,
       "output_usd_per_mtok": 7.5
     },
+    "google/gemini-nano-banana-3:batch": {
+      "input_usd_per_mtok": 0.75,
+      "output_usd_per_mtok": 3.75
+    },
     "google/gemini-omni-1.1-flash": {
       "input_usd_per_mtok": 1.5,
       "output_usd_per_mtok": 9.0
@@ -14115,8 +14137,8 @@
       "output_usd_per_mtok": 0.16
     },
     "google/gemma-3-4b-it": {
-      "input_usd_per_mtok": 0.04,
-      "output_usd_per_mtok": 0.049999999999999996
+      "input_usd_per_mtok": 0.049999999999999996,
+      "output_usd_per_mtok": 0.09999999999999999
     },
     "google/gemma-4-26b-a4b-it": {
       "input_usd_per_mtok": 0.075,
@@ -14856,10 +14878,6 @@
       "input_usd_per_mtok": 0.19999999999999998,
       "output_usd_per_mtok": 0.75,
       "cache_read_usd_per_mtok": 0.02
-    },
-    "inclusionai/ling-3.0-flash": {
-      "input_usd_per_mtok": 0.020999999999999998,
-      "output_usd_per_mtok": 0.063
     },
     "inclusionai/ling-3.1-flash": {
       "input_usd_per_mtok": 0.075,
@@ -16346,6 +16364,18 @@
         "cache_read_usd_per_mtok": 0.0035
       }
     },
+    "mistral/deepseek-v4-1-flash-1214": {
+      "input_usd_per_mtok": 0.3,
+      "output_usd_per_mtok": 1.2,
+      "cache_read_usd_per_mtok": 0.007,
+      "off_peak": {
+        "input_usd_per_mtok": 0.15,
+        "output_usd_per_mtok": 0.6,
+        "window_start_utc_min": 990,
+        "window_end_utc_min": 30,
+        "cache_read_usd_per_mtok": 0.0035
+      }
+    },
     "mistral/devstral-latest": {
       "input_usd_per_mtok": 0.39999999999999997,
       "output_usd_per_mtok": 2.0,
@@ -16786,8 +16816,8 @@
       "output_usd_per_mtok": 15.9
     },
     "moonshotai/kimi-k3.1-pro": {
-      "input_usd_per_mtok": 0.2298,
-      "output_usd_per_mtok": 8.991000000000001
+      "input_usd_per_mtok": 0.3,
+      "output_usd_per_mtok": 8.0
     },
     "moonshotai/kimi-k3.1-pro:batch": {
       "input_usd_per_mtok": 0.372,
@@ -17247,10 +17277,6 @@
     "north-small-translate-1.0": {
       "input_usd_per_mtok": 0.0,
       "output_usd_per_mtok": 0.0
-    },
-    "nousresearch/hermes-4-405b": {
-      "input_usd_per_mtok": 1.0,
-      "output_usd_per_mtok": 3.0
     },
     "novita/Sao10K/L3-8B-Stheno-v3.2": {
       "input_usd_per_mtok": 0.049999999999999996,
@@ -18098,10 +18124,6 @@
       "input_usd_per_mtok": 0.15,
       "output_usd_per_mtok": 0.65
     },
-    "nvidia/nemotron-3-nano-30b-a3b": {
-      "input_usd_per_mtok": 0.06,
-      "output_usd_per_mtok": 0.24
-    },
     "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free": {
       "input_usd_per_mtok": 0.0,
       "output_usd_per_mtok": 0.0
@@ -18651,8 +18673,8 @@
       "output_usd_per_mtok": 0.6
     },
     "openai/gpt-5.6-sol": {
-      "input_usd_per_mtok": 5.0,
-      "output_usd_per_mtok": 30.0
+      "input_usd_per_mtok": 5.5,
+      "output_usd_per_mtok": 33.0
     },
     "openai/gpt-5.6-sol-pro": {
       "input_usd_per_mtok": 5.0,
@@ -19115,6 +19137,10 @@
     "particle-ai/particle-1": {
       "input_usd_per_mtok": 0.07,
       "output_usd_per_mtok": 0.5
+    },
+    "particle-ai/particle-1:free": {
+      "input_usd_per_mtok": 0.0,
+      "output_usd_per_mtok": 0.0
     },
     "perceptron/perceptron-mk1": {
       "input_usd_per_mtok": 0.15,
@@ -19656,7 +19682,7 @@
       "output_usd_per_mtok": 0.7999999999999999
     },
     "qwen/qwen3-next-80b-a3b-instruct": {
-      "input_usd_per_mtok": 0.09999999999999999,
+      "input_usd_per_mtok": 0.09,
       "output_usd_per_mtok": 1.1
     },
     "qwen/qwen3-vl-235b-a22b-instruct": {
@@ -19684,8 +19710,8 @@
       "output_usd_per_mtok": 1.88
     },
     "qwen/qwen3.5-35b-a3b": {
-      "input_usd_per_mtok": 0.065,
-      "output_usd_per_mtok": 0.75
+      "input_usd_per_mtok": 0.15,
+      "output_usd_per_mtok": 1.0
     },
     "qwen/qwen3.5-397b-a17b": {
       "input_usd_per_mtok": 0.44999999999999996,
@@ -20915,10 +20941,6 @@
       "input_usd_per_mtok": 0.049999999999999996,
       "output_usd_per_mtok": 0.0
     },
-    "scaledown/toolcall-fast:free": {
-      "input_usd_per_mtok": 0.0,
-      "output_usd_per_mtok": 0.0
-    },
     "scaledown/toolcall:free": {
       "input_usd_per_mtok": 0.0,
       "output_usd_per_mtok": 0.0
@@ -21707,8 +21729,8 @@
       "output_usd_per_mtok": 5.0
     },
     "thinkingmachines/inkling-2-mini": {
-      "input_usd_per_mtok": 0.02475,
-      "output_usd_per_mtok": 0.099
+      "input_usd_per_mtok": 0.06,
+      "output_usd_per_mtok": 0.24
     },
     "thinkingmachines/inkling-2-mini:tee": {
       "input_usd_per_mtok": 0.06,
@@ -23273,6 +23295,16 @@
       "output_usd_per_mtok": 20.0,
       "cache_read_usd_per_mtok": 0.19999999999999998
     },
+    "vertex_ai/claude-opus-5-6": {
+      "input_usd_per_mtok": 4.0,
+      "output_usd_per_mtok": 20.0,
+      "cache_read_usd_per_mtok": 0.19999999999999998
+    },
+    "vertex_ai/claude-opus-5-6@default": {
+      "input_usd_per_mtok": 4.0,
+      "output_usd_per_mtok": 20.0,
+      "cache_read_usd_per_mtok": 0.19999999999999998
+    },
     "vertex_ai/claude-opus-5@default": {
       "input_usd_per_mtok": 5.0,
       "output_usd_per_mtok": 25.0,
@@ -23309,6 +23341,16 @@
       "cache_read_usd_per_mtok": 0.09999999999999999
     },
     "vertex_ai/claude-sonnet-5-5@default": {
+      "input_usd_per_mtok": 2.0,
+      "output_usd_per_mtok": 10.0,
+      "cache_read_usd_per_mtok": 0.09999999999999999
+    },
+    "vertex_ai/claude-sonnet-5-6": {
+      "input_usd_per_mtok": 2.0,
+      "output_usd_per_mtok": 10.0,
+      "cache_read_usd_per_mtok": 0.09999999999999999
+    },
+    "vertex_ai/claude-sonnet-5-6@default": {
       "input_usd_per_mtok": 2.0,
       "output_usd_per_mtok": 10.0,
       "cache_read_usd_per_mtok": 0.09999999999999999
@@ -24531,8 +24573,8 @@
       "output_usd_per_mtok": 1.554
     },
     "z-ai/glm-5.3-flash": {
-      "input_usd_per_mtok": 0.11,
-      "output_usd_per_mtok": 0.6
+      "input_usd_per_mtok": 0.075,
+      "output_usd_per_mtok": 0.25
     },
     "z-ai/glm-5.3-flash:batch": {
       "input_usd_per_mtok": 0.023,
@@ -24755,11 +24797,11 @@
       "output_usd_per_mtok": 10.0
     },
     "~deepseek/deepseek-flash-latest": {
-      "input_usd_per_mtok": 0.017,
-      "output_usd_per_mtok": 0.23,
+      "input_usd_per_mtok": 0.0095,
+      "output_usd_per_mtok": 0.065,
       "peak": {
-        "input_usd_per_mtok": 0.034,
-        "output_usd_per_mtok": 0.46,
+        "input_usd_per_mtok": 0.019,
+        "output_usd_per_mtok": 0.13,
         "windows": [
           {
             "window_start_utc_min": 60,
@@ -24837,8 +24879,8 @@
       "output_usd_per_mtok": 9.5
     },
     "~moonshotai/kimi-pro-latest": {
-      "input_usd_per_mtok": 0.2298,
-      "output_usd_per_mtok": 8.991000000000001
+      "input_usd_per_mtok": 0.3,
+      "output_usd_per_mtok": 8.0
     },
     "~moonshotai/kimi-pro-latest:tee": {
       "input_usd_per_mtok": 4.0,
@@ -24877,8 +24919,8 @@
       "output_usd_per_mtok": 6.0
     },
     "~z-ai/glm-flash-latest": {
-      "input_usd_per_mtok": 0.11,
-      "output_usd_per_mtok": 0.6
+      "input_usd_per_mtok": 0.075,
+      "output_usd_per_mtok": 0.25
     },
     "~z-ai/glm-flash-latest:tee": {
       "input_usd_per_mtok": 0.08,
