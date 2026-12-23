@@ -209,8 +209,9 @@ no fleet addresses, no keys.
   (`agentic.rs` reviewer-pool setup).
 - `--reviewer-pool-routes provider=model,...`: secondary-only pool.
   The primary reviewer (chain head) is preserved and every other
-  candidate is replaced by verified, healthy, latency-ranked pool
-  members. A reviewer pool primary must not be an author route, and
+  candidate is replaced by healthy pool members: the ones verified in
+  the last hour first, ranked by latency, then the ones last verified
+  earlier, in the configured order. A reviewer pool primary must not be an author route, and
   the secondary pool must contain neither the primary nor any author
   route (`agentic.rs` reviewer-pool setup).
 

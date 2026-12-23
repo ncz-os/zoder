@@ -1110,16 +1110,23 @@ async fn complete_once_tracked(
     // error. The list is deduped so an operator who lists the same model
     // twice (e.g. via both `[agents.X].reviewer_model` and the scenario
     // chain) doesn't pay for the same call twice.
-    let mut plan = build_reviewer_plan(cli, eng, model_override, reviewer_chain, author_models)
-        .map_err(|e| ChainFailure {
-            message: e.to_string(),
-            skipped: Vec::new(),
-            forced: false,
-            // Resolving the reviewer PLAN failed: the engine config could not
-            // be loaded, or the pinned reviewer is not in the corpus. Either
-            // way the operator must change something before a retry can work.
-            class: Some(crate::failure::FailureCode::ConfigError),
-        })?;
+    let mut plan = build_reviewer_plan_with_pin(
+        cli,
+        eng,
+        model_override,
+        reviewer_chain,
+        author_models,
+        exact_pin,
+    )
+    .map_err(|e| ChainFailure {
+        message: e.to_string(),
+        skipped: Vec::new(),
+        forced: false,
+        // Resolving the reviewer PLAN failed: the engine config could not
+        // be loaded, or the pinned reviewer is not in the corpus. Either
+        // way the operator must change something before a retry can work.
+        class: Some(crate::failure::FailureCode::ConfigError),
+    })?;
     // The global `-m` switch is an exact pin. A standalone review may use it
     // as its reviewer override, but must not silently fall back to a different
     // configured reviewer when that pinned endpoint fails.
@@ -1933,6 +1940,32 @@ pub(crate) fn build_reviewer_plan(
     reviewer_chain: &[String],
     author_models: &[String],
 ) -> anyhow::Result<ReviewerPlan> {
+    build_reviewer_plan_with_pin(
+        cli,
+        eng,
+        model_override,
+        reviewer_chain,
+        author_models,
+        false,
+    )
+}
+
+/// [`build_reviewer_plan`] for a call that may be an internal exact pin.
+///
+/// `exact_pin` marks a repair, or a later chunk, that re-asks the model an
+/// earlier dispatch already chose. That model may BE a member of the secondary
+/// pool (the primary failed over to it), so the pool is not consulted at all:
+/// there is nothing to fall back to, and the "primary is also in the pool"
+/// configuration check would refuse a valid review. The route allowlists and
+/// the author-family rule still apply.
+fn build_reviewer_plan_with_pin(
+    cli: &crate::Cli,
+    eng: &Engine,
+    model_override: Option<&str>,
+    reviewer_chain: &[String],
+    author_models: &[String],
+    exact_pin: bool,
+) -> anyhow::Result<ReviewerPlan> {
     // Resolve the reviewer-model-side channel: any per-agent or profile-
     // level `reviewer_model` override, treated as an ordered chain. Note
     // `reviewer_models_for` already places the per-agent
@@ -2077,7 +2110,11 @@ pub(crate) fn build_reviewer_plan(
         }
     }
 
-    if let Some(raw_pool) = cli.reviewer_pool_routes.as_deref() {
+    let pool_routes = cli
+        .reviewer_pool_routes
+        .as_deref()
+        .filter(|_| !(exact_pin && model_override.is_some()));
+    if let Some(raw_pool) = pool_routes {
         if cli.reviewer_allowed_routes.is_none() {
             anyhow::bail!("--reviewer-pool-routes requires --reviewer-allowed-routes");
         }
@@ -6226,7 +6263,7 @@ async fn complete_chunk_attempt(
         user,
         max_tokens,
         eng,
-        false,
+        true,
     )
     .await
     .map_err(ChainFailure::into_anyhow)?;
@@ -6501,13 +6538,12 @@ async fn complete_review_chunks_with_concurrency(
     // ---- the remaining chunks: bounded fan-out --------------------------
     let tasks: Vec<ChunkTask> = (CHUNK_REPLAY_FRONTIER..users.len())
         .map(|idx| ChunkTask {
-            // `complete_once` dispatches each candidate with the same id as
-            // both the requested and the dispatched model, so a chunk
-            // dispatched for the pinned model can only be substituted by the
-            // provider itself, which `dispatch_reviewer_for_model` refuses as
-            // a provenance mismatch before a `Completion` is returned. Every
-            // chunk therefore requests `pin.served`.
-            model: pin.served.clone(),
+            // Every chunk requests the id chunk 0 REQUESTED, never the id the
+            // provider answered with: routing and the route allowlist are
+            // keyed by the requested id, and a server may answer under a
+            // configured alias (or a dated snapshot) that no route lists. The
+            // merge below still refuses a chunk whose SERVED model differs.
+            model: pin.requested.clone(),
             user: chunk_user_text(&users[idx], idx, users.len(), preface_parts),
             max_tokens,
         })
@@ -25975,6 +26011,93 @@ data: [DONE]\n\n";
             2,
             "chunk 1 ran on the requested model; chunk 2's fallback is where the bail happens"
         );
+    }
+
+    /// REGRESSION: the first chunk fails over from the primary to a pool
+    /// member whose server answers under a configured alias. The later chunks
+    /// must re-request the pool member by its ROUTE id (the alias is in no
+    /// allowlist) and must not trip the "primary is also in the pool" check.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn chunked_review_finishes_on_the_pool_member_that_took_over() {
+        let home_dir = tempfile::tempdir().unwrap();
+        let home = home_dir.path();
+        let _guard = HomeGuard::new(home);
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/broken/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(404).set_body_string("not found"))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/working/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "model": "served-alias",
+                "choices": [{
+                    "message": {"content": r#"{"verdict":"approve","summary":"ok","findings":[],"next_steps":[]}"#},
+                    "finish_reason": "stop",
+                }]
+            })))
+            .mount(&server)
+            .await;
+        write_corpus(
+            home,
+            &[
+                "broken-model/coder",
+                "broken-model/reviewer",
+                "working-model/reviewer",
+            ],
+        );
+        write_config(home, &server.uri(), "broken-model/reviewer");
+        let config = home.join("config.json");
+        let mut body: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&config).unwrap()).unwrap();
+        body["providers"][1]["model_aliases"] = json!([["working-model/reviewer", "served-alias"]]);
+        std::fs::write(&config, body.to_string()).unwrap();
+        HealthStore::mutate_locked(&home.join("health.json"), |h| {
+            h.record_classified_success(
+                "working-model/reviewer",
+                20.0,
+                "wiremock-working",
+                zoder_core::Classification::Reachable,
+            );
+        })
+        .unwrap();
+        let cli = Cli::try_parse_from([
+            "zoder",
+            "exec",
+            "-m",
+            "broken-model/coder",
+            "--retries",
+            "0",
+            "--allowed-routes",
+            "wiremock-broken=broken-model/coder,wiremock-broken=broken-model/reviewer,wiremock-working=working-model/reviewer",
+            "--reviewer-allowed-routes",
+            "wiremock-broken=broken-model/reviewer,wiremock-working=working-model/reviewer",
+            "--reviewer-pool-routes",
+            "wiremock-working=working-model/reviewer",
+        ])
+        .unwrap();
+        let (completion, report) = complete_review_chunks(
+            &cli,
+            Some(&test_engine()),
+            Some("broken-model/reviewer"),
+            &[],
+            &[],
+            REVIEW_SYSTEM,
+            &["chunk one".into(), "chunk two".into(), "chunk three".into()],
+            2048,
+            None,
+            &|_| None,
+        )
+        .await
+        .expect("the pool member must be able to finish the review it took over");
+        assert!(strict_review(&completion.content).is_some());
+        assert_eq!(report.chunks.len(), 3);
+        assert!(report
+            .chunks
+            .iter()
+            .all(|c| c.requested_model == "working-model/reviewer"
+                && c.served_model == "served-alias"));
     }
 
     /// The chunk walker's mixed-model enforcement, pinned as a pure
