@@ -223,6 +223,15 @@ mod reliability_deadline_tests {
         "data: {\"model\":\"model\",\"choices\":[{\"delta\":{\"reasoning_content\":\"thinking\"}}]}\n\n";
     const DONE: &str = "data: [DONE]\n\n";
 
+    #[test]
+    fn cut_off_nonempty_chat_completion_is_not_success() {
+        let choice: super::CompletionChoice = serde_json::from_str(
+            r#"{"message":{"content":"{\"verdict\":\"approve\"}"},"finish_reason":"length"}"#,
+        ).unwrap();
+        assert!(!choice.has_meaningful_message());
+    }
+
+
     #[tokio::test]
     async fn provider_retries_once_without_rejected_temperature() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1353,6 +1362,9 @@ impl CompletionChoice {
     /// placeholders surfaces as a `Decode` error rather than a successful
     /// empty completion.
     fn has_meaningful_message(&self) -> bool {
+        if self.finish_reason.as_deref().is_some_and(|reason| reason != "stop") {
+            return false;
+        }
         let Some(msg) = self.message.as_ref() else {
             return false;
         };
@@ -3101,6 +3113,10 @@ the model spent the whole {}-token budget before producing any content",
                 format!("malformed anthropic response: {e}"),
             )
         })?;
+        // A cut-off or refused answer cannot establish a completed review.
+        if parsed.stop_reason.as_deref().is_some_and(|reason| reason != "end_turn" && reason != "stop_sequence") {
+            return Err(ProviderError::new(ErrKind::Truncation, format!("anthropic completion ended with stop reason {:?}", parsed.stop_reason)));
+        }
         // Same schema-invalid-2xx contract the OpenAI path enforces.
         if !parsed.has_meaningful_text() {
             return Err(ProviderError::new(
@@ -3182,6 +3198,9 @@ the model spent the whole {}-token budget before producing any content",
             }
             err
         })?;
+        if parsed.status.as_deref().is_some_and(|status| status != "completed") {
+            return Err(ProviderError::new(ErrKind::Truncation, format!("responses completion ended with status {:?}", parsed.status)));
+        }
         // Same schema-invalid-2xx contract as the other two branches.
         if !parsed.has_meaningful_text() {
             return Err(ProviderError::new(
@@ -3592,6 +3611,9 @@ the model spent the whole {}-token budget before producing any content",
                     if choice.finish_reason.as_deref() == Some("length") {
                         saw_length_finish = true;
                     }
+                    if choice.finish_reason.as_deref().is_some_and(|reason| reason != "stop" && reason != "length") {
+                        return Err(fail(ErrKind::Truncation, format!("completion ended with finish reason {:?}", choice.finish_reason), emitted));
+                    }
                     let StreamChoice { delta, .. } = choice;
                     let meaningful_text = [
                         delta.content.as_deref(),
@@ -3738,6 +3760,9 @@ the model spent the whole {}-token budget before producing any content",
                     .to_string(),
                 emitted,
             ));
+        }
+        if saw_length_finish {
+            return Err(fail(ErrKind::Truncation, "completion ended at finish_reason length".to_string(), emitted));
         }
         // Prefer authoritative usage; fall back to the streamed-chunk count.
         // A stream that never carried a usage frame is still a complete
