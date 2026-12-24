@@ -1146,6 +1146,15 @@ pub fn prepare_review_diff_with_chunks(
     patterns.extend(cli_excludes.iter().cloned());
 
     let (filtered, excluded) = filter_diff(raw_diff, &patterns);
+    for section in sections(&filtered) {
+        if section.lines().any(|line| {
+            (line.starts_with("Binary files ") && line.ends_with(" differ"))
+                || line == "GIT binary patch"
+        }) {
+            let path = section_path(section).unwrap_or_else(|| "(unknown path)".into());
+            bail!("review incomplete: binary content for {path} is not available in the diff");
+        }
+    }
     // A non-empty diff that exclusions reduce to nothing is a fail-closed
     // condition, not an "approve" one. Record it so the caller can refuse.
     let emptied_by_exclusion = !raw_diff.trim().is_empty() && filtered.trim().is_empty();
@@ -1257,6 +1266,13 @@ mod tests {
         assert_eq!(rep.files[0].pattern, "*.tsv");
         assert!(rep.bytes > 0);
         assert!(rep.render().contains("excluded 1 file(s)"));
+    }
+
+    #[test]
+    fn opaque_binary_diff_is_not_reviewable() {
+        let diff = "diff --git a/image.bin b/image.bin\nindex 111..222 100644\nBinary files a/image.bin and b/image.bin differ\n";
+        let result = prepare_review_diff(&[], diff, &[], &[], 9000, 9000, true);
+        assert!(result.is_err(), "binary content cannot be reviewed: {result:?}");
     }
 
     #[test]
