@@ -14567,6 +14567,10 @@ pub(crate) fn cmd_result(cli: &crate::Cli, job: Option<String>) -> anyhow::Resul
     }
     let dir = base.join(&m.id);
     let result = std::fs::read_to_string(dir.join("result.json")).ok();
+    let review_failed = matches!(m.kind.as_str(), "review" | "adversarial-review")
+        && (m.status != "done"
+            || !result.as_deref().and_then(|s| serde_json::from_str::<Value>(s).ok())
+                .is_some_and(|v| v["complete"] == true && v["verdict"] == "approve"));
     if cli.json {
         let val: Value = result
             .as_deref()
@@ -14579,6 +14583,9 @@ pub(crate) fn cmd_result(cli: &crate::Cli, job: Option<String>) -> anyhow::Resul
                 "result": val,
             }))?
         );
+        if review_failed {
+            anyhow::bail!("background review did not complete with approval");
+        }
         return Ok(());
     }
     match result {
@@ -14598,6 +14605,9 @@ pub(crate) fn cmd_result(cli: &crate::Cli, job: Option<String>) -> anyhow::Resul
                 m.status, m.id
             );
         }
+    }
+    if review_failed {
+        anyhow::bail!("background review did not complete with approval");
     }
     Ok(())
 }
@@ -16408,6 +16418,21 @@ mod tests {
     /// the job is named `resolved-with-warnings`, never `failed`, because
     /// `failed` already means "no verified work". Before the fix,
     /// `finalize_job` stamped `failed` from the process outcome alone.
+    #[test]
+    fn background_review_result_fails_for_failed_job() {
+        let home = tempfile::tempdir().unwrap();
+        let _guard = crate::test_env::EnvGuard::new(home.path());
+        let id = "failed-review";
+        let dir = jobs_dir().join(id);
+        let mut meta = meta_for_test_id_pid(id, 4242);
+        meta.kind = "review".into();
+        meta.status = "failed".into();
+        write_meta(&dir, &meta).unwrap();
+        std::fs::write(dir.join("result.json"), r#"{"verdict":"request_changes","complete":false}"#).unwrap();
+        let cli = crate::Cli::try_parse_from(["zoder", "result"]).unwrap();
+        assert!(cmd_result(&cli, Some(id.into())).is_err());
+    }
+
     #[test]
     fn finalize_job_resolved_loop_is_not_failed() {
         let dir = tempfile::tempdir().expect("tempdir");
