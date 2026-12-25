@@ -163,7 +163,10 @@ impl<'a> Router<'a> {
         self.with_host_cooldown(cooldown_active(ledger_path))
     }
 
-    fn rank_key(m: &ModelEntry, tier: Tier) -> f64 {
+    /// Shared capability/latency ranking used by `Router` and by every
+    /// candidate-pool builder (`build_scenario_candidates`), so the scenario
+    /// lane and the router always order the same models identically.
+    pub fn rank_key(m: &ModelEntry, tier: Tier) -> f64 {
         // A measured multi-source coding score (0..100 -> 0..1) is more
         // trustworthy than the arena-derived `w_swe`/`agentic_score` weights
         // (anchored 0.5..1.0), but the two are not on the same scale. So we

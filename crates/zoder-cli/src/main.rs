@@ -4860,71 +4860,53 @@ fn backed_free_model_ids(eng: &Engine) -> std::collections::HashSet<String> {
 }
 
 /// Build the flat `(model, class, rank, healthy)` candidate pool the
-/// scenario layer reasons about. Drives both `resolve_chain` (primary) and
-/// `resolve_chain_for_role(reviewer)` — the spec only cares about the
-/// result; the source data is the same on both sides.
+/// scenario layer reasons about. Drives BOTH lanes of `resolve_chain`:
+/// the author/primary lane (`chain_for_role(Primary, ..)`) and the
+/// reviewer lane (`chain_for_role(Reviewer, ..)`).
 ///
-/// Mapping:
-/// - free candidates come from `corpus.free_chat()` (already filtered to
-///   `routable()`).
-/// - sub / paid candidates come from the rest of the corpus filtered to
-///   chat models where `route_candidate=true`. We classify each by the
-///   provider that owns the model via the standard
-///   `Config::real_best_provider_for_model` lookup (per-model routing is
-///   the established source of truth for "who serves X").
+/// One row per chat-model corpus entry whose serving provider is real on
+/// this host. A row's class follows configured billing (`classify_provider`):
+/// `Free` for `billing = "free"`, `Sub` for `billing = "subscription"`,
+/// `Paid` for a metered/paid provider. Each role lane keeps only the classes
+/// its scenario names, so a row never reaches a lane that excludes it.
+///
+/// `route_candidate` (auto-routing eligibility, set by `Corpus::reconcile`)
+/// gates every row, and `healthy` mirrors the router's own candidate filter
+/// (`!breaker_open && !is_skipped_by_classification`), so the scenario layer
+/// never presents a candidate the router would have rejected. `rank` is
+/// `Router::rank_key` for the invocation's `--tier`, so the scenario lane and
+/// the router order the same pool identically.
 fn build_scenario_candidates(
     eng: &Engine,
     rc: &RoutingContext,
     health: &HealthStore,
+    tier: Tier,
 ) -> Vec<RoutableCandidate> {
     let mut out: Vec<RoutableCandidate> = Vec::new();
     for m in eng.route_corpus.models.iter() {
-        // Only chat-form chat models are routed; embed/utility/image
-        // classes are kept out of the scenario preference layer.
+        // Only chat models are routed; embed/utility/image classes are kept out
+        // of the scenario preference layer.
         if m.kind != "chat" {
             continue;
         }
-        // Eligibility to even appear as a candidate: the smart router
-        // requires `route_candidate=true` and a live circuit breaker;
-        // mirror those guards here so we never present the scenario layer
-        // a model the rest of the pipeline would have rejected.
+        // Only models the corpus still offers to auto-routing are candidates;
+        // retired rows stay in the corpus for history and pricing.
         if !m.route_candidate {
             continue;
         }
-        let healthy = !health.breaker_open(&m.id);
         let Some(provider) = rc.real_provider_for_model(&eng.cfg, &m.id) else {
             continue;
         };
         let class = classify_provider(provider, &m.id);
-        let swe_rank = rank_for_model(m);
+        let healthy = !health.breaker_open(&m.id) && !health.is_skipped_by_classification(&m.id);
         out.push(RoutableCandidate {
             model_id: m.id.clone(),
             class,
-            swe_rank,
+            swe_rank: Router::rank_key(m, tier),
             healthy,
         });
     }
     out
-}
-
-/// Scalar capability rank for the scenario layer — higher = stronger. We
-/// use the simple "best of code_capability / swe_elo / agentic_score"
-/// aggregate so models with a real benchmark outrank inferred-only ones,
-/// matching the smart router's intent.
-fn rank_for_model(m: &ModelEntry) -> f64 {
-    let cap = m.code_capability().unwrap_or(0.0);
-    let elo = m.swe_elo().unwrap_or(0.0);
-    let agentic = m.agentic_score.or(m.w_swe).unwrap_or(0.0) * 100.0;
-    // Real benchmark band outranks inferred-only weights.
-    if cap > 0.0 {
-        1.0 + cap
-    } else if elo > 0.0 {
-        0.5 + elo / 1000.0
-    } else if agentic > 0.0 {
-        agentic / 200.0
-    } else {
-        0.0
-    }
 }
 
 /// Pull the live utilization snapshot for a given `(provider, account_id,
@@ -4977,7 +4959,7 @@ fn scenario_chain_for_roles(
     cli: &Cli,
 ) -> anyhow::Result<(Vec<String>, Vec<String>, String)> {
     let scenario = eng.cfg.routing.active();
-    let candidates = build_scenario_candidates(eng, rc, health);
+    let candidates = build_scenario_candidates(eng, rc, health, Tier::parse(&cli.tier));
     // The scenario layer wants `now`; we use the current wall clock so a
     // rolling-window reset that just elapsed is respected.
     let now = chrono::Utc::now();
@@ -25710,7 +25692,7 @@ model_provider = "custom.minimax"
         let eng = Engine::from_parts(cfg, fixture_corpus());
         let rc = RoutingContext::load(&eng.cfg).unwrap();
         let health = HealthStore::default();
-        let candidates = build_scenario_candidates(&eng, &rc, &health);
+        let candidates = build_scenario_candidates(&eng, &rc, &health, Tier::Auto);
         // Sanity: the candidate pool isn't empty (fixture has 3 models).
         assert!(
             !candidates.is_empty(),
@@ -25861,6 +25843,117 @@ model_provider = "custom.minimax"
             now,
         );
         assert_eq!(selected.unwrap().id, "openai-sub");
+    }
+
+    #[test]
+    fn scenario_lane_ranks_with_the_router_authority_and_honours_health() {
+        let mut cfg = fixture_cfg(Some("minimax/MiniMax-M3"), None);
+        cfg.providers.push(Provider {
+            model_aliases: Vec::new(),
+            id: "openweight".into(),
+            engine_provider_ref: None,
+            base_url: "https://openweight.example.invalid/v1".into(),
+            kind: "openai-chat".into(),
+            auth: ProviderAuth::None,
+            paid: false,
+            billing: BillingMode::Subscription,
+            subscription: None,
+            serves: vec!["openweight/".into()],
+            azure_api_version: None,
+            max_context_tokens: None,
+            overload_backoff_min_s: None,
+            first_token_timeout_s: None,
+            stream: None,
+            rate_limit_group: None,
+            max_concurrent: None,
+            max_requests_per_minute: None,
+        });
+        let mut corpus = fixture_corpus();
+        corpus.models.push(ModelEntry {
+            id: "openweight/sub-model".into(),
+            host: "example.com".into(),
+            kind: "chat".into(),
+            free: true,
+            route_candidate: true,
+            agentic_score: Some(0.4),
+            ..Default::default()
+        });
+        // A measured multi-source coding score plus an inferred weight: the two
+        // authority orderings DISAGREE for exactly this row.
+        corpus.models.push(ModelEntry {
+            id: "nvidia/measured".into(),
+            host: "example.com".into(),
+            kind: "chat".into(),
+            free: true,
+            route_candidate: true,
+            agentic_score: Some(0.9),
+            capability: Some(zoder_core::corpus::Capability {
+                swe_verified: Some(zoder_core::corpus::BenchScore {
+                    acc: Some(90.0),
+                    source: "vals.ai".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        let mut health = HealthStore::default();
+        health.record_classified_failure(
+            "minimax/MiniMax-M3",
+            "503",
+            "minimax",
+            zoder_core::Classification::Capacity,
+        );
+
+        let eng = Engine::from_parts(cfg, corpus);
+        let rc = RoutingContext::load(&eng.cfg).unwrap();
+
+        // The scenario lane ranks with the shared router authority (`Tier`-aware),
+        // not a second tier-blind formula.
+        let candidates = build_scenario_candidates(&eng, &rc, &health, Tier::Auto);
+        assert!(!candidates.is_empty());
+        let rank = |id: &str, tier| {
+            build_scenario_candidates(&eng, &rc, &health, tier)
+                .iter()
+                .find(|c| c.model_id == id)
+                .map(|c| c.swe_rank)
+                .unwrap_or(f64::NEG_INFINITY)
+        };
+        assert!(
+            rank("nvidia/measured", Tier::Auto) > rank("openweight/sub-model", Tier::Auto),
+            "a benched model must outrank an inferred-only model"
+        );
+        // The measured band is tier-aware: under `--tier fast` latency leads and
+        // capability only breaks ties, so the benched row leads by a much smaller
+        // margin than under the capability-first tiers.
+        let fast_margin =
+            rank("nvidia/measured", Tier::Fast) - rank("openweight/sub-model", Tier::Fast);
+        let auto_margin =
+            rank("nvidia/measured", Tier::Auto) - rank("openweight/sub-model", Tier::Auto);
+        assert!(
+            fast_margin < auto_margin,
+            "fast tier margin {fast_margin} must stay below auto tier margin {auto_margin}"
+        );
+
+        // Health follows BOTH router filters: an open breaker AND a fresh
+        // capacity/unauthorized/provisioning classification each mark a
+        // candidate unhealthy instead of leaving it selectable.
+        let state = |id: &str| {
+            candidates
+                .iter()
+                .find(|c| c.model_id == id)
+                .map(|c| c.healthy)
+        };
+        assert_eq!(
+            state("minimax/MiniMax-M3"),
+            Some(false),
+            "a freshly classified failure must not stay healthy"
+        );
+        assert_eq!(
+            state("deepseek-ai/deepseek-r1"),
+            Some(true),
+            "an untouched candidate stays healthy"
+        );
     }
 }
 
