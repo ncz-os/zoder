@@ -21047,8 +21047,8 @@ mod review_diff_soundness_tests {
     /// files must produce a NON-empty working-tree diff. The old `build_diff`
     /// relied on `git diff HEAD`, which only sees tracked paths and would
     /// return an empty diff here. The fix enumerates untracked-not-ignored
-    /// files via `git ls-files --others --exclude-standard` and appends each
-    /// as a synthetic "new file" hunk.
+    /// REGRESSION (a): when only brand-new untracked files exist, the diff must
+    /// still be non-empty — `git diff HEAD` alone would miss them.
     #[test]
     fn build_diff_includes_new_untracked_files_in_working_tree() {
         let (_dir, repo) = init_temp_repo_with_one_committed_file();
@@ -21104,9 +21104,9 @@ mod review_diff_soundness_tests {
         drop(dir);
     }
 
-    /// REGRESSION (b): when both a tracked-file modification AND a new
-    /// untracked file exist, the working-tree diff must include BOTH — the
-    /// tracked diff must not swallow the untracked hunk.
+    /// When both a tracked modification and a new untracked file exist, the
+    /// working-tree diff must include BOTH — the tracked diff must not swallow
+    /// the untracked hunk.
     #[test]
     fn build_diff_includes_both_tracked_modification_and_untracked_file() {
         let (_dir, repo) = init_temp_repo_with_one_committed_file();
@@ -21146,8 +21146,8 @@ mod review_diff_soundness_tests {
         );
     }
 
-    /// REGRESSION (c): when there are NO changes at all, the diff must be
-    /// empty — no false positives from stray untracked paths.
+    /// When there are NO changes at all, the diff must be empty — no false
+    /// positives from stray untracked paths.
     #[test]
     fn build_diff_auto_picks_branch_on_clean_tree_and_working_tree_when_dirty() {
         let dir = tempfile::tempdir().unwrap();
@@ -21271,8 +21271,8 @@ mod review_diff_soundness_tests {
         assert!(diff.contains("new file mode"));
     }
 
-    /// REGRESSION (c): when there are NO changes at all, the diff must be
-    /// empty — no false positives from stray untracked paths.
+    /// When there are NO changes at all, the diff must be empty — no false
+    /// positives from stray untracked paths.
     #[test]
     fn build_diff_is_empty_when_no_changes() {
         let (_dir, repo) = init_temp_repo_with_one_committed_file();
