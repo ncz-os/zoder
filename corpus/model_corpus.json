@@ -1,10 +1,10 @@
 {
   "source": "public: litellm+openrouter pricing + public bench overlay + ncz known-good swe overlay",
-  "arena_date": "2026-12-24",
-  "generated": "2026-12-24",
-  "count": 5127,
-  "routable": 82,
-  "scored": 3410,
+  "arena_date": "2026-12-25",
+  "generated": "2026-12-25",
+  "count": 5195,
+  "routable": 92,
+  "scored": 3466,
   "models": [
     {
       "id": "abliteration/abliterated-model",
@@ -61850,8 +61850,8 @@
       "paid": true,
       "gated_reason": "paid (non-zero public price)",
       "economics": {
-        "input_usd_per_mtok": 0.02,
-        "output_usd_per_mtok": 0.09999999999999999,
+        "input_usd_per_mtok": 0.013000000000000001,
+        "output_usd_per_mtok": 0.21,
         "source": "openrouter"
       },
       "agentic_score": 0.65,
@@ -61895,8 +61895,8 @@
       "paid": true,
       "gated_reason": "paid (non-zero public price)",
       "economics": {
-        "input_usd_per_mtok": 0.035,
-        "output_usd_per_mtok": 0.133,
+        "input_usd_per_mtok": 0.027,
+        "output_usd_per_mtok": 0.159,
         "source": "openrouter"
       },
       "agentic_score": 0.7,
@@ -62017,7 +62017,7 @@
         "input_usd_per_mtok": 0.19999999999999998,
         "output_usd_per_mtok": 0.7999999999999999,
         "source": "litellm",
-        "cache_read_usd_per_mtok": 0.02
+        "cache_read_usd_per_mtok": 0.006
       },
       "agentic_score": 0.65,
       "w_swe": 1.0,
@@ -62359,6 +62359,52 @@
       }
     },
     {
+      "id": "empiriolabs/ernie-5-5-flash-preview",
+      "host": "empiriolabs",
+      "leaf": "ernie-5-5-flash-preview",
+      "family": "empiriolabs",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 0.21,
+        "output_usd_per_mtok": 0.8475,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.020999999999999998
+      },
+      "agentic_score": 0.862,
+      "arena_coding_elo": 1617.0,
+      "arena_webdev_elo": 1617.0,
+      "preference": {
+        "arena_webdev": {
+          "rank": 48,
+          "rating": 1617.0,
+          "source": "arena.ai",
+          "votes": 1345
+        }
+      },
+      "w_swe": 0.931
+    },
+    {
+      "id": "empiriolabs/ernie-light-dt-1-0",
+      "host": "empiriolabs",
+      "leaf": "ernie-light-dt-1-0",
+      "family": "empiriolabs",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 0.8475,
+        "output_usd_per_mtok": 2.955,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.08475
+      }
+    },
+    {
       "id": "empiriolabs/fugu-max",
       "host": "empiriolabs",
       "leaf": "fugu-max",
@@ -62373,6 +62419,23 @@
         "output_usd_per_mtok": 6.0,
         "source": "litellm",
         "cache_read_usd_per_mtok": 0.25
+      }
+    },
+    {
+      "id": "empiriolabs/fugu-max-v2-0",
+      "host": "empiriolabs",
+      "leaf": "fugu-max-v2-0",
+      "family": "empiriolabs",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 1.0,
+        "output_usd_per_mtok": 4.5,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.09999999999999999
       }
     },
     {
@@ -63416,6 +63479,23 @@
       "w_swe": 0.96
     },
     {
+      "id": "empiriolabs/muse-glimmer-1-5-30b",
+      "host": "empiriolabs",
+      "leaf": "muse-glimmer-1-5-30b",
+      "family": "empiriolabs",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 0.15,
+        "output_usd_per_mtok": 0.6,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.012
+      }
+    },
+    {
       "id": "empiriolabs/muse-glimmer-30b",
       "host": "empiriolabs",
       "leaf": "muse-glimmer-30b",
@@ -63636,9 +63716,10 @@
       "paid": true,
       "gated_reason": "paid (non-zero public price)",
       "economics": {
-        "input_usd_per_mtok": 12.0,
-        "output_usd_per_mtok": 60.0,
-        "source": "litellm"
+        "input_usd_per_mtok": 3.0,
+        "output_usd_per_mtok": 12.0,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.15
       }
     },
     {
@@ -63652,9 +63733,10 @@
       "paid": true,
       "gated_reason": "paid (non-zero public price)",
       "economics": {
-        "input_usd_per_mtok": 4.8,
-        "output_usd_per_mtok": 19.0,
-        "source": "litellm"
+        "input_usd_per_mtok": 3.0,
+        "output_usd_per_mtok": 12.0,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.15
       }
     },
     {
@@ -65016,40 +65098,6 @@
       "w_swe": 0.901
     },
     {
-      "id": "empiriolabs/step-5-preview",
-      "host": "empiriolabs",
-      "leaf": "step-5-preview",
-      "family": "empiriolabs",
-      "kind": "chat",
-      "route_candidate": false,
-      "free": false,
-      "paid": true,
-      "gated_reason": "paid (non-zero public price)",
-      "economics": {
-        "input_usd_per_mtok": 1.0,
-        "output_usd_per_mtok": 2.7,
-        "source": "litellm",
-        "cache_read_usd_per_mtok": 0.09999999999999999
-      },
-      "agentic_score": 0.573,
-      "arena_coding_elo": 1581.3,
-      "arena_webdev_elo": 1581.3,
-      "preference": {
-        "arena_agent": {
-          "rank": 62,
-          "score": -0.0529,
-          "source": "arena.ai"
-        },
-        "arena_webdev": {
-          "rank": 64,
-          "rating": 1581.3,
-          "source": "arena.ai",
-          "votes": 9906
-        }
-      },
-      "w_swe": 0.901
-    },
-    {
       "id": "empiriolabs/stepaudio-2-5-chat",
       "host": "empiriolabs",
       "leaf": "stepaudio-2-5-chat",
@@ -65081,6 +65129,38 @@
         "output_usd_per_mtok": 3.5,
         "source": "litellm",
         "cache_read_usd_per_mtok": 0.3
+      }
+    },
+    {
+      "id": "empiriolabs/unlimited-ocr-2",
+      "host": "empiriolabs",
+      "leaf": "unlimited-ocr-2",
+      "family": "empiriolabs",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 0.15,
+        "output_usd_per_mtok": 0.6,
+        "source": "litellm"
+      }
+    },
+    {
+      "id": "empiriolabs/unlimited-svg",
+      "host": "empiriolabs",
+      "leaf": "unlimited-svg",
+      "family": "empiriolabs",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 0.3,
+        "output_usd_per_mtok": 1.2,
+        "source": "litellm"
       }
     },
     {
@@ -67405,36 +67485,6 @@
       }
     },
     {
-      "id": "fireworks_ai/accounts/fireworks/models/deepseek-v4p1-flash-1017-us",
-      "host": "fireworks_ai",
-      "leaf": "accounts/fireworks/models/deepseek-v4p1-flash-1017-us",
-      "family": "fireworks_ai",
-      "kind": "chat",
-      "route_candidate": false,
-      "free": false,
-      "paid": true,
-      "gated_reason": "paid (non-zero public price)",
-      "economics": {
-        "input_usd_per_mtok": 0.44999999999999996,
-        "output_usd_per_mtok": 1.7999999999999998,
-        "source": "litellm",
-        "cache_read_usd_per_mtok": 0.009
-      },
-      "agentic_score": 0.7,
-      "w_swe": 0.7,
-      "capability": {
-        "swe_verified": {
-          "acc": 70.0,
-          "source": "ncz-known-good",
-          "harness": "curated"
-        }
-      },
-      "workflows": {
-        "single_pass": 0.9,
-        "grind": 0.85
-      }
-    },
-    {
       "id": "fireworks_ai/accounts/fireworks/models/deepseek-v4p1-flash-1214",
       "host": "fireworks_ai",
       "leaf": "accounts/fireworks/models/deepseek-v4p1-flash-1214",
@@ -68101,6 +68151,36 @@
         "output_usd_per_mtok": 2.2,
         "source": "litellm",
         "cache_read_usd_per_mtok": 0.13
+      },
+      "agentic_score": 0.68,
+      "w_swe": 0.68,
+      "capability": {
+        "swe_verified": {
+          "acc": 68.0,
+          "source": "ncz-known-good",
+          "harness": "curated"
+        }
+      },
+      "workflows": {
+        "single_pass": 0.86,
+        "grind": 0.78
+      }
+    },
+    {
+      "id": "fireworks_ai/accounts/fireworks/models/glm-5p4",
+      "host": "fireworks_ai",
+      "leaf": "accounts/fireworks/models/glm-5p4",
+      "family": "fireworks_ai",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 1.4,
+        "output_usd_per_mtok": 4.4,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.26
       },
       "agentic_score": 0.68,
       "w_swe": 0.68,
@@ -85659,8 +85739,8 @@
       "paid": true,
       "gated_reason": "paid (non-zero public price)",
       "economics": {
-        "input_usd_per_mtok": 0.19999999999999998,
-        "output_usd_per_mtok": 0.39999999999999997,
+        "input_usd_per_mtok": 0.06899999999999999,
+        "output_usd_per_mtok": 0.11499999999999999,
         "source": "openrouter"
       },
       "agentic_score": 0.452,
@@ -89531,6 +89611,36 @@
       }
     },
     {
+      "id": "in.anthropic.claude-haiku-4-5-20251001-v1:0",
+      "host": "",
+      "leaf": "in.anthropic.claude-haiku-4-5-20251001-v1:0",
+      "family": "in.anthropic.claude-haiku-4-5-20251001-v1:0",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 1.1,
+        "output_usd_per_mtok": 5.5,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.11
+      },
+      "agentic_score": 0.74,
+      "w_swe": 0.74,
+      "capability": {
+        "swe_verified": {
+          "acc": 74.0,
+          "source": "ncz-known-good",
+          "harness": "curated"
+        }
+      },
+      "workflows": {
+        "single_pass": 0.94,
+        "grind": 0.93
+      }
+    },
+    {
       "id": "in.anthropic.claude-haiku-5-5",
       "host": "",
       "leaf": "in.anthropic.claude-haiku-5-5",
@@ -90131,10 +90241,10 @@
       "paid": true,
       "gated_reason": "paid (non-zero public price)",
       "economics": {
-        "input_usd_per_mtok": 1.72,
-        "output_usd_per_mtok": 5.1499999999999995,
+        "input_usd_per_mtok": 1.7,
+        "output_usd_per_mtok": 3.4,
         "source": "litellm",
-        "cache_read_usd_per_mtok": 0.16999999999999998
+        "cache_read_usd_per_mtok": 0.13
       },
       "agentic_score": 0.537,
       "w_swe": 0.901,
@@ -90182,10 +90292,10 @@
       "paid": true,
       "gated_reason": "paid (non-zero public price)",
       "economics": {
-        "input_usd_per_mtok": 1.72,
-        "output_usd_per_mtok": 5.1499999999999995,
+        "input_usd_per_mtok": 1.7,
+        "output_usd_per_mtok": 3.4,
         "source": "litellm",
-        "cache_read_usd_per_mtok": 0.16999999999999998
+        "cache_read_usd_per_mtok": 0.13
       },
       "agentic_score": 0.537,
       "w_swe": 0.901,
@@ -90233,10 +90343,10 @@
       "paid": true,
       "gated_reason": "paid (non-zero public price)",
       "economics": {
-        "input_usd_per_mtok": 0.39999999999999997,
-        "output_usd_per_mtok": 1.5999999999999999,
+        "input_usd_per_mtok": 0.13,
+        "output_usd_per_mtok": 0.39,
         "source": "litellm",
-        "cache_read_usd_per_mtok": 0.01
+        "cache_read_usd_per_mtok": 0.004
       },
       "agentic_score": 0.65,
       "w_swe": 1.0,
@@ -90309,10 +90419,10 @@
       "paid": true,
       "gated_reason": "paid (non-zero public price)",
       "economics": {
-        "input_usd_per_mtok": 0.39999999999999997,
-        "output_usd_per_mtok": 1.5999999999999999,
+        "input_usd_per_mtok": 0.13,
+        "output_usd_per_mtok": 0.39,
         "source": "litellm",
-        "cache_read_usd_per_mtok": 0.01
+        "cache_read_usd_per_mtok": 0.004
       },
       "agentic_score": 0.68,
       "w_swe": 0.68,
@@ -90440,10 +90550,10 @@
       "paid": true,
       "gated_reason": "paid (non-zero public price)",
       "economics": {
-        "input_usd_per_mtok": 1.72,
-        "output_usd_per_mtok": 5.1499999999999995,
+        "input_usd_per_mtok": 1.7,
+        "output_usd_per_mtok": 3.4,
         "source": "litellm",
-        "cache_read_usd_per_mtok": 0.16999999999999998
+        "cache_read_usd_per_mtok": 0.13
       },
       "agentic_score": 0.537,
       "w_swe": 0.901,
@@ -90491,10 +90601,10 @@
       "paid": true,
       "gated_reason": "paid (non-zero public price)",
       "economics": {
-        "input_usd_per_mtok": 0.39999999999999997,
-        "output_usd_per_mtok": 1.5999999999999999,
+        "input_usd_per_mtok": 0.13,
+        "output_usd_per_mtok": 0.39,
         "source": "litellm",
-        "cache_read_usd_per_mtok": 0.01
+        "cache_read_usd_per_mtok": 0.004
       },
       "agentic_score": 0.65,
       "w_swe": 1.0,
@@ -90537,8 +90647,8 @@
       "paid": true,
       "gated_reason": "paid (non-zero public price)",
       "economics": {
-        "input_usd_per_mtok": 1.8199999999999998,
-        "output_usd_per_mtok": 5.720000000000001,
+        "input_usd_per_mtok": 1.64,
+        "output_usd_per_mtok": 5.1499999999999995,
         "source": "litellm",
         "cache_read_usd_per_mtok": 0.33999999999999997
       },
@@ -90641,9 +90751,10 @@
       "paid": true,
       "gated_reason": "paid (non-zero public price)",
       "economics": {
-        "input_usd_per_mtok": 0.19999999999999998,
-        "output_usd_per_mtok": 0.7999999999999999,
-        "source": "litellm"
+        "input_usd_per_mtok": 0.049999999999999996,
+        "output_usd_per_mtok": 0.22,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.03
       },
       "agentic_score": 0.377,
       "w_swe": 0.689,
@@ -91051,9 +91162,10 @@
       "paid": true,
       "gated_reason": "paid (non-zero public price)",
       "economics": {
-        "input_usd_per_mtok": 0.19999999999999998,
-        "output_usd_per_mtok": 0.7999999999999999,
-        "source": "litellm"
+        "input_usd_per_mtok": 0.049999999999999996,
+        "output_usd_per_mtok": 0.22,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.03
       },
       "agentic_score": 0.377,
       "w_swe": 0.689,
@@ -91203,8 +91315,8 @@
       "paid": true,
       "gated_reason": "paid (non-zero public price)",
       "economics": {
-        "input_usd_per_mtok": 1.8199999999999998,
-        "output_usd_per_mtok": 5.720000000000001,
+        "input_usd_per_mtok": 1.64,
+        "output_usd_per_mtok": 5.1499999999999995,
         "source": "litellm",
         "cache_read_usd_per_mtok": 0.33999999999999997
       },
@@ -98672,52 +98784,6 @@
       }
     },
     {
-      "id": "mistral/deepseek-v4-1-flash-1214",
-      "host": "mistral",
-      "leaf": "deepseek-v4-1-flash-1214",
-      "family": "mistral",
-      "kind": "chat",
-      "route_candidate": false,
-      "free": false,
-      "paid": true,
-      "gated_reason": "paid (non-zero public price)",
-      "economics": {
-        "input_usd_per_mtok": 0.3,
-        "output_usd_per_mtok": 1.2,
-        "source": "litellm",
-        "cache_read_usd_per_mtok": 0.007
-      },
-      "agentic_score": 0.65,
-      "w_swe": 1.0,
-      "capability": {
-        "terminal_bench": {
-          "acc": 56.97,
-          "date": "2026-12-14",
-          "harness": "Claude Code",
-          "source": "terminal-bench"
-        }
-      },
-      "workflows": {
-        "single_pass": 0.9,
-        "grind": 0.85
-      },
-      "arena_coding_elo": 1700.8,
-      "arena_webdev_elo": 1700.8,
-      "preference": {
-        "arena_agent": {
-          "rank": 30,
-          "score": 0.0541,
-          "source": "arena.ai"
-        },
-        "arena_webdev": {
-          "rank": 20,
-          "rating": 1700.8,
-          "source": "arena.ai",
-          "votes": 5538
-        }
-      }
-    },
-    {
       "id": "mistral/devstral-latest",
       "host": "mistral",
       "leaf": "devstral-latest",
@@ -101305,8 +101371,8 @@
       "paid": true,
       "gated_reason": "paid (non-zero public price)",
       "economics": {
-        "input_usd_per_mtok": 1.85,
-        "output_usd_per_mtok": 9.5,
+        "input_usd_per_mtok": 2.3,
+        "output_usd_per_mtok": 12.0,
         "source": "openrouter"
       },
       "agentic_score": 0.6,
@@ -108780,6 +108846,36 @@
       }
     },
     {
+      "id": "oathbreaker/oathbreaker-glm-5.4",
+      "host": "oathbreaker",
+      "leaf": "oathbreaker-glm-5.4",
+      "family": "oathbreaker",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 3.0,
+        "output_usd_per_mtok": 4.0,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.3
+      },
+      "agentic_score": 0.68,
+      "w_swe": 0.68,
+      "capability": {
+        "swe_verified": {
+          "acc": 68.0,
+          "source": "ncz-known-good",
+          "harness": "curated"
+        }
+      },
+      "workflows": {
+        "single_pass": 0.86,
+        "grind": 0.78
+      }
+    },
+    {
       "id": "oathbreaker/oathbreaker-kimi-k3.1-pro",
       "host": "oathbreaker",
       "leaf": "oathbreaker-kimi-k3.1-pro",
@@ -114226,6 +114322,2327 @@
       }
     },
     {
+      "id": "opencode/amazon-ergo-1.0",
+      "host": "opencode",
+      "leaf": "amazon-ergo-1.0",
+      "family": "opencode",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 1.1,
+        "output_usd_per_mtok": 3.3000000000000003,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.032999999999999995
+      },
+      "agentic_score": 0.339,
+      "capability": {
+        "terminal_bench": {
+          "acc": 33.94,
+          "date": "2026-12-01",
+          "harness": "mini-swe-agent",
+          "source": "terminal-bench"
+        }
+      },
+      "w_swe": 0.67
+    },
+    {
+      "id": "opencode/big-pickle",
+      "host": "opencode",
+      "leaf": "big-pickle",
+      "family": "opencode",
+      "kind": "chat",
+      "route_candidate": true,
+      "free": true,
+      "paid": false,
+      "gated_reason": null,
+      "economics": {
+        "input_usd_per_mtok": 0.0,
+        "output_usd_per_mtok": 0.0,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.0
+      }
+    },
+    {
+      "id": "opencode/claude-fable-5",
+      "host": "opencode",
+      "leaf": "claude-fable-5",
+      "family": "opencode",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 10.0,
+        "output_usd_per_mtok": 50.0,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 1.0
+      },
+      "agentic_score": 0.721,
+      "w_swe": 0.938,
+      "capability": {
+        "swe_verified": {
+          "acc": 95.0,
+          "cost_per_test": 2.0467,
+          "latency_s": 356.2,
+          "source": "vals.ai"
+        },
+        "terminal_bench": {
+          "acc": 44.85,
+          "date": "2026-06-09",
+          "harness": "Claude Code",
+          "source": "terminal-bench"
+        }
+      },
+      "workflows": {
+        "single_pass": 0.94,
+        "grind": 0.93
+      },
+      "arena_coding_elo": 1625.4,
+      "arena_webdev_elo": 1625.4,
+      "preference": {
+        "arena_agent": {
+          "rank": 25,
+          "score": 0.085,
+          "source": "arena.ai"
+        },
+        "arena_webdev": {
+          "rank": 44,
+          "rating": 1625.4,
+          "source": "arena.ai",
+          "votes": 16693
+        }
+      }
+    },
+    {
+      "id": "opencode/claude-fable-5-1",
+      "host": "opencode",
+      "leaf": "claude-fable-5-1",
+      "family": "opencode",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 10.0,
+        "output_usd_per_mtok": 50.0,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.25
+      },
+      "agentic_score": 0.709,
+      "w_swe": 1.0,
+      "capability": {
+        "terminal_bench": {
+          "acc": 57.58,
+          "date": "2026-09-01",
+          "harness": "Claude Code",
+          "source": "terminal-bench"
+        }
+      },
+      "workflows": {
+        "single_pass": 0.94,
+        "grind": 0.93
+      },
+      "arena_coding_elo": 1742.3,
+      "arena_webdev_elo": 1742.3,
+      "preference": {
+        "arena_agent": {
+          "rank": 14,
+          "score": 0.1531,
+          "source": "arena.ai"
+        },
+        "arena_webdev": {
+          "rank": 14,
+          "rating": 1742.3,
+          "source": "arena.ai",
+          "votes": 12397
+        }
+      }
+    },
+    {
+      "id": "opencode/claude-fable-5-2",
+      "host": "opencode",
+      "leaf": "claude-fable-5-2",
+      "family": "opencode",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 8.0,
+        "output_usd_per_mtok": 40.0,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.19999999999999998
+      },
+      "agentic_score": 0.777,
+      "w_swe": 1.0,
+      "capability": {
+        "terminal_bench": {
+          "acc": 65.76,
+          "date": "2026-11-09",
+          "harness": "Claude Code",
+          "source": "terminal-bench"
+        }
+      },
+      "workflows": {
+        "single_pass": 0.94,
+        "grind": 0.93
+      },
+      "arena_coding_elo": 1815.1,
+      "arena_webdev_elo": 1815.1,
+      "preference": {
+        "arena_agent": {
+          "rank": 1,
+          "score": 0.3493,
+          "source": "arena.ai"
+        },
+        "arena_webdev": {
+          "rank": 4,
+          "rating": 1815.1,
+          "source": "arena.ai",
+          "votes": 3696
+        }
+      }
+    },
+    {
+      "id": "opencode/claude-haiku-4-5",
+      "host": "opencode",
+      "leaf": "claude-haiku-4-5",
+      "family": "opencode",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 1.0,
+        "output_usd_per_mtok": 5.0,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.09999999999999999
+      },
+      "agentic_score": 0.588,
+      "w_swe": 0.833,
+      "capability": {
+        "swe_verified": {
+          "acc": 66.6,
+          "cost_per_test": 0.3662,
+          "latency_s": 242.2,
+          "source": "vals.ai"
+        }
+      },
+      "workflows": {
+        "single_pass": 0.94,
+        "grind": 0.93
+      },
+      "arena_coding_elo": 1330.1,
+      "arena_webdev_elo": 1330.1,
+      "preference": {
+        "arena_webdev": {
+          "rank": 153,
+          "rating": 1330.1,
+          "source": "arena.ai",
+          "votes": 28560
+        }
+      }
+    },
+    {
+      "id": "opencode/claude-haiku-5-5",
+      "host": "opencode",
+      "leaf": "claude-haiku-5-5",
+      "family": "opencode",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 0.09999999999999999,
+        "output_usd_per_mtok": 0.5,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.01
+      },
+      "agentic_score": 0.472,
+      "w_swe": 0.912,
+      "capability": {
+        "terminal_bench": {
+          "acc": 40.0,
+          "date": "2026-10-07",
+          "harness": "Claude Code",
+          "source": "terminal-bench"
+        }
+      },
+      "workflows": {
+        "single_pass": 0.94,
+        "grind": 0.93
+      },
+      "arena_coding_elo": 1594.8,
+      "arena_webdev_elo": 1594.8,
+      "preference": {
+        "arena_agent": {
+          "rank": 37,
+          "score": 0.011,
+          "source": "arena.ai"
+        },
+        "arena_webdev": {
+          "rank": 56,
+          "rating": 1594.8,
+          "source": "arena.ai",
+          "votes": 13828
+        }
+      }
+    },
+    {
+      "id": "opencode/claude-opus-4-5",
+      "host": "opencode",
+      "leaf": "claude-opus-4-5",
+      "family": "opencode",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 5.0,
+        "output_usd_per_mtok": 25.0,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.5
+      },
+      "agentic_score": 0.734,
+      "w_swe": 0.882,
+      "capability": {
+        "swe_verified": {
+          "acc": 76.4,
+          "cost_per_test": 1.0548,
+          "latency_s": 320.5,
+          "source": "vals.ai"
+        }
+      },
+      "workflows": {
+        "single_pass": 0.98,
+        "grind": 0.98
+      },
+      "arena_coding_elo": 1494.2,
+      "arena_webdev_elo": 1494.2,
+      "preference": {
+        "arena_webdev": {
+          "rank": 92,
+          "rating": 1494.2,
+          "source": "arena.ai",
+          "votes": 10926
+        }
+      }
+    },
+    {
+      "id": "opencode/claude-opus-4-6",
+      "host": "opencode",
+      "leaf": "claude-opus-4-6",
+      "family": "opencode",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 5.0,
+        "output_usd_per_mtok": 25.0,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.5
+      },
+      "agentic_score": 0.771,
+      "w_swe": 0.891,
+      "capability": {
+        "swe_verified": {
+          "acc": 78.2,
+          "cost_per_test": 1.2165,
+          "latency_s": 350.8,
+          "source": "vals.ai"
+        }
+      },
+      "workflows": {
+        "single_pass": 0.98,
+        "grind": 0.98
+      },
+      "arena_coding_elo": 1546.5,
+      "arena_webdev_elo": 1546.5,
+      "preference": {
+        "arena_webdev": {
+          "rank": 74,
+          "rating": 1546.5,
+          "source": "arena.ai",
+          "votes": 18897
+        }
+      }
+    },
+    {
+      "id": "opencode/claude-opus-4-7",
+      "host": "opencode",
+      "leaf": "claude-opus-4-7",
+      "family": "opencode",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 5.0,
+        "output_usd_per_mtok": 25.0,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.5
+      },
+      "agentic_score": 0.804,
+      "w_swe": 0.91,
+      "capability": {
+        "swe_verified": {
+          "acc": 82.0,
+          "cost_per_test": 2.4234,
+          "latency_s": 442.0,
+          "source": "vals.ai"
+        }
+      },
+      "workflows": {
+        "single_pass": 0.98,
+        "grind": 0.98
+      },
+      "arena_coding_elo": 1557.5,
+      "arena_webdev_elo": 1557.5,
+      "preference": {
+        "arena_webdev": {
+          "rank": 70,
+          "rating": 1557.5,
+          "source": "arena.ai",
+          "votes": 17439
+        }
+      }
+    },
+    {
+      "id": "opencode/claude-opus-4-8",
+      "host": "opencode",
+      "leaf": "claude-opus-4-8",
+      "family": "opencode",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 5.0,
+        "output_usd_per_mtok": 25.0,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.5
+      },
+      "agentic_score": 0.616,
+      "w_swe": 0.88,
+      "capability": {
+        "swe_verified": {
+          "acc": 88.6,
+          "cost_per_test": 1.9232,
+          "latency_s": 566.9,
+          "source": "vals.ai"
+        },
+        "terminal_bench": {
+          "acc": 23.64,
+          "date": "2026-05-28",
+          "harness": "Claude Code",
+          "source": "terminal-bench"
+        }
+      },
+      "workflows": {
+        "single_pass": 0.98,
+        "grind": 0.98
+      },
+      "arena_coding_elo": 1555.6,
+      "arena_webdev_elo": 1555.6,
+      "preference": {
+        "arena_webdev": {
+          "rank": 72,
+          "rating": 1555.6,
+          "source": "arena.ai",
+          "votes": 17806
+        }
+      }
+    },
+    {
+      "id": "opencode/claude-opus-5",
+      "host": "opencode",
+      "leaf": "claude-opus-5",
+      "family": "opencode",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 5.0,
+        "output_usd_per_mtok": 25.0,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.5
+      },
+      "agentic_score": 0.784,
+      "w_swe": 0.993,
+      "capability": {
+        "swe_verified": {
+          "acc": 97.0,
+          "cost_per_test": 1.2908,
+          "latency_s": 577.0,
+          "source": "vals.ai"
+        },
+        "terminal_bench": {
+          "acc": 53.33,
+          "date": "2026-07-24",
+          "harness": "Claude Code",
+          "source": "terminal-bench"
+        }
+      },
+      "workflows": {
+        "single_pass": 0.98,
+        "grind": 0.98
+      },
+      "arena_coding_elo": 1691.9,
+      "arena_webdev_elo": 1691.9,
+      "preference": {
+        "arena_agent": {
+          "rank": 24,
+          "score": 0.0884,
+          "source": "arena.ai"
+        },
+        "arena_webdev": {
+          "rank": 23,
+          "rating": 1691.9,
+          "source": "arena.ai",
+          "votes": 19297
+        }
+      }
+    },
+    {
+      "id": "opencode/claude-opus-5-5",
+      "host": "opencode",
+      "leaf": "claude-opus-5-5",
+      "family": "opencode",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 4.0,
+        "output_usd_per_mtok": 20.0,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.19999999999999998
+      },
+      "agentic_score": 0.777,
+      "w_swe": 1.0,
+      "capability": {
+        "terminal_bench": {
+          "acc": 65.76,
+          "date": "2026-09-22",
+          "harness": "Claude Code",
+          "source": "terminal-bench"
+        }
+      },
+      "workflows": {
+        "single_pass": 0.98,
+        "grind": 0.98
+      },
+      "arena_coding_elo": 1819.5,
+      "arena_webdev_elo": 1819.5,
+      "preference": {
+        "arena_agent": {
+          "rank": 3,
+          "score": 0.2879,
+          "source": "arena.ai"
+        },
+        "arena_webdev": {
+          "rank": 3,
+          "rating": 1819.5,
+          "source": "arena.ai",
+          "votes": 6724
+        }
+      }
+    },
+    {
+      "id": "opencode/claude-opus-5-6",
+      "host": "opencode",
+      "leaf": "claude-opus-5-6",
+      "family": "opencode",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 4.0,
+        "output_usd_per_mtok": 20.0,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.19999999999999998
+      },
+      "agentic_score": 0.807,
+      "w_swe": 1.0,
+      "capability": {
+        "terminal_bench": {
+          "acc": 70.3,
+          "date": "2026-12-21",
+          "harness": "Claude Code",
+          "source": "terminal-bench"
+        }
+      },
+      "workflows": {
+        "single_pass": 0.98,
+        "grind": 0.98
+      },
+      "arena_coding_elo": 1852.9,
+      "arena_webdev_elo": 1852.9,
+      "preference": {
+        "arena_agent": {
+          "rank": 4,
+          "score": 0.265,
+          "source": "arena.ai"
+        },
+        "arena_webdev": {
+          "rank": 2,
+          "rating": 1852.9,
+          "source": "arena.ai",
+          "votes": 1374
+        }
+      }
+    },
+    {
+      "id": "opencode/claude-sonnet-4-6",
+      "host": "opencode",
+      "leaf": "claude-sonnet-4-6",
+      "family": "opencode",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 3.0,
+        "output_usd_per_mtok": 15.0,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.3
+      },
+      "agentic_score": 0.754,
+      "w_swe": 0.887,
+      "capability": {
+        "swe_verified": {
+          "acc": 77.4,
+          "cost_per_test": 1.3039,
+          "latency_s": 511.8,
+          "source": "vals.ai"
+        }
+      },
+      "workflows": {
+        "single_pass": 0.96,
+        "grind": 0.96
+      },
+      "arena_coding_elo": 1522.1,
+      "arena_webdev_elo": 1522.1,
+      "preference": {
+        "arena_webdev": {
+          "rank": 81,
+          "rating": 1522.1,
+          "source": "arena.ai",
+          "votes": 22398
+        }
+      }
+    },
+    {
+      "id": "opencode/claude-sonnet-5",
+      "host": "opencode",
+      "leaf": "claude-sonnet-5",
+      "family": "opencode",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 2.0,
+        "output_usd_per_mtok": 10.0,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.19999999999999998
+      },
+      "agentic_score": 0.481,
+      "w_swe": 0.867,
+      "capability": {
+        "swe_verified": {
+          "acc": 79.6,
+          "cost_per_test": 1.4899,
+          "latency_s": 962.4,
+          "source": "vals.ai"
+        },
+        "terminal_bench": {
+          "acc": 12.12,
+          "date": "2026-06-30",
+          "harness": "Claude Code",
+          "source": "terminal-bench"
+        }
+      },
+      "workflows": {
+        "single_pass": 0.96,
+        "grind": 0.96
+      },
+      "arena_coding_elo": 1540.1,
+      "arena_webdev_elo": 1540.1,
+      "preference": {
+        "arena_agent": {
+          "rank": 47,
+          "score": -0.0014,
+          "source": "arena.ai"
+        },
+        "arena_webdev": {
+          "rank": 76,
+          "rating": 1540.1,
+          "source": "arena.ai",
+          "votes": 16529
+        }
+      }
+    },
+    {
+      "id": "opencode/claude-sonnet-5-5",
+      "host": "opencode",
+      "leaf": "claude-sonnet-5-5",
+      "family": "opencode",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 2.0,
+        "output_usd_per_mtok": 10.0,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.09999999999999999
+      },
+      "agentic_score": 0.766,
+      "w_swe": 1.0,
+      "capability": {
+        "terminal_bench": {
+          "acc": 63.94,
+          "date": "2026-09-28",
+          "harness": "Claude Code",
+          "source": "terminal-bench"
+        }
+      },
+      "workflows": {
+        "single_pass": 0.96,
+        "grind": 0.96
+      },
+      "arena_coding_elo": 1770.9,
+      "arena_webdev_elo": 1770.9,
+      "preference": {
+        "arena_agent": {
+          "rank": 9,
+          "score": 0.1904,
+          "source": "arena.ai"
+        },
+        "arena_webdev": {
+          "rank": 7,
+          "rating": 1770.9,
+          "source": "arena.ai",
+          "votes": 8872
+        }
+      }
+    },
+    {
+      "id": "opencode/claude-sonnet-5-6",
+      "host": "opencode",
+      "leaf": "claude-sonnet-5-6",
+      "family": "opencode",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 2.0,
+        "output_usd_per_mtok": 10.0,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.09999999999999999
+      },
+      "agentic_score": 0.735,
+      "w_swe": 1.0,
+      "capability": {
+        "terminal_bench": {
+          "acc": 69.39,
+          "date": "2026-12-21",
+          "harness": "Claude Code",
+          "source": "terminal-bench"
+        }
+      },
+      "workflows": {
+        "single_pass": 0.96,
+        "grind": 0.96
+      },
+      "preference": {
+        "arena_agent": {
+          "rank": 5,
+          "score": 0.2412,
+          "source": "arena.ai"
+        }
+      }
+    },
+    {
+      "id": "opencode/deepseek-v4-pro",
+      "host": "opencode",
+      "leaf": "deepseek-v4-pro",
+      "family": "opencode",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 1.74,
+        "output_usd_per_mtok": 3.48,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.145
+      },
+      "agentic_score": 0.537,
+      "w_swe": 0.901,
+      "capability": {
+        "scale_seal": {
+          "acc": 27.15,
+          "source": "scale-seal"
+        },
+        "swe_verified": {
+          "acc": 96.4,
+          "cost_per_test": 0.1031,
+          "latency_s": 240.4,
+          "source": "vals.ai"
+        },
+        "terminal_bench": {
+          "acc": 6.67,
+          "date": "2026-08-13",
+          "harness": "Claude Code",
+          "source": "terminal-bench"
+        }
+      },
+      "workflows": {
+        "single_pass": 0.9,
+        "grind": 0.85
+      },
+      "arena_coding_elo": 1581.7,
+      "arena_webdev_elo": 1581.7,
+      "preference": {
+        "arena_webdev": {
+          "rank": 62,
+          "rating": 1581.7,
+          "source": "arena.ai",
+          "votes": 4570
+        }
+      }
+    },
+    {
+      "id": "opencode/deepseek-v4.1-flash",
+      "host": "opencode",
+      "leaf": "deepseek-v4.1-flash",
+      "family": "opencode",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 0.12,
+        "output_usd_per_mtok": 0.48,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.0024
+      },
+      "agentic_score": 0.65,
+      "w_swe": 1.0,
+      "capability": {
+        "terminal_bench": {
+          "acc": 56.97,
+          "date": "2026-12-14",
+          "harness": "Claude Code",
+          "source": "terminal-bench"
+        }
+      },
+      "workflows": {
+        "single_pass": 0.9,
+        "grind": 0.85
+      },
+      "arena_coding_elo": 1700.8,
+      "arena_webdev_elo": 1700.8,
+      "preference": {
+        "arena_agent": {
+          "rank": 30,
+          "score": 0.0541,
+          "source": "arena.ai"
+        },
+        "arena_webdev": {
+          "rank": 20,
+          "rating": 1700.8,
+          "source": "arena.ai",
+          "votes": 5538
+        }
+      }
+    },
+    {
+      "id": "opencode/deepseek-v4.1-flash-fast",
+      "host": "opencode",
+      "leaf": "deepseek-v4.1-flash-fast",
+      "family": "opencode",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 0.6,
+        "output_usd_per_mtok": 2.4,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.012
+      },
+      "agentic_score": 0.65,
+      "w_swe": 1.0,
+      "capability": {
+        "terminal_bench": {
+          "acc": 56.97,
+          "date": "2026-12-14",
+          "harness": "Claude Code",
+          "source": "terminal-bench"
+        }
+      },
+      "workflows": {
+        "single_pass": 0.9,
+        "grind": 0.85
+      },
+      "arena_coding_elo": 1700.8,
+      "arena_webdev_elo": 1700.8,
+      "preference": {
+        "arena_agent": {
+          "rank": 30,
+          "score": 0.0541,
+          "source": "arena.ai"
+        },
+        "arena_webdev": {
+          "rank": 20,
+          "rating": 1700.8,
+          "source": "arena.ai",
+          "votes": 5538
+        }
+      }
+    },
+    {
+      "id": "opencode/deepseek-v4.1-flash-free",
+      "host": "opencode",
+      "leaf": "deepseek-v4.1-flash-free",
+      "family": "opencode",
+      "kind": "chat",
+      "route_candidate": true,
+      "free": true,
+      "paid": false,
+      "gated_reason": null,
+      "economics": {
+        "input_usd_per_mtok": 0.0,
+        "output_usd_per_mtok": 0.0,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.0
+      },
+      "agentic_score": 0.7,
+      "w_swe": 0.7,
+      "capability": {
+        "swe_verified": {
+          "acc": 70.0,
+          "source": "ncz-known-good",
+          "harness": "curated"
+        }
+      },
+      "workflows": {
+        "single_pass": 0.9,
+        "grind": 0.85
+      }
+    },
+    {
+      "id": "opencode/deepseek-v4.1-flash-ultra-fast",
+      "host": "opencode",
+      "leaf": "deepseek-v4.1-flash-ultra-fast",
+      "family": "opencode",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 1.2,
+        "output_usd_per_mtok": 4.8,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.024
+      },
+      "agentic_score": 0.7,
+      "w_swe": 0.7,
+      "capability": {
+        "swe_verified": {
+          "acc": 70.0,
+          "source": "ncz-known-good",
+          "harness": "curated"
+        }
+      },
+      "workflows": {
+        "single_pass": 0.9,
+        "grind": 0.85
+      }
+    },
+    {
+      "id": "opencode/flint-v1.1-free",
+      "host": "opencode",
+      "leaf": "flint-v1.1-free",
+      "family": "opencode",
+      "kind": "chat",
+      "route_candidate": true,
+      "free": true,
+      "paid": false,
+      "gated_reason": null,
+      "economics": {
+        "input_usd_per_mtok": 0.0,
+        "output_usd_per_mtok": 0.0,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.0
+      }
+    },
+    {
+      "id": "opencode/gemini-3.5-flash",
+      "host": "opencode",
+      "leaf": "gemini-3.5-flash",
+      "family": "opencode",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 1.5,
+        "output_usd_per_mtok": 9.0,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.15
+      },
+      "agentic_score": 0.754,
+      "arena_coding_elo": 1499.5,
+      "arena_webdev_elo": 1499.5,
+      "capability": {
+        "swe_verified": {
+          "acc": 78.8,
+          "cost_per_test": 0.9539,
+          "latency_s": 254.1,
+          "source": "vals.ai"
+        }
+      },
+      "preference": {
+        "arena_webdev": {
+          "rank": 91,
+          "rating": 1499.5,
+          "source": "arena.ai",
+          "votes": 9063
+        }
+      },
+      "w_swe": 0.894
+    },
+    {
+      "id": "opencode/gemini-3.5-flash-lite",
+      "host": "opencode",
+      "leaf": "gemini-3.5-flash-lite",
+      "family": "opencode",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 0.3,
+        "output_usd_per_mtok": 2.5,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.03
+      },
+      "agentic_score": 0.697,
+      "arena_coding_elo": 1435.3,
+      "arena_webdev_elo": 1435.3,
+      "capability": {
+        "swe_verified": {
+          "acc": 75.0,
+          "cost_per_test": 0.309,
+          "latency_s": 439.7,
+          "source": "vals.ai"
+        }
+      },
+      "preference": {
+        "arena_webdev": {
+          "rank": 114,
+          "rating": 1435.3,
+          "source": "arena.ai",
+          "votes": 230
+        }
+      },
+      "w_swe": 0.875
+    },
+    {
+      "id": "opencode/gemini-3.6-flash",
+      "host": "opencode",
+      "leaf": "gemini-3.6-flash",
+      "family": "opencode",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 0.75,
+        "output_usd_per_mtok": 3.75,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.075
+      },
+      "agentic_score": 0.778,
+      "arena_coding_elo": 1538.2,
+      "arena_webdev_elo": 1538.2,
+      "capability": {
+        "swe_verified": {
+          "acc": 79.6,
+          "cost_per_test": 1.1946,
+          "latency_s": 788.1,
+          "source": "vals.ai"
+        }
+      },
+      "preference": {
+        "arena_webdev": {
+          "rank": 77,
+          "rating": 1538.2,
+          "source": "arena.ai",
+          "votes": 8401
+        }
+      },
+      "w_swe": 0.898
+    },
+    {
+      "id": "opencode/gemini-3.7-flash",
+      "host": "opencode",
+      "leaf": "gemini-3.7-flash",
+      "family": "opencode",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 0.75,
+        "output_usd_per_mtok": 3.75,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.075
+      },
+      "agentic_score": 0.507,
+      "arena_coding_elo": 1589.5,
+      "arena_webdev_elo": 1589.5,
+      "capability": {
+        "swe_verified": {
+          "acc": 80.8,
+          "cost_per_test": 1.4365,
+          "latency_s": 350.4,
+          "source": "vals.ai"
+        },
+        "terminal_bench": {
+          "acc": 12.42,
+          "date": "2026-08-13",
+          "harness": "mini-SWE-agent",
+          "source": "terminal-bench"
+        }
+      },
+      "preference": {
+        "arena_agent": {
+          "rank": 60,
+          "score": -0.048,
+          "source": "arena.ai"
+        },
+        "arena_webdev": {
+          "rank": 58,
+          "rating": 1589.5,
+          "source": "arena.ai",
+          "votes": 14328
+        }
+      },
+      "w_swe": 0.908
+    },
+    {
+      "id": "opencode/gemini-3.8-flash",
+      "host": "opencode",
+      "leaf": "gemini-3.8-flash",
+      "family": "opencode",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 0.75,
+        "output_usd_per_mtok": 3.75,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.075
+      },
+      "agentic_score": 0.523,
+      "arena_coding_elo": 1585.2,
+      "arena_webdev_elo": 1585.2,
+      "capability": {
+        "scale_seal": {
+          "acc": 48.5,
+          "source": "scale-seal"
+        },
+        "swe_verified": {
+          "acc": 80.0,
+          "cost_per_test": 2.1911,
+          "latency_s": 683.4,
+          "source": "vals.ai"
+        },
+        "terminal_bench": {
+          "acc": 18.18,
+          "date": "2026-09-02",
+          "harness": "mini-SWE-agent",
+          "source": "terminal-bench"
+        }
+      },
+      "preference": {
+        "arena_agent": {
+          "rank": 39,
+          "score": 0.006,
+          "source": "arena.ai"
+        },
+        "arena_webdev": {
+          "rank": 59,
+          "rating": 1585.2,
+          "source": "arena.ai",
+          "votes": 17487
+        }
+      },
+      "w_swe": 0.904
+    },
+    {
+      "id": "opencode/gemini-4-argon",
+      "host": "opencode",
+      "leaf": "gemini-4-argon",
+      "family": "opencode",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 4.0,
+        "output_usd_per_mtok": 20.0,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.19999999999999998
+      },
+      "agentic_score": 0.674,
+      "arena_coding_elo": 1684.1,
+      "arena_webdev_elo": 1684.1,
+      "capability": {
+        "terminal_bench": {
+          "acc": 55.45,
+          "date": "2026-09-30",
+          "harness": "Antigravity CLI",
+          "source": "terminal-bench"
+        }
+      },
+      "preference": {
+        "arena_agent": {
+          "rank": 19,
+          "score": 0.127,
+          "source": "arena.ai"
+        },
+        "arena_webdev": {
+          "rank": 25,
+          "rating": 1684.1,
+          "source": "arena.ai",
+          "votes": 7960
+        }
+      },
+      "w_swe": 0.987
+    },
+    {
+      "id": "opencode/gemini-4-carbon",
+      "host": "opencode",
+      "leaf": "gemini-4-carbon",
+      "family": "opencode",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 4.0,
+        "output_usd_per_mtok": 20.0,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.19999999999999998
+      },
+      "agentic_score": 0.77,
+      "arena_coding_elo": 1758.4,
+      "arena_webdev_elo": 1758.4,
+      "capability": {
+        "terminal_bench": {
+          "acc": 64.55,
+          "date": "2026-10-28",
+          "harness": "Antigravity CLI",
+          "source": "terminal-bench"
+        }
+      },
+      "preference": {
+        "arena_agent": {
+          "rank": 7,
+          "score": 0.2145,
+          "source": "arena.ai"
+        },
+        "arena_webdev": {
+          "rank": 10,
+          "rating": 1758.4,
+          "source": "arena.ai",
+          "votes": 5538
+        }
+      },
+      "w_swe": 1.0
+    },
+    {
+      "id": "opencode/gemini-4-hydrogen",
+      "host": "opencode",
+      "leaf": "gemini-4-hydrogen",
+      "family": "opencode",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 1.5,
+        "output_usd_per_mtok": 7.5,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.075
+      },
+      "agentic_score": 0.707,
+      "arena_coding_elo": 1696.7,
+      "arena_webdev_elo": 1696.7,
+      "capability": {
+        "terminal_bench": {
+          "acc": 56.36,
+          "date": "2026-11-12",
+          "harness": "Antigravity CLI",
+          "source": "terminal-bench"
+        }
+      },
+      "preference": {
+        "arena_agent": {
+          "rank": 12,
+          "score": 0.1651,
+          "source": "arena.ai"
+        },
+        "arena_webdev": {
+          "rank": 21,
+          "rating": 1696.7,
+          "source": "arena.ai",
+          "votes": 4712
+        }
+      },
+      "w_swe": 0.997
+    },
+    {
+      "id": "opencode/gemini-4-neon",
+      "host": "opencode",
+      "leaf": "gemini-4-neon",
+      "family": "opencode",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 3.0,
+        "output_usd_per_mtok": 15.0,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.15
+      },
+      "agentic_score": 0.748,
+      "arena_coding_elo": 1761.7,
+      "arena_webdev_elo": 1761.7,
+      "capability": {
+        "terminal_bench": {
+          "acc": 61.21,
+          "date": "2026-11-18",
+          "harness": "Antigravity CLI",
+          "source": "terminal-bench"
+        }
+      },
+      "preference": {
+        "arena_agent": {
+          "rank": 6,
+          "score": 0.2363,
+          "source": "arena.ai"
+        },
+        "arena_webdev": {
+          "rank": 9,
+          "rating": 1761.7,
+          "source": "arena.ai",
+          "votes": 5166
+        }
+      },
+      "w_swe": 1.0
+    },
+    {
+      "id": "opencode/gemini-helium",
+      "host": "opencode",
+      "leaf": "gemini-helium",
+      "family": "opencode",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 1.5,
+        "output_usd_per_mtok": 7.5,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.075
+      },
+      "agentic_score": 0.744,
+      "arena_coding_elo": 1755.9,
+      "arena_webdev_elo": 1755.9,
+      "capability": {
+        "terminal_bench": {
+          "acc": 60.61,
+          "date": "2026-12-18",
+          "harness": "Antigravity CLI",
+          "source": "terminal-bench"
+        }
+      },
+      "preference": {
+        "arena_agent": {
+          "rank": 11,
+          "score": 0.1834,
+          "source": "arena.ai"
+        },
+        "arena_webdev": {
+          "rank": 11,
+          "rating": 1755.9,
+          "source": "arena.ai",
+          "votes": 3114
+        }
+      },
+      "w_swe": 1.0
+    },
+    {
+      "id": "opencode/glm-5.3",
+      "host": "opencode",
+      "leaf": "glm-5.3",
+      "family": "opencode",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 0.56,
+        "output_usd_per_mtok": 1.76,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.10400000000000001
+      },
+      "agentic_score": 0.662,
+      "w_swe": 0.933,
+      "capability": {
+        "swe_verified": {
+          "acc": 95.4,
+          "cost_per_test": 0.3383,
+          "latency_s": 840.8,
+          "source": "vals.ai"
+        },
+        "terminal_bench": {
+          "acc": 41.21,
+          "date": "2026-08-14",
+          "harness": "Claude Code",
+          "source": "terminal-bench"
+        }
+      },
+      "workflows": {
+        "single_pass": 0.86,
+        "grind": 0.78
+      },
+      "arena_coding_elo": 1620.0,
+      "arena_webdev_elo": 1620.0,
+      "preference": {
+        "arena_agent": {
+          "rank": 43,
+          "score": 0.002,
+          "source": "arena.ai"
+        },
+        "arena_webdev": {
+          "rank": 46,
+          "rating": 1620.0,
+          "source": "arena.ai",
+          "votes": 16099
+        }
+      }
+    },
+    {
+      "id": "opencode/glm-5.3-fast",
+      "host": "opencode",
+      "leaf": "glm-5.3-fast",
+      "family": "opencode",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 2.8,
+        "output_usd_per_mtok": 8.8,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.52
+      },
+      "agentic_score": 0.662,
+      "w_swe": 0.933,
+      "capability": {
+        "swe_verified": {
+          "acc": 95.4,
+          "cost_per_test": 0.3383,
+          "latency_s": 840.8,
+          "source": "vals.ai"
+        },
+        "terminal_bench": {
+          "acc": 41.21,
+          "date": "2026-08-14",
+          "harness": "Claude Code",
+          "source": "terminal-bench"
+        }
+      },
+      "workflows": {
+        "single_pass": 0.86,
+        "grind": 0.78
+      },
+      "arena_coding_elo": 1620.0,
+      "arena_webdev_elo": 1620.0,
+      "preference": {
+        "arena_agent": {
+          "rank": 43,
+          "score": 0.002,
+          "source": "arena.ai"
+        },
+        "arena_webdev": {
+          "rank": 46,
+          "rating": 1620.0,
+          "source": "arena.ai",
+          "votes": 16099
+        }
+      }
+    },
+    {
+      "id": "opencode/glm-5.3-flash",
+      "host": "opencode",
+      "leaf": "glm-5.3-flash",
+      "family": "opencode",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 0.15,
+        "output_usd_per_mtok": 0.5,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.03
+      },
+      "agentic_score": 0.633,
+      "w_swe": 0.927,
+      "capability": {
+        "swe_verified": {
+          "acc": 92.0,
+          "cost_per_test": 0.018,
+          "latency_s": 3817.4,
+          "source": "vals.ai"
+        },
+        "terminal_bench": {
+          "acc": 36.97,
+          "date": "2026-08-26",
+          "harness": "Claude Code",
+          "source": "terminal-bench"
+        }
+      },
+      "workflows": {
+        "single_pass": 0.86,
+        "grind": 0.78
+      },
+      "arena_coding_elo": 1612.3,
+      "arena_webdev_elo": 1612.3,
+      "preference": {
+        "arena_agent": {
+          "rank": 56,
+          "score": -0.0317,
+          "source": "arena.ai"
+        },
+        "arena_webdev": {
+          "rank": 52,
+          "rating": 1612.3,
+          "source": "arena.ai",
+          "votes": 27635
+        }
+      }
+    },
+    {
+      "id": "opencode/hy4",
+      "host": "opencode",
+      "leaf": "hy4",
+      "family": "opencode",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 0.834,
+        "output_usd_per_mtok": 2.501,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.041999999999999996
+      },
+      "agentic_score": 0.502,
+      "arena_coding_elo": 1651.9,
+      "arena_webdev_elo": 1651.9,
+      "capability": {
+        "terminal_bench": {
+          "acc": 37.88,
+          "date": "2026-11-04",
+          "harness": "Claude Code",
+          "source": "terminal-bench"
+        }
+      },
+      "preference": {
+        "arena_agent": {
+          "rank": 33,
+          "score": 0.0465,
+          "source": "arena.ai"
+        },
+        "arena_webdev": {
+          "rank": 36,
+          "rating": 1651.9,
+          "source": "arena.ai",
+          "votes": 6232
+        }
+      },
+      "w_swe": 0.96
+    },
+    {
+      "id": "opencode/hy4-flash-free",
+      "host": "opencode",
+      "leaf": "hy4-flash-free",
+      "family": "opencode",
+      "kind": "chat",
+      "route_candidate": true,
+      "free": true,
+      "paid": false,
+      "gated_reason": null,
+      "economics": {
+        "input_usd_per_mtok": 0.0,
+        "output_usd_per_mtok": 0.0,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.0
+      }
+    },
+    {
+      "id": "opencode/iceman-free",
+      "host": "opencode",
+      "leaf": "iceman-free",
+      "family": "opencode",
+      "kind": "chat",
+      "route_candidate": true,
+      "free": true,
+      "paid": false,
+      "gated_reason": null,
+      "economics": {
+        "input_usd_per_mtok": 0.0,
+        "output_usd_per_mtok": 0.0,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.0
+      }
+    },
+    {
+      "id": "opencode/kimi-k3",
+      "host": "opencode",
+      "leaf": "kimi-k3",
+      "family": "opencode",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 3.0,
+        "output_usd_per_mtok": 15.0,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.3
+      },
+      "agentic_score": 0.611,
+      "w_swe": 0.966,
+      "capability": {
+        "swe_verified": {
+          "acc": 93.4,
+          "cost_per_test": 0.76,
+          "latency_s": 619.5,
+          "source": "vals.ai"
+        },
+        "terminal_bench": {
+          "acc": 23.03,
+          "date": "2026-07-16",
+          "harness": "Claude Code",
+          "source": "terminal-bench"
+        }
+      },
+      "workflows": {
+        "single_pass": 0.8,
+        "grind": 0.52
+      },
+      "arena_coding_elo": 1659.4,
+      "arena_webdev_elo": 1659.4,
+      "preference": {
+        "arena_agent": {
+          "rank": 46,
+          "score": -0.0001,
+          "source": "arena.ai"
+        },
+        "arena_webdev": {
+          "rank": 31,
+          "rating": 1659.4,
+          "source": "arena.ai",
+          "votes": 25287
+        }
+      }
+    },
+    {
+      "id": "opencode/kimi-k3.1-pro",
+      "host": "opencode",
+      "leaf": "kimi-k3.1-pro",
+      "family": "opencode",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 2.0,
+        "output_usd_per_mtok": 10.0,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.19999999999999998
+      },
+      "agentic_score": 0.662,
+      "w_swe": 0.985,
+      "capability": {
+        "terminal_bench": {
+          "acc": 59.7,
+          "date": "2026-10-24",
+          "harness": "Claude Code",
+          "source": "terminal-bench"
+        }
+      },
+      "workflows": {
+        "single_pass": 0.8,
+        "grind": 0.52
+      },
+      "arena_coding_elo": 1681.6,
+      "arena_webdev_elo": 1681.6,
+      "preference": {
+        "arena_agent": {
+          "rank": 29,
+          "score": 0.0562,
+          "source": "arena.ai"
+        },
+        "arena_webdev": {
+          "rank": 26,
+          "rating": 1681.6,
+          "source": "arena.ai",
+          "votes": 8149
+        }
+      }
+    },
+    {
+      "id": "opencode/kimi-k3.1-pro-fast",
+      "host": "opencode",
+      "leaf": "kimi-k3.1-pro-fast",
+      "family": "opencode",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 4.0,
+        "output_usd_per_mtok": 20.0,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.39999999999999997
+      },
+      "agentic_score": 0.662,
+      "w_swe": 0.985,
+      "capability": {
+        "terminal_bench": {
+          "acc": 59.7,
+          "date": "2026-10-24",
+          "harness": "Claude Code",
+          "source": "terminal-bench"
+        }
+      },
+      "workflows": {
+        "single_pass": 0.8,
+        "grind": 0.52
+      },
+      "arena_coding_elo": 1681.6,
+      "arena_webdev_elo": 1681.6,
+      "preference": {
+        "arena_agent": {
+          "rank": 29,
+          "score": 0.0562,
+          "source": "arena.ai"
+        },
+        "arena_webdev": {
+          "rank": 26,
+          "rating": 1681.6,
+          "source": "arena.ai",
+          "votes": 8149
+        }
+      }
+    },
+    {
+      "id": "opencode/mimo-v2.6-flash-free",
+      "host": "opencode",
+      "leaf": "mimo-v2.6-flash-free",
+      "family": "opencode",
+      "kind": "chat",
+      "route_candidate": true,
+      "free": true,
+      "paid": false,
+      "gated_reason": null,
+      "economics": {
+        "input_usd_per_mtok": 0.0,
+        "output_usd_per_mtok": 0.0,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.0
+      }
+    },
+    {
+      "id": "opencode/minimax-m2.5",
+      "host": "opencode",
+      "leaf": "minimax-m2.5",
+      "family": "opencode",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 0.3,
+        "output_usd_per_mtok": 1.2,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.06
+      },
+      "agentic_score": 0.471,
+      "w_swe": 0.739,
+      "capability": {
+        "scale_seal": {
+          "acc": 19.52,
+          "source": "scale-seal"
+        },
+        "swe_verified": {
+          "acc": 74.2,
+          "cost_per_test": 0.4569,
+          "latency_s": 402.9,
+          "source": "vals.ai"
+        }
+      },
+      "workflows": {
+        "single_pass": 0.74,
+        "grind": 0.58
+      },
+      "arena_coding_elo": 1386.2,
+      "arena_webdev_elo": 1386.2,
+      "preference": {
+        "arena_webdev": {
+          "rank": 132,
+          "rating": 1386.2,
+          "source": "arena.ai",
+          "votes": 7540
+        }
+      }
+    },
+    {
+      "id": "opencode/minimax-m2.7",
+      "host": "opencode",
+      "leaf": "minimax-m2.7",
+      "family": "opencode",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 0.3,
+        "output_usd_per_mtok": 1.2,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.06
+      },
+      "agentic_score": 0.671,
+      "w_swe": 0.869,
+      "capability": {
+        "swe_verified": {
+          "acc": 73.8,
+          "cost_per_test": 0.4661,
+          "latency_s": 885.7,
+          "source": "vals.ai"
+        }
+      },
+      "workflows": {
+        "single_pass": 0.74,
+        "grind": 0.58
+      },
+      "arena_coding_elo": 1398.3,
+      "arena_webdev_elo": 1398.3,
+      "preference": {
+        "arena_webdev": {
+          "rank": 126,
+          "rating": 1398.3,
+          "source": "arena.ai",
+          "votes": 15586
+        }
+      }
+    },
+    {
+      "id": "opencode/minimax-m3",
+      "host": "opencode",
+      "leaf": "minimax-m3",
+      "family": "opencode",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 0.3,
+        "output_usd_per_mtok": 1.2,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.06
+      },
+      "agentic_score": 0.428,
+      "w_swe": 0.82,
+      "capability": {
+        "swe_verified": {
+          "acc": 75.0,
+          "cost_per_test": 0.4164,
+          "latency_s": 726.0,
+          "source": "vals.ai"
+        },
+        "terminal_bench": {
+          "acc": 7.58,
+          "date": "2026-06-01",
+          "harness": "mini-swe-agent",
+          "source": "terminal-bench"
+        }
+      },
+      "workflows": {
+        "single_pass": 0.8,
+        "grind": 0.64
+      },
+      "arena_coding_elo": 1484.2,
+      "arena_webdev_elo": 1484.2,
+      "preference": {
+        "arena_agent": {
+          "rank": 74,
+          "score": -0.1473,
+          "source": "arena.ai"
+        },
+        "arena_webdev": {
+          "rank": 96,
+          "rating": 1484.2,
+          "source": "arena.ai",
+          "votes": 20736
+        }
+      }
+    },
+    {
+      "id": "opencode/minimax-m3.1-flash",
+      "host": "opencode",
+      "leaf": "minimax-m3.1-flash",
+      "family": "opencode",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 0.15,
+        "output_usd_per_mtok": 0.6,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.015
+      },
+      "agentic_score": 0.573,
+      "w_swe": 0.901,
+      "capability": {
+        "swe_verified": {
+          "acc": 61.0,
+          "source": "ncz-known-good",
+          "harness": "curated"
+        }
+      },
+      "workflows": {
+        "single_pass": 0.8,
+        "grind": 0.64
+      },
+      "arena_coding_elo": 1581.6,
+      "arena_webdev_elo": 1581.6,
+      "preference": {
+        "arena_agent": {
+          "rank": 63,
+          "score": -0.0546,
+          "source": "arena.ai"
+        },
+        "arena_webdev": {
+          "rank": 63,
+          "rating": 1581.6,
+          "source": "arena.ai",
+          "votes": 8233
+        }
+      }
+    },
+    {
+      "id": "opencode/mistral-large-4",
+      "host": "opencode",
+      "leaf": "mistral-large-4",
+      "family": "opencode",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 0.6799999999999999,
+        "output_usd_per_mtok": 2.09,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.07
+      },
+      "agentic_score": 0.376,
+      "w_swe": 0.893,
+      "capability": {
+        "terminal_bench": {
+          "acc": 27.58,
+          "date": "2026-10-06",
+          "harness": "Claude Code",
+          "source": "terminal-bench"
+        }
+      },
+      "workflows": {
+        "single_pass": 0.66,
+        "grind": 0.48
+      },
+      "arena_coding_elo": 1571.5,
+      "arena_webdev_elo": 1571.5,
+      "preference": {
+        "arena_agent": {
+          "rank": 65,
+          "score": -0.0745,
+          "source": "arena.ai"
+        },
+        "arena_webdev": {
+          "rank": 67,
+          "rating": 1571.5,
+          "source": "arena.ai",
+          "votes": 5011
+        }
+      }
+    },
+    {
+      "id": "opencode/nemotron-3.5-lightning-free",
+      "host": "opencode",
+      "leaf": "nemotron-3.5-lightning-free",
+      "family": "opencode",
+      "kind": "chat",
+      "route_candidate": true,
+      "free": true,
+      "paid": false,
+      "gated_reason": null,
+      "economics": {
+        "input_usd_per_mtok": 0.0,
+        "output_usd_per_mtok": 0.0,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.0
+      },
+      "agentic_score": 0.58,
+      "w_swe": 0.58,
+      "capability": {
+        "swe_verified": {
+          "acc": 58.0,
+          "source": "ncz-known-good",
+          "harness": "curated"
+        }
+      },
+      "workflows": {
+        "single_pass": 0.74,
+        "grind": 0.56
+      }
+    },
+    {
+      "id": "opencode/nemotron-3.5-super-vl",
+      "host": "opencode",
+      "leaf": "nemotron-3.5-super-vl",
+      "family": "opencode",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 0.15,
+        "output_usd_per_mtok": 0.5,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.02
+      },
+      "agentic_score": 0.3,
+      "w_swe": 0.65,
+      "capability": {
+        "terminal_bench": {
+          "acc": 30.0,
+          "date": "2026-10-15",
+          "harness": "mini-swe-agent",
+          "source": "terminal-bench"
+        }
+      },
+      "workflows": {
+        "single_pass": 0.74,
+        "grind": 0.56
+      }
+    },
+    {
+      "id": "opencode/nemotron-3.5-super-vl-free",
+      "host": "opencode",
+      "leaf": "nemotron-3.5-super-vl-free",
+      "family": "opencode",
+      "kind": "chat",
+      "route_candidate": true,
+      "free": true,
+      "paid": false,
+      "gated_reason": null,
+      "economics": {
+        "input_usd_per_mtok": 0.0,
+        "output_usd_per_mtok": 0.0,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.0
+      },
+      "agentic_score": 0.58,
+      "w_swe": 0.58,
+      "capability": {
+        "swe_verified": {
+          "acc": 58.0,
+          "source": "ncz-known-good",
+          "harness": "curated"
+        }
+      },
+      "workflows": {
+        "single_pass": 0.74,
+        "grind": 0.56
+      }
+    },
+    {
+      "id": "opencode/qwen3.5-plus",
+      "host": "opencode",
+      "leaf": "qwen3.5-plus",
+      "family": "opencode",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 0.19999999999999998,
+        "output_usd_per_mtok": 1.2,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.02
+      },
+      "agentic_score": 0.712,
+      "w_swe": 0.856,
+      "capability": {
+        "swe_verified": {
+          "acc": 71.2,
+          "cost_per_test": 0.9636,
+          "latency_s": 496.2,
+          "source": "vals.ai"
+        }
+      },
+      "workflows": {
+        "single_pass": 0.88,
+        "grind": 0.8
+      }
+    },
+    {
+      "id": "opencode/qwen3.6-plus",
+      "host": "opencode",
+      "leaf": "qwen3.6-plus",
+      "family": "opencode",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 0.5,
+        "output_usd_per_mtok": 3.0,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.049999999999999996
+      },
+      "agentic_score": 0.698,
+      "w_swe": 0.867,
+      "capability": {
+        "swe_verified": {
+          "acc": 73.4,
+          "cost_per_test": 0.8692,
+          "latency_s": 424.2,
+          "source": "vals.ai"
+        }
+      },
+      "workflows": {
+        "single_pass": 0.78,
+        "grind": 0.66
+      },
+      "arena_coding_elo": 1462.4,
+      "arena_webdev_elo": 1462.4,
+      "preference": {
+        "arena_webdev": {
+          "rank": 102,
+          "rating": 1462.4,
+          "source": "arena.ai",
+          "votes": 18130
+        }
+      }
+    },
+    {
+      "id": "opencode/qwen3.8-flash",
+      "host": "opencode",
+      "leaf": "qwen3.8-flash",
+      "family": "opencode",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 0.15,
+        "output_usd_per_mtok": 0.47,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.016
+      },
+      "agentic_score": 0.6,
+      "w_swe": 0.6,
+      "capability": {
+        "swe_verified": {
+          "acc": 60.0,
+          "source": "ncz-known-good",
+          "harness": "curated"
+        }
+      },
+      "workflows": {
+        "single_pass": 0.78,
+        "grind": 0.66
+      }
+    },
+    {
+      "id": "opencode/qwen3.8-max",
+      "host": "opencode",
+      "leaf": "qwen3.8-max",
+      "family": "opencode",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 2.0,
+        "output_usd_per_mtok": 6.0,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.25
+      },
+      "agentic_score": 0.604,
+      "w_swe": 0.976,
+      "capability": {
+        "swe_verified": {
+          "acc": 85.6,
+          "cost_per_test": 1.1284,
+          "latency_s": 2502.1,
+          "source": "vals.ai"
+        },
+        "terminal_bench": {
+          "acc": 26.97,
+          "date": "2026-09-02",
+          "harness": "Claude Code",
+          "source": "terminal-bench"
+        }
+      },
+      "workflows": {
+        "single_pass": 0.78,
+        "grind": 0.66
+      },
+      "arena_coding_elo": 1670.7,
+      "arena_webdev_elo": 1670.7,
+      "preference": {
+        "arena_agent": {
+          "rank": 45,
+          "score": 0.0001,
+          "source": "arena.ai"
+        },
+        "arena_webdev": {
+          "rank": 29,
+          "rating": 1670.7,
+          "source": "arena.ai",
+          "votes": 3334
+        }
+      }
+    },
+    {
+      "id": "opencode/qwen3.8-omni-flash",
+      "host": "opencode",
+      "leaf": "qwen3.8-omni-flash",
+      "family": "opencode",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 0.113,
+        "output_usd_per_mtok": 0.382,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.014
+      },
+      "agentic_score": 0.6,
+      "w_swe": 0.6,
+      "capability": {
+        "swe_verified": {
+          "acc": 60.0,
+          "source": "ncz-known-good",
+          "harness": "curated"
+        }
+      },
+      "workflows": {
+        "single_pass": 0.78,
+        "grind": 0.66
+      }
+    },
+    {
+      "id": "opencode_go/beam-contributor",
+      "host": "opencode_go",
+      "leaf": "beam-contributor",
+      "family": "opencode_go",
+      "kind": "chat",
+      "route_candidate": true,
+      "free": true,
+      "paid": false,
+      "gated_reason": null,
+      "economics": {
+        "input_usd_per_mtok": 0.0,
+        "output_usd_per_mtok": 0.0,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.0
+      }
+    },
+    {
       "id": "opencode_go/claude-haiku-5-5",
       "host": "opencode_go",
       "leaf": "claude-haiku-5-5",
@@ -114236,7 +116653,7 @@
       "paid": true,
       "gated_reason": "paid (non-zero public price)",
       "economics": {
-        "input_usd_per_mtok": 0.1,
+        "input_usd_per_mtok": 0.09999999999999999,
         "output_usd_per_mtok": 0.5,
         "source": "litellm",
         "cache_read_usd_per_mtok": 0.01
@@ -114369,6 +116786,52 @@
       }
     },
     {
+      "id": "opencode_go/deepseek-v4.1-flash-fast",
+      "host": "opencode_go",
+      "leaf": "deepseek-v4.1-flash-fast",
+      "family": "opencode_go",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 0.6,
+        "output_usd_per_mtok": 2.4,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.012
+      },
+      "agentic_score": 0.65,
+      "w_swe": 1.0,
+      "capability": {
+        "terminal_bench": {
+          "acc": 56.97,
+          "date": "2026-12-14",
+          "harness": "Claude Code",
+          "source": "terminal-bench"
+        }
+      },
+      "workflows": {
+        "single_pass": 0.9,
+        "grind": 0.85
+      },
+      "arena_coding_elo": 1700.8,
+      "arena_webdev_elo": 1700.8,
+      "preference": {
+        "arena_agent": {
+          "rank": 30,
+          "score": 0.0541,
+          "source": "arena.ai"
+        },
+        "arena_webdev": {
+          "rank": 20,
+          "rating": 1700.8,
+          "source": "arena.ai",
+          "votes": 5538
+        }
+      }
+    },
+    {
       "id": "opencode_go/gemini-4-argon",
       "host": "opencode_go",
       "leaf": "gemini-4-argon",
@@ -114425,6 +116888,58 @@
         "output_usd_per_mtok": 4.4,
         "source": "litellm",
         "cache_read_usd_per_mtok": 0.26
+      },
+      "agentic_score": 0.662,
+      "w_swe": 0.933,
+      "capability": {
+        "swe_verified": {
+          "acc": 95.4,
+          "cost_per_test": 0.3383,
+          "latency_s": 840.8,
+          "source": "vals.ai"
+        },
+        "terminal_bench": {
+          "acc": 41.21,
+          "date": "2026-08-14",
+          "harness": "Claude Code",
+          "source": "terminal-bench"
+        }
+      },
+      "workflows": {
+        "single_pass": 0.86,
+        "grind": 0.78
+      },
+      "arena_coding_elo": 1620.0,
+      "arena_webdev_elo": 1620.0,
+      "preference": {
+        "arena_agent": {
+          "rank": 43,
+          "score": 0.002,
+          "source": "arena.ai"
+        },
+        "arena_webdev": {
+          "rank": 46,
+          "rating": 1620.0,
+          "source": "arena.ai",
+          "votes": 16099
+        }
+      }
+    },
+    {
+      "id": "opencode_go/glm-5.3-fast",
+      "host": "opencode_go",
+      "leaf": "glm-5.3-fast",
+      "family": "opencode_go",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 2.8,
+        "output_usd_per_mtok": 8.8,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.52
       },
       "agentic_score": 0.662,
       "w_swe": 0.933,
@@ -114645,6 +117160,23 @@
       "w_swe": 0.898
     },
     {
+      "id": "opencode_go/iceman-contributor-free",
+      "host": "opencode_go",
+      "leaf": "iceman-contributor-free",
+      "family": "opencode_go",
+      "kind": "chat",
+      "route_candidate": true,
+      "free": true,
+      "paid": false,
+      "gated_reason": null,
+      "economics": {
+        "input_usd_per_mtok": 0.0,
+        "output_usd_per_mtok": 0.0,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.0
+      }
+    },
+    {
       "id": "opencode_go/kimi-k3",
       "host": "opencode_go",
       "leaf": "kimi-k3",
@@ -114739,6 +117271,97 @@
           "rating": 1681.6,
           "source": "arena.ai",
           "votes": 8149
+        }
+      }
+    },
+    {
+      "id": "opencode_go/kimi-k3.1-pro-fast",
+      "host": "opencode_go",
+      "leaf": "kimi-k3.1-pro-fast",
+      "family": "opencode_go",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 4.0,
+        "output_usd_per_mtok": 20.0,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.39999999999999997
+      },
+      "agentic_score": 0.662,
+      "w_swe": 0.985,
+      "capability": {
+        "terminal_bench": {
+          "acc": 59.7,
+          "date": "2026-10-24",
+          "harness": "Claude Code",
+          "source": "terminal-bench"
+        }
+      },
+      "workflows": {
+        "single_pass": 0.8,
+        "grind": 0.52
+      },
+      "arena_coding_elo": 1681.6,
+      "arena_webdev_elo": 1681.6,
+      "preference": {
+        "arena_agent": {
+          "rank": 29,
+          "score": 0.0562,
+          "source": "arena.ai"
+        },
+        "arena_webdev": {
+          "rank": 26,
+          "rating": 1681.6,
+          "source": "arena.ai",
+          "votes": 8149
+        }
+      }
+    },
+    {
+      "id": "opencode_go/kimi-k3.2-flash",
+      "host": "opencode_go",
+      "leaf": "kimi-k3.2-flash",
+      "family": "opencode_go",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 0.3,
+        "output_usd_per_mtok": 1.2,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.006
+      },
+      "agentic_score": 0.906,
+      "w_swe": 1.0,
+      "capability": {
+        "swe_verified": {
+          "acc": 60.0,
+          "source": "ncz-known-good",
+          "harness": "curated"
+        }
+      },
+      "workflows": {
+        "single_pass": 0.8,
+        "grind": 0.52
+      },
+      "arena_coding_elo": 1779.8,
+      "arena_webdev_elo": 1779.8,
+      "preference": {
+        "arena_agent": {
+          "rank": 21,
+          "score": 0.121,
+          "source": "arena.ai"
+        },
+        "arena_webdev": {
+          "rank": 5,
+          "rating": 1779.8,
+          "source": "arena.ai",
+          "votes": 1421
         }
       }
     },
@@ -114996,8 +117619,8 @@
       "paid": true,
       "gated_reason": "paid (non-zero public price)",
       "economics": {
-        "input_usd_per_mtok": 0.4,
-        "output_usd_per_mtok": 1.6,
+        "input_usd_per_mtok": 0.39999999999999997,
+        "output_usd_per_mtok": 1.5999999999999999,
         "source": "litellm",
         "cache_read_usd_per_mtok": 0.04
       },
@@ -132381,53 +135004,6 @@
       }
     },
     {
-      "id": "thinkingmachines/inkling-small",
-      "host": "thinkingmachines",
-      "leaf": "inkling-small",
-      "family": "thinkingmachines",
-      "kind": "chat",
-      "route_candidate": false,
-      "free": false,
-      "paid": true,
-      "gated_reason": "paid (non-zero public price)",
-      "economics": {
-        "input_usd_per_mtok": 0.44999999999999996,
-        "output_usd_per_mtok": 1.2,
-        "source": "openrouter"
-      },
-      "agentic_score": 0.691,
-      "arena_coding_elo": 1407.4,
-      "arena_webdev_elo": 1407.4,
-      "capability": {
-        "swe_verified": {
-          "acc": 82.2,
-          "cost_per_test": 0.1341,
-          "latency_s": 245.0,
-          "source": "vals.ai"
-        },
-        "terminal_bench": {
-          "acc": 91.0,
-          "date": "2026-07-30",
-          "harness": "mini-swe-agent",
-          "source": "terminal-bench"
-        }
-      },
-      "preference": {
-        "arena_agent": {
-          "rank": 81,
-          "score": -0.3108,
-          "source": "arena.ai"
-        },
-        "arena_webdev": {
-          "rank": 121,
-          "rating": 1407.4,
-          "source": "arena.ai",
-          "votes": 5161
-        }
-      },
-      "w_swe": 0.933
-    },
-    {
       "id": "thinkingmachines/inkling-small:batch",
       "host": "thinkingmachines",
       "leaf": "inkling-small:batch",
@@ -148646,8 +151222,8 @@
       "paid": true,
       "gated_reason": "paid (non-zero public price)",
       "economics": {
-        "input_usd_per_mtok": 0.07740000000000001,
-        "output_usd_per_mtok": 1.554,
+        "input_usd_per_mtok": 0.44999999999999996,
+        "output_usd_per_mtok": 2.0,
         "source": "openrouter"
       },
       "agentic_score": 0.662,
@@ -150348,8 +152924,8 @@
       "paid": true,
       "gated_reason": "paid (non-zero public price)",
       "economics": {
-        "input_usd_per_mtok": 0.02,
-        "output_usd_per_mtok": 0.09999999999999999,
+        "input_usd_per_mtok": 0.013000000000000001,
+        "output_usd_per_mtok": 0.21,
         "source": "openrouter"
       },
       "agentic_score": 0.68,
@@ -150618,8 +153194,8 @@
       "paid": true,
       "gated_reason": "paid (non-zero public price)",
       "economics": {
-        "input_usd_per_mtok": 1.85,
-        "output_usd_per_mtok": 9.5,
+        "input_usd_per_mtok": 2.3,
+        "output_usd_per_mtok": 12.0,
         "source": "openrouter"
       },
       "agentic_score": 0.6,
