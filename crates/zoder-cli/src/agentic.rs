@@ -21043,12 +21043,8 @@ mod review_diff_soundness_tests {
         assert_eq!(v["files"][0]["bytes"], 1234);
     }
 
-    /// REGRESSION: a working tree whose ONLY work is brand-new, not-yet-added
-    /// files must produce a NON-empty working-tree diff. The old `build_diff`
-    /// relied on `git diff HEAD`, which only sees tracked paths and would
-    /// return an empty diff here. The fix enumerates untracked-not-ignored
-    /// REGRESSION (a): when only brand-new untracked files exist, the diff must
-    /// still be non-empty — `git diff HEAD` alone would miss them.
+    /// When only brand-new, untracked files exist, the working-tree diff must
+    /// remain non-empty even though `git diff HEAD` cannot see them.
     #[test]
     fn build_diff_includes_new_untracked_files_in_working_tree() {
         let (_dir, repo) = init_temp_repo_with_one_committed_file();
