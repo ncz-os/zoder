@@ -1659,26 +1659,10 @@ unbound, or missing imports:\n{context}"
     // `completion.chunks` is the final plan after a possible fallback re-plan;
     // `plan.chunks` would under-report what the reviewer actually saw.
     let chunks = completion.chunks;
-    // The per-REVIEWER view for the loop record: one entry for this review's
-    // reviewer (the loop dispatches one reviewer per review; the shape stays
-    // a list so the record keeps its contract when the loop ever fans out to
-    // a panel). `model` is the model that served the review; `verdict` is the
-    // aggregated verdict; `complete` = every chunk returned a STRUCTURED
-    // verdict on its FIRST attempt AND was served by the model that was
-    // REQUESTED for it (a mid-review fallback to a different model is
-    // incomplete, never complete). `complete_review_chunks` already bails on
-    // any chunk served by a different model, so a mixed-model review can
-    // never reach this code as `Ok` — the check is the record's own
-    // self-contained evidence, not a trust in the bail.
-    // On every Ok return path both model identities are `Some` (a successful
-    // call completed at least one chunk, which pinned them; an empty plan is
-    // rejected before dispatch). The `unwrap_or_default` below is therefore
-    // unreachable — it only keeps the borrow checker happy without a second
-    // error path for a state that cannot occur.
-    let chunk_complete = !reviewer_report.chunks.is_empty()
-        && reviewer_report.chunks.iter().all(|c| {
-            c.structured && same_model_or_dated_snapshot(&c.requested_model, &c.served_model)
-        });
+    // Dispatch verifies each requested/served pair, including configured
+    // aliases. The report additionally requires every chunk to match the
+    // pinned identities and carry a first-attempt structured verdict.
+    let chunk_complete = reviewer_chunk_report_complete(&reviewer_report);
     let reviewer_verdicts = vec![json!({
         "model": reviewer_report.served_model.clone().unwrap_or_default(),
         "verdict": review.verdict,
@@ -3192,6 +3176,8 @@ async fn dispatch_reviewer_for_model(
     // The body model is a literal served model, unlike a proxy deployment
     // hash in x-litellm-model-id. Reject a reported substitution even when
     // both providers are free: an exact reviewer pin is an identity promise.
+    // A provider that reports no response model is tolerated, as before:
+    // there is nothing to compare, and not every server echoes one.
     if let Some(served) = res.telemetry.response_model.as_deref() {
         if !reviewer_provenance_matches(provider_cfg, model, served) {
             let mismatch =
@@ -3361,6 +3347,9 @@ fn reviewer_provenance_matches(
 /// `-YYYY-MM-DD` suffix. A loose prefix match is NOT accepted —
 /// `gpt-5.1-mini` never satisfies `gpt-5.1`.
 fn same_model_or_dated_snapshot(requested: &str, served: &str) -> bool {
+    if requested.trim().is_empty() || served.trim().is_empty() {
+        return false;
+    }
     if requested == served {
         return true;
     }
@@ -3528,6 +3517,13 @@ mod reviewer_policy_tests {
 
     /// The pure dated-snapshot rule, pinned directly: exact match, one
     /// `-YYYY-MM-DD` suffix, and nothing else.
+    #[test]
+    fn reviewer_identity_must_not_be_empty() {
+        assert!(!same_model_or_dated_snapshot("", ""));
+        assert!(!same_model_or_dated_snapshot("reviewer", ""));
+        assert!(same_model_or_dated_snapshot("reviewer", "reviewer"));
+    }
+
     #[test]
     fn same_model_or_dated_snapshot_is_exact() {
         assert!(same_model_or_dated_snapshot("gpt-5.1", "gpt-5.1"));
@@ -4966,9 +4962,10 @@ fn build_diff_with_exclusions(
     base: Option<&str>,
     patterns: &[String],
 ) -> anyhow::Result<(String, String)> {
-    let dirty = run_git(cwd, &["status", "--porcelain"])
-        .map(|s| !s.trim().is_empty())
-        .unwrap_or(false);
+    // Only `Auto` needs to know whether the tree is dirty; a failed status
+    // there is an error, never a silent choice of scope.
+    let dirty = matches!(scope, ReviewScope::Auto)
+        && !run_git(cwd, &["status", "--porcelain"])?.trim().is_empty();
     let effective = match scope {
         ReviewScope::Auto => {
             if dirty {
@@ -4981,14 +4978,20 @@ fn build_diff_with_exclusions(
     };
     match effective {
         ReviewScope::WorkingTree => {
-            let mut d =
-                run_git_diff_with_exclusions(cwd, &["diff", "HEAD"], patterns).unwrap_or_default();
+            // A repository with no commit yet has no HEAD to diff against.
+            // `symbolic-ref` succeeds there, so a broken repository still
+            // fails on the `diff HEAD` below instead of taking the fallback.
+            let unborn = run_git(cwd, &["rev-parse", "-q", "--verify", "HEAD"]).is_err()
+                && run_git(cwd, &["symbolic-ref", "-q", "HEAD"]).is_ok();
+            let mut d = if unborn {
+                String::new()
+            } else {
+                run_git_diff_with_exclusions(cwd, &["diff", "HEAD"], patterns)?
+            };
+            // No tracked changes vs HEAD; fall back to staged + unstaged.
             if d.trim().is_empty() {
-                // No tracked changes vs HEAD; fall back to staged + unstaged.
-                let staged = run_git_diff_with_exclusions(cwd, &["diff", "--cached"], patterns)
-                    .unwrap_or_default();
-                let unstaged =
-                    run_git_diff_with_exclusions(cwd, &["diff"], patterns).unwrap_or_default();
+                let staged = run_git_diff_with_exclusions(cwd, &["diff", "--cached"], patterns)?;
+                let unstaged = run_git_diff_with_exclusions(cwd, &["diff"], patterns)?;
                 d = format!("{staged}\n{unstaged}");
             }
             // Surface untracked-but-not-ignored files. `git diff` only sees
@@ -5000,7 +5003,7 @@ fn build_diff_with_exclusions(
             // construction. Each untracked path is appended as a synthetic
             // "new file mode" hunk using the same unified-diff shape the
             // reviewer expects.
-            let untracked = untracked_not_ignored_diff(cwd);
+            let untracked = untracked_not_ignored_diff(cwd)?;
             if !untracked.is_empty() {
                 if !d.is_empty() && !d.ends_with('\n') {
                     d.push('\n');
@@ -5026,15 +5029,12 @@ fn build_diff_with_exclusions(
 /// Enumerate untracked, non-ignored working-tree paths and render each as a
 /// unified-diff "new file" hunk. Paths under `.git/` are never returned
 /// because they are always ignored by `--exclude-standard`. Returns an
-/// empty string when there are no untracked-not-ignored paths. On any
-/// failure (no git, missing binary, etc.) returns an empty string — this is
-/// a best-effort supplement to the tracked diff and must not break review.
-fn untracked_not_ignored_diff(cwd: &Path) -> String {
-    let Ok(listing) = run_git(cwd, &["ls-files", "--others", "--exclude-standard", "-z"]) else {
-        return String::new();
-    };
+/// empty string when there are no untracked-not-ignored paths. Listing
+/// failures return an error; unreadable non-regular paths are skipped.
+fn untracked_not_ignored_diff(cwd: &Path) -> anyhow::Result<String> {
+    let listing = run_git(cwd, &["ls-files", "--others", "--exclude-standard", "-z"])?;
     if listing.is_empty() {
-        return String::new();
+        return Ok(String::new());
     }
     let mut out = String::new();
     for raw in listing.split('\0') {
@@ -5066,7 +5066,7 @@ fn untracked_not_ignored_diff(cwd: &Path) -> String {
             }
         }
     }
-    out
+    Ok(out)
 }
 
 /// Render one untracked file as a unified-diff "new file" hunk. Uses
@@ -5959,6 +5959,23 @@ struct ReviewerChunkReport {
     forced_family_conflict: bool,
 }
 
+/// Check the evidence after dispatch has verified each requested/served pair.
+fn reviewer_chunk_report_complete(report: &ReviewerChunkReport) -> bool {
+    match (&report.requested_model, &report.served_model) {
+        (Some(requested), Some(served))
+            if !requested.trim().is_empty() && !served.trim().is_empty() =>
+        {
+            !report.chunks.is_empty()
+                && report.chunks.iter().all(|chunk| {
+                    chunk.structured
+                        && chunk.requested_model == *requested
+                        && chunk.served_model == *served
+                })
+        }
+        _ => false,
+    }
+}
+
 /// Re-plans review chunks for a fallback reviewer: returns that reviewer's
 /// chunk prompts and output budget, or `None` to keep the current chunks.
 type ReplanFn<'a> = dyn Fn(&str) -> Option<(Vec<String>, u32)> + 'a;
@@ -6048,13 +6065,14 @@ fn build_ordered_chunk_outcomes(
         .into_iter()
         .enumerate()
         .map(|(idx, slot)| {
-            slot.ok_or_else(|| {
+            let outcome = slot.ok_or_else(|| {
                 anyhow::anyhow!(
                     "review incomplete: missing result for chunk {} of {}",
                     idx + 1,
                     total
                 )
-            })
+            })?;
+            Ok(outcome)
         })
         .collect()
 }
@@ -10167,6 +10185,21 @@ fn iteration_review_complete(reviewer_verdicts: &[serde_json::Value]) -> bool {
             .all(|v| v.get("complete").and_then(serde_json::Value::as_bool) == Some(true))
 }
 
+/// Do not expose an approving verdict when the recorded review is incomplete.
+fn enforce_loop_review_complete(
+    review: &mut ReviewOutput,
+    reviewer_verdicts: &[serde_json::Value],
+) -> bool {
+    if iteration_review_complete(reviewer_verdicts) {
+        return true;
+    }
+    if review.verdict != REVIEWER_UNAVAILABLE_VERDICT {
+        *review =
+            synthesize_reviewer_unavailable("review incomplete: reviewer evidence is incomplete");
+    }
+    false
+}
+
 /// Stable identity for a finding: normalized file path + normalized title.
 ///
 /// The title is lowercased and every run of WHITESPACE is collapsed to a
@@ -13246,6 +13279,10 @@ or comment together with an explicit statement that no blocking defect exists.\n
                 review = r2;
             }
         }
+        if !enforce_loop_review_complete(&mut review, &reviewer_verdicts) && review_error.is_none()
+        {
+            review_error = Some("review incomplete: reviewer evidence is incomplete".into());
+        }
         final_verdict = review.verdict.clone();
         let blocking = count_blocking(&review, green);
         crate::mnemos::event(
@@ -13628,7 +13665,7 @@ approve)…"
                     }
                     let sample_budget_secs =
                         loop_resample_budget_secs(loop_timeout_secs, deadline.remaining());
-                    let (r, m, c, _ch, _rv) = match phase_watchdog(
+                    let (mut r, m, c, _ch, rv) = match phase_watchdog(
                         LoopPhase::Review,
                         sample_budget_secs,
                         cli.quiet,
@@ -13664,6 +13701,7 @@ approve)…"
                     if m.is_some() {
                         reviewer_model = m;
                     }
+                    enforce_loop_review_complete(&mut r, &rv);
                     fresh.push(r);
                 }
                 // A deadline stop above leaves one unavailable sample: pad to
@@ -19872,6 +19910,59 @@ mod cli_switch_transfer_and_background_tests {
 mod loop_resolution_tests {
     use super::*;
 
+    #[test]
+    fn loop_completeness_regression_alias_is_complete() {
+        // A successful chunk has already passed dispatch's alias check.
+        let mut report = ReviewerChunkReport {
+            requested_model: Some("reviewer-route".into()),
+            served_model: Some("configured-alias".into()),
+            chunks: vec![ChunkCompletion {
+                requested_model: "reviewer-route".into(),
+                served_model: "configured-alias".into(),
+                structured: true,
+            }],
+            skipped: vec![],
+            escalation_reason: None,
+            forced_family_conflict: false,
+        };
+        assert!(reviewer_chunk_report_complete(&report));
+        report.chunks[0].structured = false;
+        assert!(!reviewer_chunk_report_complete(&report));
+        report.chunks[0].structured = true;
+        report.chunks[0].served_model = "another-model".into();
+        assert!(!reviewer_chunk_report_complete(&report));
+        // A dated snapshot of the requested id: chunk and report carry the
+        // same served string, so the review stays complete.
+        report.requested_model = Some("gpt-5.1".into());
+        report.served_model = Some("gpt-5.1-2025-08-07".into());
+        report.chunks[0].requested_model = "gpt-5.1".into();
+        report.chunks[0].served_model = "gpt-5.1-2025-08-07".into();
+        assert!(reviewer_chunk_report_complete(&report));
+    }
+
+    #[test]
+    fn loop_completeness_regression_incomplete_cannot_resolve() {
+        let evidence = vec![json!({"complete": false})];
+        let mut review = ReviewOutput {
+            verdict: "approve".into(),
+            ..Default::default()
+        };
+        assert!(!enforce_loop_review_complete(&mut review, &evidence));
+        assert_ne!(review.verdict, "approve");
+        let signals = substantive_signals(true, Some(true), &review.verdict, 0);
+        assert!(!decide_loop_resolution(&signals, false));
+        assert!(!decide_loop_resolution(&signals, true));
+        let mut complete = ReviewOutput {
+            verdict: "approve".into(),
+            ..Default::default()
+        };
+        assert!(enforce_loop_review_complete(
+            &mut complete,
+            &[json!({"complete": true})]
+        ));
+        assert_eq!(complete.verdict, "approve");
+    }
+
     /// Build a fully-substantive signal object for tests that don't
     /// care about substance shape — saves typing per-cell.
     fn substantive_signals(
@@ -21053,6 +21144,131 @@ mod review_diff_soundness_tests {
             diff.contains("new file mode"),
             "diff should mark the untracked file as new: {diff}"
         );
+    }
+
+    /// REGRESSION (c): when there are NO changes at all, the diff must be
+    /// empty — no false positives from stray untracked paths.
+    #[test]
+    fn build_diff_auto_picks_branch_on_clean_tree_and_working_tree_when_dirty() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        let git = |args: &[&str]| {
+            assert!(std::process::Command::new("git")
+                .arg("-C")
+                .arg(repo)
+                .args(["-c", "user.email=test@example.com", "-c", "user.name=Test"])
+                .args(args)
+                .status()
+                .unwrap()
+                .success());
+        };
+        git(&["init", "-q", "-b", "main"]);
+        std::fs::write(repo.join("a.txt"), "a\n").unwrap();
+        git(&["add", "a.txt"]);
+        git(&["commit", "-q", "-m", "a"]);
+        let clean = build_diff(repo, ReviewScope::Auto, Some("main")).unwrap().0;
+        assert!(clean.starts_with("branch"), "clean tree chose {clean}");
+        std::fs::write(repo.join("b.txt"), "b\n").unwrap();
+        let dirty = build_diff(repo, ReviewScope::Auto, Some("main")).unwrap().0;
+        assert_eq!(dirty, "working-tree");
+    }
+
+    #[test]
+    fn build_diff_captures_staged_changes_without_head() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        assert!(std::process::Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(["init", "-q"])
+            .status()
+            .unwrap()
+            .success());
+        assert!(std::process::Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(["config", "user.email", "test@example.com"])
+            .status()
+            .unwrap()
+            .success());
+        assert!(std::process::Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(["config", "user.name", "Test"])
+            .status()
+            .unwrap()
+            .success());
+        std::fs::write(repo.join("staged.txt"), "staged content\n").unwrap();
+        assert!(std::process::Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(["add", "staged.txt"])
+            .status()
+            .unwrap()
+            .success());
+        let diff = build_diff(repo, ReviewScope::WorkingTree, None).unwrap().1;
+        assert!(
+            diff.contains("staged.txt"),
+            "staged file must appear in diff: {diff}"
+        );
+    }
+
+    #[test]
+    fn build_diff_captures_unstaged_changes_without_head() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        assert!(std::process::Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(["init", "-q"])
+            .status()
+            .unwrap()
+            .success());
+        assert!(std::process::Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(["config", "user.email", "test@example.com"])
+            .status()
+            .unwrap()
+            .success());
+        assert!(std::process::Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(["config", "user.name", "Test"])
+            .status()
+            .unwrap()
+            .success());
+        std::fs::write(repo.join("tracked.txt"), "original\n").unwrap();
+        assert!(std::process::Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(["add", "tracked.txt"])
+            .status()
+            .unwrap()
+            .success());
+        assert!(std::process::Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(["commit", "-m", "initial"])
+            .status()
+            .unwrap()
+            .success());
+        std::fs::write(repo.join("tracked.txt"), "original\nmodified\n").unwrap();
+        let diff = build_diff(repo, ReviewScope::WorkingTree, None).unwrap().1;
+        assert!(
+            diff.contains("modified"),
+            "unstaged modification must appear in diff: {diff}"
+        );
+    }
+
+    #[test]
+    fn untracked_empty_file_stays_visible() {
+        let (_dir, repo) = init_temp_repo_with_one_committed_file();
+        std::fs::write(repo.join("empty.txt"), "").unwrap();
+
+        let diff = untracked_not_ignored_diff(&repo).unwrap();
+        assert!(diff.contains("empty.txt"));
+        assert!(diff.contains("new file mode"));
     }
 
     /// REGRESSION (c): when there are NO changes at all, the diff must be
@@ -29528,7 +29744,7 @@ mod completion_integrity_tests {
         std::fs::write(repo.join("new/.gitignore"), "secret.env\n").unwrap();
         std::fs::write(repo.join("new/secret.env"), "SECRET_SHOULD_NOT_APPEAR").unwrap();
         std::fs::write(repo.join("new/code.rs"), "fn added() {}\n").unwrap();
-        let diff = untracked_not_ignored_diff(repo);
+        let diff = untracked_not_ignored_diff(repo).unwrap();
         assert!(!diff.contains("SECRET_SHOULD_NOT_APPEAR"));
         assert!(diff.contains("fn added()"));
         assert_eq!(diff.matches("+++ ").count(), 2);
