@@ -21043,8 +21043,8 @@ mod review_diff_soundness_tests {
         assert_eq!(v["files"][0]["bytes"], 1234);
     }
 
-    /// When only brand-new, untracked files exist, the working-tree diff must
-    /// remain non-empty even though `git diff HEAD` cannot see them.
+    /// A working tree whose only work is brand-new, untracked files must still
+    /// produce a non-empty diff; `git diff HEAD` alone cannot see them.
     #[test]
     fn build_diff_includes_new_untracked_files_in_working_tree() {
         let (_dir, repo) = init_temp_repo_with_one_committed_file();
