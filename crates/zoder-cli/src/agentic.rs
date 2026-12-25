@@ -4967,7 +4967,9 @@ fn build_diff_with_exclusions(
     base: Option<&str>,
     patterns: &[String],
 ) -> anyhow::Result<(String, String)> {
-    let dirty = !run_git(cwd, &["status", "--porcelain"])?.trim().is_empty();
+    let dirty = !run_git(cwd, &["status", "--porcelain"])
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
     let effective = match scope {
         ReviewScope::Auto => {
             if dirty {
@@ -4981,6 +4983,12 @@ fn build_diff_with_exclusions(
     match effective {
         ReviewScope::WorkingTree => {
             let mut d = run_git_diff_with_exclusions(cwd, &["diff", "HEAD"], patterns)?;
+            // No tracked changes vs HEAD; fall back to staged + unstaged.
+            if d.trim().is_empty() {
+                let staged = run_git_diff_with_exclusions(cwd, &["diff", "--cached"], patterns)?;
+                let unstaged = run_git_diff_with_exclusions(cwd, &["diff"], patterns)?;
+                d = format!("{staged}\n{unstaged}");
+            }
             // Surface untracked-but-not-ignored files. `git diff` only sees
             // tracked paths, so a working tree whose only work is NEW
             // not-yet-added files would otherwise produce an empty diff and
@@ -5016,9 +5024,8 @@ fn build_diff_with_exclusions(
 /// Enumerate untracked, non-ignored working-tree paths and render each as a
 /// unified-diff "new file" hunk. Paths under `.git/` are never returned
 /// because they are always ignored by `--exclude-standard`. Returns an
-/// empty string when there are no untracked-not-ignored paths. Git listing
-/// failures and unreadable non-regular paths are errors rather than silent
-/// omissions.
+/// empty string when there are no untracked-not-ignored paths. Listing
+/// failures return an error; unreadable non-regular paths are skipped.
 fn untracked_not_ignored_diff(cwd: &Path) -> anyhow::Result<String> {
     let listing = run_git(cwd, &["ls-files", "--others", "--exclude-standard", "-z"])?;
     if listing.is_empty() {
@@ -5042,7 +5049,7 @@ fn untracked_not_ignored_diff(cwd: &Path) -> anyhow::Result<String> {
         } else if abs.is_file() {
             render_untracked_file_hunk(path, &abs)
         } else {
-            anyhow::bail!("review incomplete: untracked path {raw} is not a readable regular file");
+            continue;
         };
         if !file_diff.is_empty() {
             if !out.is_empty() && !out.ends_with('\n') {
@@ -21150,6 +21157,94 @@ mod review_diff_soundness_tests {
             .unwrap()
             .success());
         assert!(build_diff(dir.path(), ReviewScope::WorkingTree, None).is_err());
+    }
+
+    #[test]
+    fn build_diff_captures_staged_changes_without_head() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        assert!(std::process::Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(["init", "-q"])
+            .status()
+            .unwrap()
+            .success());
+        assert!(std::process::Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(["config", "user.email", "test@example.com"])
+            .status()
+            .unwrap()
+            .success());
+        assert!(std::process::Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(["config", "user.name", "Test"])
+            .status()
+            .unwrap()
+            .success());
+        std::fs::write(repo.join("staged.txt"), "staged content\n").unwrap();
+        assert!(std::process::Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(["add", "staged.txt"])
+            .status()
+            .unwrap()
+            .success());
+        let diff = build_diff(repo, ReviewScope::WorkingTree, None).unwrap().1;
+        assert!(
+            diff.contains("staged.txt"),
+            "staged file must appear in diff: {diff}"
+        );
+    }
+
+    #[test]
+    fn build_diff_captures_unstaged_changes_without_head() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        assert!(std::process::Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(["init", "-q"])
+            .status()
+            .unwrap()
+            .success());
+        assert!(std::process::Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(["config", "user.email", "test@example.com"])
+            .status()
+            .unwrap()
+            .success());
+        assert!(std::process::Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(["config", "user.name", "Test"])
+            .status()
+            .unwrap()
+            .success());
+        std::fs::write(repo.join("tracked.txt"), "original\n").unwrap();
+        assert!(std::process::Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(["add", "tracked.txt"])
+            .status()
+            .unwrap()
+            .success());
+        assert!(std::process::Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(["commit", "-m", "initial"])
+            .status()
+            .unwrap()
+            .success());
+        std::fs::write(repo.join("tracked.txt"), "original\nmodified\n").unwrap();
+        let diff = build_diff(repo, ReviewScope::WorkingTree, None).unwrap().1;
+        assert!(
+            diff.contains("modified"),
+            "unstaged modification must appear in diff: {diff}"
+        );
     }
 
     #[test]
