@@ -19938,6 +19938,13 @@ mod loop_resolution_tests {
         report.chunks[0].structured = true;
         report.chunks[0].served_model = "another-model".into();
         assert!(!reviewer_chunk_report_complete(&report));
+        // A dated snapshot of the requested id: chunk and report carry the
+        // same served string, so the review stays complete.
+        report.requested_model = Some("gpt-5.1".into());
+        report.served_model = Some("gpt-5.1-2025-08-07".into());
+        report.chunks[0].requested_model = "gpt-5.1".into();
+        report.chunks[0].served_model = "gpt-5.1-2025-08-07".into();
+        assert!(reviewer_chunk_report_complete(&report));
     }
 
     #[test]
