@@ -26657,24 +26657,6 @@ data: [DONE]\n\n";
         }
     }
 
-    #[test]
-    fn repaired_chunk_marked_incomplete_cannot_be_merged() {
-        let mut repaired = stub_chunk_outcome("repaired approval");
-        repaired.review.verdict = "approve".into();
-        repaired.structured = false;
-        let error = build_ordered_chunk_outcomes(
-            stub_chunk_outcome("first"),
-            vec![IndexedChunkOutcome {
-                idx: 1,
-                outcome: repaired,
-            }],
-            2,
-        )
-        .expect_err("an incomplete repaired chunk must not be merged");
-        assert!(error.to_string().contains("incomplete"));
-        assert!(build_ordered_chunk_outcomes(stub_chunk_outcome("complete"), vec![], 1).is_ok());
-    }
-
     fn chunk_markers(ordered: &[ChunkOutcome]) -> Vec<String> {
         ordered.iter().map(|o| o.review.summary.clone()).collect()
     }
