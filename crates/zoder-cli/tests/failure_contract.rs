@@ -553,9 +553,11 @@ fn a_truncated_diff_is_classified_diff_truncated_in_the_result() {
 }
 
 /// REGRESSION: `--exclude` globs are applied when the diff is acquired, so a
-/// repo whose excluded files push the raw diff past the 1 MiB cap is refused
-/// as a partial review, rather than approved on only the kept files.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+/// repo whose excluded files push the raw diff past the 1 MiB cap reviews the
+/// kept files instead of failing with `diff_truncated`. The unexcluded control
+/// run proves the fixture really is over the cap; the excluded run must reach
+/// the reviewer with the kept change only and be approved.
+#[tokio::test]
 async fn excluded_files_keep_a_raw_diff_over_the_cap_reviewable() {
     let dir = tempfile::tempdir().expect("tempdir");
     let repo = seed_repo_with_generated_file(dir.path());
@@ -603,20 +605,32 @@ async fn excluded_files_keep_a_raw_diff_over_the_cap_reviewable() {
         "--exclude",
         "src/*.h",
     ]));
-    assert_ne!(
+    assert_eq!(
         exit_code(&output),
         exit_code::SUCCESS,
-        "partial diff cannot be approved"
+        "excluded files must drop before the cap: stdout:\n{}\nstderr:\n{}",
+        stdout(&output),
+        stderr(&output)
     );
     let doc = single_json_document(&output);
-    assert_ne!(doc["verdict"], "approve", "{doc}");
-    assert_eq!(doc["complete"], false, "{doc}");
-    assert_eq!(json_code(&output).as_deref(), Some("config"), "{doc}");
+    assert!(doc.get("failure").is_none(), "{doc}");
+    assert_eq!(doc["verdict"], "approve", "{doc}");
+
+    let sent: String = provider
+        .received_requests()
+        .await
+        .expect("request recording is on")
+        .iter()
+        .map(|r| String::from_utf8_lossy(&r.body).into_owned())
+        .collect();
     assert!(
-        doc["exclusions"]["count"].as_u64().unwrap_or(0) > 0,
-        "{doc}"
+        sent.contains("+two"),
+        "the kept change must reach the reviewer"
     );
-    assert!(provider.received_requests().await.unwrap().is_empty());
+    assert!(
+        !sent.contains("padding-padding"),
+        "excluded content must not reach the reviewer"
+    );
 }
 
 /// A successful review must NOT carry a `failure` field: the field is

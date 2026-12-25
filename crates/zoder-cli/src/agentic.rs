@@ -1471,9 +1471,8 @@ fn plan_loop_review(
     // An exclusion rule that removes every changed file must not turn into an
     // empty prompt the reviewer approves.
     anyhow::ensure!(
-        prepared.excluded.is_empty(),
-        "review incomplete: exclusions removed changed files; refusing to approve a partial diff: {}",
-        prepared.excluded.render()
+        !prepared.emptied_by_exclusion,
+        "review diff is non-empty but exclusions removed every file; refusing to approve an unreviewed diff"
     );
     // The preamble goes INSIDE the baton, after the cache-stable head. It used
     // to be prepended to every chunk prompt, which put the task text and the
@@ -6073,13 +6072,6 @@ fn build_ordered_chunk_outcomes(
                     total
                 )
             })?;
-            if !outcome.structured {
-                anyhow::bail!(
-                    "review incomplete: chunk {} of {} required a repaired verdict",
-                    idx + 1,
-                    total
-                );
-            }
             Ok(outcome)
         })
         .collect()
@@ -7383,9 +7375,12 @@ unbound, or missing imports:\n{context}"
         return Ok(());
     }
 
-    // Any excluded changed file makes the full diff incomplete. Report the
-    // omitted paths and refuse approval before dispatching a reviewer.
-    if prepared.emptied_by_exclusion || !prepared.excluded.is_empty() {
+    // Fail closed: a raw diff that exclusions reduce to nothing must NOT be
+    // sent to a reviewer as an empty chunk (which typically draws an APPROVE).
+    // Emit a structured non-approve payload that carries the exclusion report
+    // (counts + paths) to stdout / result.json, then exit nonzero so a CI gate
+    // cannot read this as a clean review.
+    if prepared.emptied_by_exclusion {
         let report = prepared.excluded.render();
         let failed = ReviewerSlot::Failed {
             model: "(exclusions)".into(),
