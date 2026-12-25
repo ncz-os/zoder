@@ -1471,8 +1471,9 @@ fn plan_loop_review(
     // An exclusion rule that removes every changed file must not turn into an
     // empty prompt the reviewer approves.
     anyhow::ensure!(
-        !prepared.emptied_by_exclusion,
-        "review diff is non-empty but exclusions removed every file; refusing to approve an unreviewed diff"
+        prepared.excluded.is_empty(),
+        "review incomplete: exclusions removed changed files; refusing to approve a partial diff: {}",
+        prepared.excluded.render()
     );
     // The preamble goes INSIDE the baton, after the cache-stable head. It used
     // to be prepended to every chunk prompt, which put the task text and the
@@ -1659,26 +1660,10 @@ unbound, or missing imports:\n{context}"
     // `completion.chunks` is the final plan after a possible fallback re-plan;
     // `plan.chunks` would under-report what the reviewer actually saw.
     let chunks = completion.chunks;
-    // The per-REVIEWER view for the loop record: one entry for this review's
-    // reviewer (the loop dispatches one reviewer per review; the shape stays
-    // a list so the record keeps its contract when the loop ever fans out to
-    // a panel). `model` is the model that served the review; `verdict` is the
-    // aggregated verdict; `complete` = every chunk returned a STRUCTURED
-    // verdict on its FIRST attempt AND was served by the model that was
-    // REQUESTED for it (a mid-review fallback to a different model is
-    // incomplete, never complete). `complete_review_chunks` already bails on
-    // any chunk served by a different model, so a mixed-model review can
-    // never reach this code as `Ok` — the check is the record's own
-    // self-contained evidence, not a trust in the bail.
-    // On every Ok return path both model identities are `Some` (a successful
-    // call completed at least one chunk, which pinned them; an empty plan is
-    // rejected before dispatch). The `unwrap_or_default` below is therefore
-    // unreachable — it only keeps the borrow checker happy without a second
-    // error path for a state that cannot occur.
-    let chunk_complete = !reviewer_report.chunks.is_empty()
-        && reviewer_report.chunks.iter().all(|c| {
-            c.structured && same_model_or_dated_snapshot(&c.requested_model, &c.served_model)
-        });
+    // Dispatch verifies each requested/served pair, including configured
+    // aliases. The report additionally requires every chunk to match the
+    // pinned identities and carry a first-attempt structured verdict.
+    let chunk_complete = reviewer_chunk_report_complete(&reviewer_report);
     let reviewer_verdicts = vec![json!({
         "model": reviewer_report.served_model.clone().unwrap_or_default(),
         "verdict": review.verdict,
@@ -3192,15 +3177,21 @@ async fn dispatch_reviewer_for_model(
     // The body model is a literal served model, unlike a proxy deployment
     // hash in x-litellm-model-id. Reject a reported substitution even when
     // both providers are free: an exact reviewer pin is an identity promise.
-    if let Some(served) = res.telemetry.response_model.as_deref() {
-        if !reviewer_provenance_matches(provider_cfg, model, served) {
-            let mismatch =
-                format!("reviewer provenance mismatch: requested {model}, response model {served}");
-            policy_failure = Some(match policy_failure {
-                Some(prior) => format!("{prior}; {mismatch}"),
-                None => mismatch,
-            });
+    let identity_error = match res.telemetry.response_model.as_deref() {
+        Some(served) if !served.trim().is_empty() => {
+            (!reviewer_provenance_matches(provider_cfg, model, served)).then(|| {
+                format!("reviewer provenance mismatch: requested {model}, response model {served}")
+            })
         }
+        _ => Some(format!(
+            "reviewer provenance missing: requested {model}, response model unknown"
+        )),
+    };
+    if let Some(error) = identity_error {
+        policy_failure = Some(match policy_failure {
+            Some(prior) => format!("{prior}; {error}"),
+            None => error,
+        });
     }
     let mut violation = policy_failure.clone();
     // Only add cost-unknown as a violation when the call is genuinely
@@ -3361,6 +3352,9 @@ fn reviewer_provenance_matches(
 /// `-YYYY-MM-DD` suffix. A loose prefix match is NOT accepted —
 /// `gpt-5.1-mini` never satisfies `gpt-5.1`.
 fn same_model_or_dated_snapshot(requested: &str, served: &str) -> bool {
+    if requested.trim().is_empty() || served.trim().is_empty() {
+        return false;
+    }
     if requested == served {
         return true;
     }
@@ -3528,6 +3522,13 @@ mod reviewer_policy_tests {
 
     /// The pure dated-snapshot rule, pinned directly: exact match, one
     /// `-YYYY-MM-DD` suffix, and nothing else.
+    #[test]
+    fn reviewer_identity_must_not_be_empty() {
+        assert!(!same_model_or_dated_snapshot("", ""));
+        assert!(!same_model_or_dated_snapshot("reviewer", ""));
+        assert!(same_model_or_dated_snapshot("reviewer", "reviewer"));
+    }
+
     #[test]
     fn same_model_or_dated_snapshot_is_exact() {
         assert!(same_model_or_dated_snapshot("gpt-5.1", "gpt-5.1"));
@@ -4966,9 +4967,7 @@ fn build_diff_with_exclusions(
     base: Option<&str>,
     patterns: &[String],
 ) -> anyhow::Result<(String, String)> {
-    let dirty = run_git(cwd, &["status", "--porcelain"])
-        .map(|s| !s.trim().is_empty())
-        .unwrap_or(false);
+    let dirty = !run_git(cwd, &["status", "--porcelain"])?.trim().is_empty();
     let effective = match scope {
         ReviewScope::Auto => {
             if dirty {
@@ -4981,16 +4980,7 @@ fn build_diff_with_exclusions(
     };
     match effective {
         ReviewScope::WorkingTree => {
-            let mut d =
-                run_git_diff_with_exclusions(cwd, &["diff", "HEAD"], patterns).unwrap_or_default();
-            if d.trim().is_empty() {
-                // No tracked changes vs HEAD; fall back to staged + unstaged.
-                let staged = run_git_diff_with_exclusions(cwd, &["diff", "--cached"], patterns)
-                    .unwrap_or_default();
-                let unstaged =
-                    run_git_diff_with_exclusions(cwd, &["diff"], patterns).unwrap_or_default();
-                d = format!("{staged}\n{unstaged}");
-            }
+            let mut d = run_git_diff_with_exclusions(cwd, &["diff", "HEAD"], patterns)?;
             // Surface untracked-but-not-ignored files. `git diff` only sees
             // tracked paths, so a working tree whose only work is NEW
             // not-yet-added files would otherwise produce an empty diff and
@@ -5000,7 +4990,7 @@ fn build_diff_with_exclusions(
             // construction. Each untracked path is appended as a synthetic
             // "new file mode" hunk using the same unified-diff shape the
             // reviewer expects.
-            let untracked = untracked_not_ignored_diff(cwd);
+            let untracked = untracked_not_ignored_diff(cwd)?;
             if !untracked.is_empty() {
                 if !d.is_empty() && !d.ends_with('\n') {
                     d.push('\n');
@@ -5026,15 +5016,13 @@ fn build_diff_with_exclusions(
 /// Enumerate untracked, non-ignored working-tree paths and render each as a
 /// unified-diff "new file" hunk. Paths under `.git/` are never returned
 /// because they are always ignored by `--exclude-standard`. Returns an
-/// empty string when there are no untracked-not-ignored paths. On any
-/// failure (no git, missing binary, etc.) returns an empty string — this is
-/// a best-effort supplement to the tracked diff and must not break review.
-fn untracked_not_ignored_diff(cwd: &Path) -> String {
-    let Ok(listing) = run_git(cwd, &["ls-files", "--others", "--exclude-standard", "-z"]) else {
-        return String::new();
-    };
+/// empty string when there are no untracked-not-ignored paths. Git listing
+/// failures and unreadable non-regular paths are errors rather than silent
+/// omissions.
+fn untracked_not_ignored_diff(cwd: &Path) -> anyhow::Result<String> {
+    let listing = run_git(cwd, &["ls-files", "--others", "--exclude-standard", "-z"])?;
     if listing.is_empty() {
-        return String::new();
+        return Ok(String::new());
     }
     let mut out = String::new();
     for raw in listing.split('\0') {
@@ -5054,7 +5042,7 @@ fn untracked_not_ignored_diff(cwd: &Path) -> String {
         } else if abs.is_file() {
             render_untracked_file_hunk(path, &abs)
         } else {
-            continue;
+            anyhow::bail!("review incomplete: untracked path {raw} is not a readable regular file");
         };
         if !file_diff.is_empty() {
             if !out.is_empty() && !out.ends_with('\n') {
@@ -5066,7 +5054,7 @@ fn untracked_not_ignored_diff(cwd: &Path) -> String {
             }
         }
     }
-    out
+    Ok(out)
 }
 
 /// Render one untracked file as a unified-diff "new file" hunk. Uses
@@ -5959,6 +5947,23 @@ struct ReviewerChunkReport {
     forced_family_conflict: bool,
 }
 
+/// Check the evidence after dispatch has verified each requested/served pair.
+fn reviewer_chunk_report_complete(report: &ReviewerChunkReport) -> bool {
+    match (&report.requested_model, &report.served_model) {
+        (Some(requested), Some(served))
+            if !requested.trim().is_empty() && !served.trim().is_empty() =>
+        {
+            !report.chunks.is_empty()
+                && report.chunks.iter().all(|chunk| {
+                    chunk.structured
+                        && chunk.requested_model == *requested
+                        && chunk.served_model == *served
+                })
+        }
+        _ => false,
+    }
+}
+
 /// Re-plans review chunks for a fallback reviewer: returns that reviewer's
 /// chunk prompts and output budget, or `None` to keep the current chunks.
 type ReplanFn<'a> = dyn Fn(&str) -> Option<(Vec<String>, u32)> + 'a;
@@ -6048,13 +6053,21 @@ fn build_ordered_chunk_outcomes(
         .into_iter()
         .enumerate()
         .map(|(idx, slot)| {
-            slot.ok_or_else(|| {
+            let outcome = slot.ok_or_else(|| {
                 anyhow::anyhow!(
                     "review incomplete: missing result for chunk {} of {}",
                     idx + 1,
                     total
                 )
-            })
+            })?;
+            if !outcome.structured {
+                anyhow::bail!(
+                    "review incomplete: chunk {} of {} required a repaired verdict",
+                    idx + 1,
+                    total
+                );
+            }
+            Ok(outcome)
         })
         .collect()
 }
@@ -7357,17 +7370,14 @@ unbound, or missing imports:\n{context}"
         return Ok(());
     }
 
-    // Fail closed: a raw diff that exclusions reduce to nothing must NOT be
-    // sent to a reviewer as an empty chunk (which typically draws an APPROVE).
-    // Emit a structured non-approve payload that carries the exclusion report
-    // (counts + paths) to stdout / result.json, then exit nonzero so a CI gate
-    // cannot read this as a clean review.
-    if prepared.emptied_by_exclusion {
+    // Any excluded changed file makes the full diff incomplete. Report the
+    // omitted paths and refuse approval before dispatching a reviewer.
+    if prepared.emptied_by_exclusion || !prepared.excluded.is_empty() {
         let report = prepared.excluded.render();
         let failed = ReviewerSlot::Failed {
             model: "(exclusions)".into(),
             err: format!(
-                "exclusions removed every changed file from a non-empty {label} diff; refusing to review an empty diff. {report}"
+                "exclusions removed changed files from the {label} diff; refusing to approve a partial review. {report}"
             ),
         };
         let aggregate = ReviewAggregate {
@@ -7381,15 +7391,13 @@ unbound, or missing imports:\n{context}"
             chunking: None,
             confirm: &[],
         };
-        // The exclusions removed every changed file. The diff was fine; the
-        // EXCLUSION SET emptied it, and the same invocation would empty it
-        // again. That is a configuration problem the operator must fix (or a
-        // diff that is entirely excluded), not a transient one.
+        // The same exclusion set would leave the review incomplete again;
+        // this is a configuration problem, not a transient provider error.
         let failure = crate::failure::ClassifiedFailure::new(
             crate::failure::FailureCode::ConfigError,
             format!(
-                "review refused: exclusions left nothing to review while the raw {label} diff was non-empty \
-                 ({} byte(s) raw -> 0; aggregate verdict `{}`); {report}",
+                "review refused: exclusions left a partial {label} diff \
+                 ({} byte(s) raw; aggregate verdict `{}`); {report}",
                 diff.len(),
                 aggregate_verdict(&aggregate)
             ),
@@ -10165,6 +10173,21 @@ fn iteration_review_complete(reviewer_verdicts: &[serde_json::Value]) -> bool {
         && reviewer_verdicts
             .iter()
             .all(|v| v.get("complete").and_then(serde_json::Value::as_bool) == Some(true))
+}
+
+/// Do not expose an approving verdict when the recorded review is incomplete.
+fn enforce_loop_review_complete(
+    review: &mut ReviewOutput,
+    reviewer_verdicts: &[serde_json::Value],
+) -> bool {
+    if iteration_review_complete(reviewer_verdicts) {
+        return true;
+    }
+    if review.verdict != REVIEWER_UNAVAILABLE_VERDICT {
+        *review =
+            synthesize_reviewer_unavailable("review incomplete: reviewer evidence is incomplete");
+    }
+    false
 }
 
 /// Stable identity for a finding: normalized file path + normalized title.
@@ -13246,6 +13269,10 @@ or comment together with an explicit statement that no blocking defect exists.\n
                 review = r2;
             }
         }
+        if !enforce_loop_review_complete(&mut review, &reviewer_verdicts) && review_error.is_none()
+        {
+            review_error = Some("review incomplete: reviewer evidence is incomplete".into());
+        }
         final_verdict = review.verdict.clone();
         let blocking = count_blocking(&review, green);
         crate::mnemos::event(
@@ -13628,7 +13655,7 @@ approve)…"
                     }
                     let sample_budget_secs =
                         loop_resample_budget_secs(loop_timeout_secs, deadline.remaining());
-                    let (r, m, c, _ch, _rv) = match phase_watchdog(
+                    let (mut r, m, c, _ch, rv) = match phase_watchdog(
                         LoopPhase::Review,
                         sample_budget_secs,
                         cli.quiet,
@@ -13664,6 +13691,7 @@ approve)…"
                     if m.is_some() {
                         reviewer_model = m;
                     }
+                    enforce_loop_review_complete(&mut r, &rv);
                     fresh.push(r);
                 }
                 // A deadline stop above leaves one unavailable sample: pad to
@@ -19872,6 +19900,52 @@ mod cli_switch_transfer_and_background_tests {
 mod loop_resolution_tests {
     use super::*;
 
+    #[test]
+    fn loop_completeness_regression_alias_is_complete() {
+        // A successful chunk has already passed dispatch's alias check.
+        let mut report = ReviewerChunkReport {
+            requested_model: Some("reviewer-route".into()),
+            served_model: Some("configured-alias".into()),
+            chunks: vec![ChunkCompletion {
+                requested_model: "reviewer-route".into(),
+                served_model: "configured-alias".into(),
+                structured: true,
+            }],
+            skipped: vec![],
+            escalation_reason: None,
+            forced_family_conflict: false,
+        };
+        assert!(reviewer_chunk_report_complete(&report));
+        report.chunks[0].structured = false;
+        assert!(!reviewer_chunk_report_complete(&report));
+        report.chunks[0].structured = true;
+        report.chunks[0].served_model = "another-model".into();
+        assert!(!reviewer_chunk_report_complete(&report));
+    }
+
+    #[test]
+    fn loop_completeness_regression_incomplete_cannot_resolve() {
+        let evidence = vec![json!({"complete": false})];
+        let mut review = ReviewOutput {
+            verdict: "approve".into(),
+            ..Default::default()
+        };
+        assert!(!enforce_loop_review_complete(&mut review, &evidence));
+        assert_ne!(review.verdict, "approve");
+        let signals = substantive_signals(true, Some(true), &review.verdict, 0);
+        assert!(!decide_loop_resolution(&signals, false));
+        assert!(!decide_loop_resolution(&signals, true));
+        let mut complete = ReviewOutput {
+            verdict: "approve".into(),
+            ..Default::default()
+        };
+        assert!(enforce_loop_review_complete(
+            &mut complete,
+            &[json!({"complete": true})]
+        ));
+        assert_eq!(complete.verdict, "approve");
+    }
+
     /// Build a fully-substantive signal object for tests that don't
     /// care about substance shape — saves typing per-cell.
     fn substantive_signals(
@@ -21053,6 +21127,39 @@ mod review_diff_soundness_tests {
             diff.contains("new file mode"),
             "diff should mark the untracked file as new: {diff}"
         );
+    }
+
+    /// REGRESSION (c): when there are NO changes at all, the diff must be
+    /// empty — no false positives from stray untracked paths.
+    #[test]
+    fn build_diff_refuses_missing_head_instead_of_using_partial_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir.path())
+            .args(["init", "-q"])
+            .status()
+            .unwrap()
+            .success());
+        std::fs::write(dir.path().join("new.txt"), "new\n").unwrap();
+        assert!(std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir.path())
+            .args(["add", "new.txt"])
+            .status()
+            .unwrap()
+            .success());
+        assert!(build_diff(dir.path(), ReviewScope::WorkingTree, None).is_err());
+    }
+
+    #[test]
+    fn untracked_empty_file_stays_visible() {
+        let (_dir, repo) = init_temp_repo_with_one_committed_file();
+        std::fs::write(repo.join("empty.txt"), "").unwrap();
+
+        let diff = untracked_not_ignored_diff(&repo).unwrap();
+        assert!(diff.contains("empty.txt"));
+        assert!(diff.contains("new file mode"));
     }
 
     /// REGRESSION (c): when there are NO changes at all, the diff must be
@@ -26443,6 +26550,24 @@ data: [DONE]\n\n";
         }
     }
 
+    #[test]
+    fn repaired_chunk_marked_incomplete_cannot_be_merged() {
+        let mut repaired = stub_chunk_outcome("repaired approval");
+        repaired.review.verdict = "approve".into();
+        repaired.structured = false;
+        let error = build_ordered_chunk_outcomes(
+            stub_chunk_outcome("first"),
+            vec![IndexedChunkOutcome {
+                idx: 1,
+                outcome: repaired,
+            }],
+            2,
+        )
+        .expect_err("an incomplete repaired chunk must not be merged");
+        assert!(error.to_string().contains("incomplete"));
+        assert!(build_ordered_chunk_outcomes(stub_chunk_outcome("complete"), vec![], 1).is_ok());
+    }
+
     fn chunk_markers(ordered: &[ChunkOutcome]) -> Vec<String> {
         ordered.iter().map(|o| o.review.summary.clone()).collect()
     }
@@ -29528,7 +29653,7 @@ mod completion_integrity_tests {
         std::fs::write(repo.join("new/.gitignore"), "secret.env\n").unwrap();
         std::fs::write(repo.join("new/secret.env"), "SECRET_SHOULD_NOT_APPEAR").unwrap();
         std::fs::write(repo.join("new/code.rs"), "fn added() {}\n").unwrap();
-        let diff = untracked_not_ignored_diff(repo);
+        let diff = untracked_not_ignored_diff(repo).unwrap();
         assert!(!diff.contains("SECRET_SHOULD_NOT_APPEAR"));
         assert!(diff.contains("fn added()"));
         assert_eq!(diff.matches("+++ ").count(), 2);
