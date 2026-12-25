@@ -7385,7 +7385,7 @@ unbound, or missing imports:\n{context}"
         let failed = ReviewerSlot::Failed {
             model: "(exclusions)".into(),
             err: format!(
-                "exclusions removed changed files from the {label} diff; refusing to approve a partial review. {report}"
+                "exclusions removed every changed file from a non-empty {label} diff; refusing to review an empty diff. {report}"
             ),
         };
         let aggregate = ReviewAggregate {
@@ -7399,13 +7399,15 @@ unbound, or missing imports:\n{context}"
             chunking: None,
             confirm: &[],
         };
-        // The same exclusion set would leave the review incomplete again;
-        // this is a configuration problem, not a transient provider error.
+        // The exclusions removed every changed file. The diff was fine; the
+        // EXCLUSION SET emptied it, and the same invocation would empty it
+        // again. That is a configuration problem the operator must fix (or a
+        // diff that is entirely excluded), not a transient one.
         let failure = crate::failure::ClassifiedFailure::new(
             crate::failure::FailureCode::ConfigError,
             format!(
-                "review refused: exclusions left a partial {label} diff \
-                 ({} byte(s) raw; aggregate verdict `{}`); {report}",
+                "review refused: exclusions left nothing to review while the raw {label} diff was non-empty \
+                 ({} byte(s) raw -> 0; aggregate verdict `{}`); {report}",
                 diff.len(),
                 aggregate_verdict(&aggregate)
             ),
