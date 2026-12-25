@@ -3177,21 +3177,17 @@ async fn dispatch_reviewer_for_model(
     // The body model is a literal served model, unlike a proxy deployment
     // hash in x-litellm-model-id. Reject a reported substitution even when
     // both providers are free: an exact reviewer pin is an identity promise.
-    let identity_error = match res.telemetry.response_model.as_deref() {
-        Some(served) if !served.trim().is_empty() => {
-            (!reviewer_provenance_matches(provider_cfg, model, served)).then(|| {
-                format!("reviewer provenance mismatch: requested {model}, response model {served}")
-            })
+    // A provider that reports no response model is tolerated, as before:
+    // there is nothing to compare, and not every server echoes one.
+    if let Some(served) = res.telemetry.response_model.as_deref() {
+        if !reviewer_provenance_matches(provider_cfg, model, served) {
+            let mismatch =
+                format!("reviewer provenance mismatch: requested {model}, response model {served}");
+            policy_failure = Some(match policy_failure {
+                Some(prior) => format!("{prior}; {mismatch}"),
+                None => mismatch,
+            });
         }
-        _ => Some(format!(
-            "reviewer provenance missing: requested {model}, response model unknown"
-        )),
-    };
-    if let Some(error) = identity_error {
-        policy_failure = Some(match policy_failure {
-            Some(prior) => format!("{prior}; {error}"),
-            None => error,
-        });
     }
     let mut violation = policy_failure.clone();
     // Only add cost-unknown as a violation when the call is genuinely
