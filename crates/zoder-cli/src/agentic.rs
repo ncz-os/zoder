@@ -4967,9 +4967,10 @@ fn build_diff_with_exclusions(
     base: Option<&str>,
     patterns: &[String],
 ) -> anyhow::Result<(String, String)> {
-    let dirty = !run_git(cwd, &["status", "--porcelain"])
-        .map(|s| !s.trim().is_empty())
-        .unwrap_or(false);
+    // Only `Auto` needs to know whether the tree is dirty; a failed status
+    // there is an error, never a silent choice of scope.
+    let dirty = matches!(scope, ReviewScope::Auto)
+        && !run_git(cwd, &["status", "--porcelain"])?.trim().is_empty();
     let effective = match scope {
         ReviewScope::Auto => {
             if dirty {
@@ -4982,7 +4983,16 @@ fn build_diff_with_exclusions(
     };
     match effective {
         ReviewScope::WorkingTree => {
-            let mut d = run_git_diff_with_exclusions(cwd, &["diff", "HEAD"], patterns)?;
+            // A repository with no commit yet has no HEAD to diff against.
+            // `symbolic-ref` succeeds there, so a broken repository still
+            // fails on the `diff HEAD` below instead of taking the fallback.
+            let unborn = run_git(cwd, &["rev-parse", "-q", "--verify", "HEAD"]).is_err()
+                && run_git(cwd, &["symbolic-ref", "-q", "HEAD"]).is_ok();
+            let mut d = if unborn {
+                String::new()
+            } else {
+                run_git_diff_with_exclusions(cwd, &["diff", "HEAD"], patterns)?
+            };
             // No tracked changes vs HEAD; fall back to staged + unstaged.
             if d.trim().is_empty() {
                 let staged = run_git_diff_with_exclusions(cwd, &["diff", "--cached"], patterns)?;
@@ -21139,24 +21149,28 @@ mod review_diff_soundness_tests {
     /// REGRESSION (c): when there are NO changes at all, the diff must be
     /// empty — no false positives from stray untracked paths.
     #[test]
-    fn build_diff_refuses_missing_head_instead_of_using_partial_fallback() {
+    fn build_diff_auto_picks_branch_on_clean_tree_and_working_tree_when_dirty() {
         let dir = tempfile::tempdir().unwrap();
-        assert!(std::process::Command::new("git")
-            .arg("-C")
-            .arg(dir.path())
-            .args(["init", "-q"])
-            .status()
-            .unwrap()
-            .success());
-        std::fs::write(dir.path().join("new.txt"), "new\n").unwrap();
-        assert!(std::process::Command::new("git")
-            .arg("-C")
-            .arg(dir.path())
-            .args(["add", "new.txt"])
-            .status()
-            .unwrap()
-            .success());
-        assert!(build_diff(dir.path(), ReviewScope::WorkingTree, None).is_err());
+        let repo = dir.path();
+        let git = |args: &[&str]| {
+            assert!(std::process::Command::new("git")
+                .arg("-C")
+                .arg(repo)
+                .args(["-c", "user.email=test@example.com", "-c", "user.name=Test"])
+                .args(args)
+                .status()
+                .unwrap()
+                .success());
+        };
+        git(&["init", "-q", "-b", "main"]);
+        std::fs::write(repo.join("a.txt"), "a\n").unwrap();
+        git(&["add", "a.txt"]);
+        git(&["commit", "-q", "-m", "a"]);
+        let clean = build_diff(repo, ReviewScope::Auto, Some("main")).unwrap().0;
+        assert!(clean.starts_with("branch"), "clean tree chose {clean}");
+        std::fs::write(repo.join("b.txt"), "b\n").unwrap();
+        let dirty = build_diff(repo, ReviewScope::Auto, Some("main")).unwrap().0;
+        assert_eq!(dirty, "working-tree");
     }
 
     #[test]
