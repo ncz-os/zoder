@@ -1272,7 +1272,10 @@ mod tests {
     fn opaque_binary_diff_is_not_reviewable() {
         let diff = "diff --git a/image.bin b/image.bin\nindex 111..222 100644\nBinary files a/image.bin and b/image.bin differ\n";
         let result = prepare_review_diff(&[], diff, &[], &[], 9000, 9000, true);
-        assert!(result.is_err(), "binary content cannot be reviewed: {result:?}");
+        assert!(
+            result.is_err(),
+            "binary content cannot be reviewed: {result:?}"
+        );
     }
 
     #[test]

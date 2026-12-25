@@ -14569,7 +14569,9 @@ pub(crate) fn cmd_result(cli: &crate::Cli, job: Option<String>) -> anyhow::Resul
     let result = std::fs::read_to_string(dir.join("result.json")).ok();
     let review_failed = matches!(m.kind.as_str(), "review" | "adversarial-review")
         && (m.status != "done"
-            || !result.as_deref().and_then(|s| serde_json::from_str::<Value>(s).ok())
+            || !result
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<Value>(s).ok())
                 .is_some_and(|v| v["complete"] == true && v["verdict"] == "approve"));
     if cli.json {
         let val: Value = result
@@ -16428,7 +16430,11 @@ mod tests {
         meta.kind = "review".into();
         meta.status = "failed".into();
         write_meta(&dir, &meta).unwrap();
-        std::fs::write(dir.join("result.json"), r#"{"verdict":"request_changes","complete":false}"#).unwrap();
+        std::fs::write(
+            dir.join("result.json"),
+            r#"{"verdict":"request_changes","complete":false}"#,
+        )
+        .unwrap();
         let cli = crate::Cli::try_parse_from(["zoder", "result"]).unwrap();
         assert!(cmd_result(&cli, Some(id.into())).is_err());
     }
