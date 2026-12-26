@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "generated": "2026-12-25",
+  "generated": "2026-12-26",
   "source": "litellm+openrouter (public) + ncz peak-pricing overlay",
   "models": {
     "abliteration/abliterated-model": {
@@ -10010,21 +10010,21 @@
       }
     },
     "deepseek/deepseek-v4.1-flash": {
-      "input_usd_per_mtok": 0.13,
-      "output_usd_per_mtok": 0.59,
+      "input_usd_per_mtok": 0.049999999999999996,
+      "output_usd_per_mtok": 0.24,
       "off_peak": {
-        "input_usd_per_mtok": 0.065,
-        "output_usd_per_mtok": 0.295,
+        "input_usd_per_mtok": 0.025,
+        "output_usd_per_mtok": 0.12,
         "window_start_utc_min": 990,
         "window_end_utc_min": 30
       }
     },
     "deepseek/deepseek-v4.1-flash-1017": {
-      "input_usd_per_mtok": 0.098,
-      "output_usd_per_mtok": 0.29400000000000004,
+      "input_usd_per_mtok": 0.045,
+      "output_usd_per_mtok": 0.25,
       "off_peak": {
-        "input_usd_per_mtok": 0.049,
-        "output_usd_per_mtok": 0.147,
+        "input_usd_per_mtok": 0.0225,
+        "output_usd_per_mtok": 0.125,
         "window_start_utc_min": 990,
         "window_end_utc_min": 30
       }
@@ -10050,21 +10050,21 @@
       }
     },
     "deepseek/deepseek-v4.1-flash-1214": {
-      "input_usd_per_mtok": 0.013000000000000001,
-      "output_usd_per_mtok": 0.21,
+      "input_usd_per_mtok": 0.02,
+      "output_usd_per_mtok": 0.09999999999999999,
       "off_peak": {
-        "input_usd_per_mtok": 0.0065,
-        "output_usd_per_mtok": 0.105,
+        "input_usd_per_mtok": 0.01,
+        "output_usd_per_mtok": 0.05,
         "window_start_utc_min": 990,
         "window_end_utc_min": 30
       }
     },
     "deepseek/deepseek-v4.1-flash-1214:batch": {
-      "input_usd_per_mtok": 0.027,
-      "output_usd_per_mtok": 0.159,
+      "input_usd_per_mtok": 0.026000000000000002,
+      "output_usd_per_mtok": 0.151,
       "off_peak": {
-        "input_usd_per_mtok": 0.0135,
-        "output_usd_per_mtok": 0.0795,
+        "input_usd_per_mtok": 0.013,
+        "output_usd_per_mtok": 0.0755,
         "window_start_utc_min": 990,
         "window_end_utc_min": 30
       }
@@ -11360,6 +11360,11 @@
       "output_usd_per_mtok": 0.19999999999999998
     },
     "fireworks_ai/accounts/fireworks/models/hy4-flash": {
+      "input_usd_per_mtok": 0.07,
+      "output_usd_per_mtok": 0.28099999999999997,
+      "cache_read_usd_per_mtok": 0.003
+    },
+    "fireworks_ai/accounts/fireworks/models/hy4p1-flash": {
       "input_usd_per_mtok": 0.07,
       "output_usd_per_mtok": 0.28099999999999997,
       "cache_read_usd_per_mtok": 0.003
@@ -13500,9 +13505,9 @@
       "cache_read_usd_per_mtok": 0.39999999999999997
     },
     "global.openai.gpt-daybreak-blue-5.6-sol": {
-      "input_usd_per_mtok": 4.0,
-      "output_usd_per_mtok": 20.0,
-      "cache_read_usd_per_mtok": 0.39999999999999997
+      "input_usd_per_mtok": 5.0,
+      "output_usd_per_mtok": 30.0,
+      "cache_read_usd_per_mtok": 0.5
     },
     "global.openai.gpt-daybreak-blue-6-luna": {
       "input_usd_per_mtok": 0.09999999999999999,
@@ -14416,8 +14421,8 @@
       "output_usd_per_mtok": 0.09999999999999999
     },
     "google/gemma-4-26b-a4b-it": {
-      "input_usd_per_mtok": 0.075,
-      "output_usd_per_mtok": 0.22499999999999998
+      "input_usd_per_mtok": 0.056249999999999994,
+      "output_usd_per_mtok": 0.16875
     },
     "google/gemma-4-26b-a4b-it:free": {
       "input_usd_per_mtok": 0.0,
@@ -14429,7 +14434,7 @@
     },
     "google/gemma-4-31b-it": {
       "input_usd_per_mtok": 0.06899999999999999,
-      "output_usd_per_mtok": 0.11499999999999999
+      "output_usd_per_mtok": 0.116
     },
     "google/gemma-4-31b-it:free": {
       "input_usd_per_mtok": 0.0,
@@ -14937,6 +14942,18 @@
       }
     },
     "huawei_maas/deepseek-v4.1-flash-1017": {
+      "input_usd_per_mtok": 0.3,
+      "output_usd_per_mtok": 1.2,
+      "cache_read_usd_per_mtok": 0.006,
+      "off_peak": {
+        "input_usd_per_mtok": 0.15,
+        "output_usd_per_mtok": 0.6,
+        "window_start_utc_min": 990,
+        "window_end_utc_min": 30,
+        "cache_read_usd_per_mtok": 0.003
+      }
+    },
+    "huawei_maas/deepseek-v4.1-flash-1214": {
       "input_usd_per_mtok": 0.3,
       "output_usd_per_mtok": 1.2,
       "cache_read_usd_per_mtok": 0.006,
@@ -17096,6 +17113,10 @@
     "moonshotai/kimi-k3.1-pro:tee": {
       "input_usd_per_mtok": 4.0,
       "output_usd_per_mtok": 20.0
+    },
+    "moonshotai/kimi-k3.2-flash": {
+      "input_usd_per_mtok": 0.3,
+      "output_usd_per_mtok": 1.2
     },
     "moonshotai/kimi-k3:batch": {
       "input_usd_per_mtok": 2.2800000000000002,
@@ -20541,8 +20562,8 @@
       "output_usd_per_mtok": 1.0
     },
     "qwen/qwen3.5-397b-a17b": {
-      "input_usd_per_mtok": 0.44999999999999996,
-      "output_usd_per_mtok": 3.0
+      "input_usd_per_mtok": 0.5,
+      "output_usd_per_mtok": 3.5999999999999996
     },
     "qwen/qwen3.5-9b": {
       "input_usd_per_mtok": 0.08499999999999999,
@@ -22446,6 +22467,10 @@
       "input_usd_per_mtok": 0.035,
       "output_usd_per_mtok": 0.14049999999999999
     },
+    "tencent/hy4.1-flash:tee": {
+      "input_usd_per_mtok": 0.15,
+      "output_usd_per_mtok": 0.6
+    },
     "tencent/kimi-k2.5": {
       "input_usd_per_mtok": 0.6,
       "output_usd_per_mtok": 3.0,
@@ -23506,9 +23531,9 @@
       "cache_read_usd_per_mtok": 0.44
     },
     "us.openai.gpt-daybreak-blue-5.6-sol": {
-      "input_usd_per_mtok": 4.4,
-      "output_usd_per_mtok": 22.0,
-      "cache_read_usd_per_mtok": 0.44
+      "input_usd_per_mtok": 5.5,
+      "output_usd_per_mtok": 33.0,
+      "cache_read_usd_per_mtok": 0.55
     },
     "us.openai.gpt-daybreak-blue-6-luna": {
       "input_usd_per_mtok": 0.11,
@@ -25638,11 +25663,11 @@
       "output_usd_per_mtok": 10.0
     },
     "~deepseek/deepseek-flash-latest": {
-      "input_usd_per_mtok": 0.0065,
-      "output_usd_per_mtok": 0.105,
+      "input_usd_per_mtok": 0.01,
+      "output_usd_per_mtok": 0.05,
       "peak": {
-        "input_usd_per_mtok": 0.013,
-        "output_usd_per_mtok": 0.21,
+        "input_usd_per_mtok": 0.02,
+        "output_usd_per_mtok": 0.1,
         "windows": [
           {
             "window_start_utc_min": 60,
