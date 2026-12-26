@@ -1472,7 +1472,7 @@ fn plan_loop_review(
     // before dispatch instead of reviewing the remaining files.
     anyhow::ensure!(
         prepared.excluded.is_empty(),
-        "review incomplete: exclusions removed changed files; refusing to approve a partial diff: {}",
+        "review incomplete: exclusions removed changed files; refusing a partial diff: {}",
         prepared.excluded.render()
     );
     // The preamble goes INSIDE the baton, after the cache-stable head. It used
@@ -3175,19 +3175,24 @@ async fn dispatch_reviewer_for_model(
         (None, None) => None,
     };
     // The body model is a literal served model, unlike a proxy deployment
-    // hash in x-litellm-model-id. Reject a reported substitution even when
-    // both providers are free: an exact reviewer pin is an identity promise.
-    // A provider that reports no response model is tolerated, as before:
-    // there is nothing to compare, and not every server echoes one.
-    if let Some(served) = res.telemetry.response_model.as_deref() {
-        if !reviewer_provenance_matches(provider_cfg, model, served) {
-            let mismatch =
-                format!("reviewer provenance mismatch: requested {model}, response model {served}");
-            policy_failure = Some(match policy_failure {
-                Some(prior) => format!("{prior}; {mismatch}"),
-                None => mismatch,
-            });
+    // hash in x-litellm-model-id. Reject a missing or mismatched identity
+    // even when both providers are free: an exact reviewer pin is an identity
+    // promise.
+    let identity_error = match res.telemetry.response_model.as_deref() {
+        Some(served) if !served.trim().is_empty() => {
+            (!reviewer_provenance_matches(provider_cfg, model, served)).then(|| {
+                format!("reviewer provenance mismatch: requested {model}, response model {served}")
+            })
         }
+        _ => Some(format!(
+            "reviewer provenance missing: requested {model}, response model unknown"
+        )),
+    };
+    if let Some(error) = identity_error {
+        policy_failure = Some(match policy_failure {
+            Some(prior) => format!("{prior}; {error}"),
+            None => error,
+        });
     }
     let mut violation = policy_failure.clone();
     // Only add cost-unknown as a violation when the call is genuinely
@@ -3331,11 +3336,13 @@ fn reviewer_provenance_matches(
     requested: &str,
     served: &str,
 ) -> bool {
-    requested == served
-        || same_model_or_dated_snapshot(requested, served)
-        || provider.model_aliases.iter().any(|group| {
-            group.iter().any(|id| id == requested) && group.iter().any(|id| id == served)
-        })
+    !requested.trim().is_empty()
+        && !served.trim().is_empty()
+        && (requested == served
+            || same_model_or_dated_snapshot(requested, served)
+            || provider.model_aliases.iter().any(|group| {
+                group.iter().any(|id| id == requested) && group.iter().any(|id| id == served)
+            }))
 }
 
 /// True when `served` names the same model as `requested`, allowing a
@@ -3523,6 +3530,35 @@ mod reviewer_policy_tests {
         assert!(!same_model_or_dated_snapshot("", ""));
         assert!(!same_model_or_dated_snapshot("reviewer", ""));
         assert!(same_model_or_dated_snapshot("reviewer", "reviewer"));
+
+        let provider = zoder_core::config::Provider {
+            id: "test".into(),
+            engine_provider_ref: None,
+            base_url: String::new(),
+            kind: String::new(),
+            auth: zoder_core::config::Auth::None,
+            model_aliases: vec![vec!["reviewer".into(), "reviewer-alias".into()]],
+            paid: false,
+            billing: zoder_core::config::BillingMode::Free,
+            subscription: None,
+            serves: Vec::new(),
+            azure_api_version: None,
+            max_context_tokens: None,
+            overload_backoff_min_s: None,
+            first_token_timeout_s: None,
+            stream: None,
+            rate_limit_group: None,
+            max_concurrent: None,
+            max_requests_per_minute: None,
+        };
+        assert!(!reviewer_provenance_matches(&provider, "", ""));
+        assert!(!reviewer_provenance_matches(&provider, "reviewer", ""));
+        assert!(!reviewer_provenance_matches(&provider, "", "reviewer"));
+        assert!(reviewer_provenance_matches(
+            &provider,
+            "reviewer",
+            "reviewer-alias"
+        ));
     }
 
     #[test]

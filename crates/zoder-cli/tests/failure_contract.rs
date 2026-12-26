@@ -558,6 +558,7 @@ fn a_truncated_diff_is_classified_diff_truncated_in_the_result() {
 async fn a_partial_exclusion_set_refuses_to_approve() {
     let dir = tempfile::tempdir().expect("tempdir");
     let repo = seed_repo(dir.path());
+    std::fs::create_dir_all(repo.join("src")).unwrap();
     std::fs::write(repo.join("src/kept.rs"), "fn main() {}\n").unwrap();
     std::fs::write(repo.join("src/excluded.rs"), "fn generated() {}\n").unwrap();
 
@@ -605,6 +606,49 @@ async fn a_partial_exclusion_set_refuses_to_approve() {
         "{doc}"
     );
     assert!(provider.received_requests().await.unwrap().is_empty());
+}
+
+/// REGRESSION: a reviewer whose response omits its model cannot prove which
+/// reviewer served an approval.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_missing_response_model_does_not_approve() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let repo = seed_repo(dir.path());
+    std::fs::write(repo.join("change.rs"), "fn main() {}\n").unwrap();
+
+    let provider = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": "mock",
+            "object": "chat.completion",
+            "created": 0,
+            "model": null,
+            "choices": [{
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": "{\"verdict\":\"approve\",\"summary\":\"No concrete defects.\",\"findings\":[],\"next_steps\":[]}",
+                },
+                "finish_reason": "stop",
+            }],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+        })))
+        .mount(&provider)
+        .await;
+    seed_home_with_provider(dir.path(), &provider.uri());
+
+    let output = run(zoder(dir.path())
+        .current_dir(&repo)
+        .args(["--json", "review"]));
+    assert_ne!(
+        exit_code(&output),
+        exit_code::SUCCESS,
+        "stdout:\n{}\nstderr:\n{}",
+        stdout(&output),
+        stderr(&output)
+    );
+    let doc = single_json_document(&output);
+    assert_ne!(doc["verdict"], "approve", "{doc}");
 }
 
 /// A successful review must NOT carry a `failure` field: the field is
