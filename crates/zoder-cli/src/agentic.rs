@@ -21741,6 +21741,7 @@ mod review_chunk_fanout_tests {
                     && !text.contains("did not satisfy the review schema")
                 {
                     return ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                        "model": "working-model/glm-5.1",
                         "choices": [{
                             "message": {"role": "assistant", "content": "not a verdict"},
                             "finish_reason": "stop"
@@ -21770,6 +21771,7 @@ mod review_chunk_fanout_tests {
                     .set_delay(Duration::from_millis(this_delay))
                     .set_body_string(
                         serde_json::json!({
+                            "model": "working-model/glm-5.1",
                             "choices": [{
                                 "message": {"role": "assistant", "content": review},
                                 "finish_reason": "stop"
@@ -22300,6 +22302,7 @@ mod review_chunk_fanout_tests {
                         .set_body_string("max_tokens is too large for this request");
                 }
                 ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "model": "broken-model/reviewer",
                     "choices": [{
                         "message": {"role": "assistant", "content": "I could not review this diff."},
                         "finish_reason": "stop"
@@ -22554,6 +22557,7 @@ mod reviewer_chain_dispatch_tests {
         })
         .to_string();
         let body = serde_json::json!({
+            "model": "working-model/reviewer",
             "choices": [{
                 "message": {"role": "assistant", "content": review},
                 "finish_reason": "stop"
@@ -22614,9 +22618,14 @@ mod reviewer_chain_dispatch_tests {
 
     /// Body shape matches the real OpenAI non-streaming response so
     /// the existing parser in `OpenAiProvider::stream_chat` produces
-    /// a real `Completion`.
-    async fn mount_200_openai_chat_completion(server: &MockServer) {
+    /// a real `Completion`. A 200 OpenAI-shaped chat completion reporting
+    /// `served` in the response `model` field so fixtures whose requested
+    /// reviewer id differs from `working-model/reviewer` (e.g. a
+    /// nemotron35 alias) still satisfy the reviewer provenance identity
+    /// check.
+    async fn mount_200_openai_chat_completion_as(server: &MockServer, served: &str) {
         let body = serde_json::json!({
+            "model": served,
             "choices": [
                 {
                     "message": {
@@ -22674,6 +22683,14 @@ mod reviewer_chain_dispatch_tests {
     }
 
     fn openai_review_completion(summary: &str) -> String {
+        openai_review_completion_as(summary, "working-model/reviewer")
+    }
+
+    /// Like [`openai_review_completion`], but reports `served` in the
+    /// response `model` field so fixtures whose requested reviewer id
+    /// differs (e.g. `broken-model/coder-6.7b`) still satisfy the
+    /// reviewer provenance identity check.
+    fn openai_review_completion_as(summary: &str, served: &str) -> String {
         let review = serde_json::json!({
             "verdict": "approve",
             "summary": summary,
@@ -22682,6 +22699,7 @@ mod reviewer_chain_dispatch_tests {
         })
         .to_string();
         serde_json::json!({
+            "model": served,
             "choices": [
                 {
                     "message": {
@@ -22723,9 +22741,13 @@ mod reviewer_chain_dispatch_tests {
 
     /// OpenAI-shaped chat completion wrapping a structured JSON review.
     /// The review is the caller's, so mounts can vary the verdict and
-    /// findings without duplicating the wire shape.
+    /// findings without duplicating the wire shape. `openai_completion` and
+    /// `openai_review_completion` both route their envelope through this
+    /// helper so every fixture carries the reported `model` identity a
+    /// pinned reviewer dispatch requires.
     fn openai_completion(review: serde_json::Value) -> String {
         serde_json::json!({
+            "model": "working-model/reviewer",
             "choices": [{
                 "message": {"role": "assistant", "content": review.to_string()},
                 "finish_reason": "stop"
@@ -23021,7 +23043,7 @@ mod reviewer_chain_dispatch_tests {
             .respond_with(ResponseTemplate::new(503).set_body_string("primary unavailable"))
             .mount(&server)
             .await;
-        mount_200_openai_chat_completion(&server).await;
+        mount_200_openai_chat_completion_as(&server, "working-model/reviewer").await;
         write_corpus(
             home,
             &[
@@ -23168,7 +23190,7 @@ mod reviewer_chain_dispatch_tests {
             )
             .mount(&server)
             .await;
-        mount_200_openai_chat_completion(&server).await;
+        mount_200_openai_chat_completion_as(&server, "working-model/reviewer").await;
         write_corpus(
             home,
             &[
@@ -23422,6 +23444,7 @@ mod reviewer_chain_dispatch_tests {
         Mock::given(method("POST"))
             .and(path("/broken/v1/chat/completions"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "model": "broken-model/reviewer",
                 "choices": [{
                     "message": {"role": "assistant", "content": "I could not review this diff."},
                     "finish_reason": "stop"
@@ -23430,7 +23453,7 @@ mod reviewer_chain_dispatch_tests {
             })))
             .mount(&server)
             .await;
-        mount_200_openai_chat_completion(&server).await;
+        mount_200_openai_chat_completion_as(&server, "working-model/reviewer").await;
         write_corpus(home, &["broken-model/reviewer", "working-model/reviewer"]);
         write_config(
             home,
@@ -23620,7 +23643,7 @@ mod reviewer_chain_dispatch_tests {
         let _guard = HomeGuard::new(home);
         let local = MockServer::start().await;
         let hosted = MockServer::start().await;
-        mount_200_openai_chat_completion(&local).await;
+        mount_200_openai_chat_completion_as(&local, "local-model/reviewer").await;
         // The hosted provider's base URL is an IPv4-mapped IPv6 loopback
         // literal: it reaches the local mock while `Provider::is_local_route`
         // classifies it as HOSTED (the route classification is endpoint
@@ -23629,8 +23652,10 @@ mod reviewer_chain_dispatch_tests {
         Mock::given(method("POST"))
             .and(path("/hosted/v1/chat/completions"))
             .respond_with(
-                ResponseTemplate::new(200)
-                    .set_body_string(openai_review_completion("hosted reviewer ok")),
+                ResponseTemplate::new(200).set_body_string(openai_review_completion_as(
+                    "hosted reviewer ok",
+                    "hosted-model/reviewer",
+                )),
             )
             .mount(&hosted)
             .await;
@@ -23671,8 +23696,10 @@ mod reviewer_chain_dispatch_tests {
         Mock::given(method("POST"))
             .and(path("/local/v1/chat/completions"))
             .respond_with(
-                ResponseTemplate::new(200)
-                    .set_body_string(openai_review_completion("local reviewer ok")),
+                ResponseTemplate::new(200).set_body_string(openai_review_completion_as(
+                    "local reviewer ok",
+                    "local-model/reviewer",
+                )),
             )
             .mount(&local)
             .await;
@@ -24094,7 +24121,7 @@ mod reviewer_chain_dispatch_tests {
             })
             .mount(&server)
             .await;
-        mount_200_openai_chat_completion(&server).await;
+        mount_200_openai_chat_completion_as(&server, "working-model/glm-5.1").await;
 
         write_corpus(&home, &["broken-model/coder-6.7b", "working-model/glm-5.1"]);
         write_config(
@@ -24159,18 +24186,25 @@ mod reviewer_chain_dispatch_tests {
             .and(path("/broken/v1/chat/completions"))
             .respond_with(move |_: &wiremock::Request| {
                 let attempt = broken_hits_for_responder.fetch_add(1, Ordering::SeqCst);
+                let body = openai_review_completion_as(
+                    if attempt == 0 {
+                        "head was too slow"
+                    } else {
+                        "head retry ok"
+                    },
+                    "broken-model/coder-6.7b",
+                );
                 if attempt == 0 {
                     ResponseTemplate::new(200)
                         .set_delay(Duration::from_secs(2))
-                        .set_body_string(openai_review_completion("head was too slow"))
+                        .set_body_string(body)
                 } else {
-                    ResponseTemplate::new(200)
-                        .set_body_string(openai_review_completion("head retry ok"))
+                    ResponseTemplate::new(200).set_body_string(body)
                 }
             })
             .mount(&server)
             .await;
-        mount_200_openai_chat_completion(&server).await;
+        mount_200_openai_chat_completion_as(&server, "working-model/glm-5.1").await;
 
         write_corpus(&home, &["broken-model/coder-6.7b", "working-model/glm-5.1"]);
         write_config(
@@ -24221,7 +24255,7 @@ mod reviewer_chain_dispatch_tests {
             .respond_with(ResponseTemplate::new(503).set_body_string("queue full"))
             .mount(&server)
             .await;
-        mount_200_openai_chat_completion(&server).await;
+        mount_200_openai_chat_completion_as(&server, "working-model/glm-5.1").await;
 
         write_corpus(&home, &["broken-model/coder-6.7b", "working-model/glm-5.1"]);
         write_config(
@@ -24267,7 +24301,7 @@ mod reviewer_chain_dispatch_tests {
             .and(path("/working/v1/chat/completions"))
             .respond_with(move |_: &wiremock::Request| {
                 counter.fetch_add(1, Ordering::SeqCst);
-                ResponseTemplate::new(200).set_body_json(json!({"choices":[{"message":{"content":
+                ResponseTemplate::new(200).set_body_json(json!({"model":"working-model/glm-5.1","choices":[{"message":{"content":
                     r#"{"verdict":"approve","summary":"No defects in the supplied diff.","findings":[],"next_steps":[]}"#
                 },"finish_reason":"stop"}]}))
             })
@@ -24401,7 +24435,15 @@ mod reviewer_chain_dispatch_tests {
     const APPROVE_VERDICT: &str = r#"{"verdict":"approve","summary":"No defects in the supplied diff.","findings":[],"next_steps":[]}"#;
 
     fn approve_response() -> ResponseTemplate {
+        approve_response_as("working-model/reviewer")
+    }
+
+    /// Like [`approve_response`], but reports `served` in the response
+    /// `model` field so fixtures whose requested reviewer id differs
+    /// (e.g. `gated-model/reviewer`) still satisfy the provenance check.
+    fn approve_response_as(served: &str) -> ResponseTemplate {
         ResponseTemplate::new(200).set_body_json(json!({
+            "model": served,
             "choices":[{"message":{"content":APPROVE_VERDICT},"finish_reason":"stop"}]
         }))
     }
@@ -24448,7 +24490,7 @@ mod reviewer_chain_dispatch_tests {
             .and(path("/provider-a/v1/chat/completions"))
             .respond_with(move |_: &wiremock::Request| {
                 if ch.fetch_add(1, Ordering::SeqCst) < 2 {
-                    approve_response()
+                    approve_response_as("gated-model/reviewer")
                 } else {
                     ResponseTemplate::new(429)
                         .insert_header("retry-after", "45")
@@ -24551,7 +24593,7 @@ mod reviewer_chain_dispatch_tests {
             .await;
         Mock::given(method("POST"))
             .and(path("/provider-a/v1/chat/completions"))
-            .respond_with(approve_response())
+            .respond_with(approve_response_as("gated-model/reviewer"))
             .mount(&server)
             .await;
         mount_working(&server).await;
@@ -24647,7 +24689,7 @@ mod reviewer_chain_dispatch_tests {
                     let answer = if repaired && n == 1 {
                         r#"{"verdict":"approve","summary":"No defects in the supplied diff.","findings":[],"next_steps":[]}"#
                     } else { r#"Example schema: {"verdict":"approve"}"# };
-                    ResponseTemplate::new(200).set_body_json(json!({"choices":[{"message":{"content":answer},"finish_reason":"stop"}]}))
+                    ResponseTemplate::new(200).set_body_json(json!({"model":"working-model/glm-5.1","choices":[{"message":{"content":answer},"finish_reason":"stop"}]}))
                 }).mount(&server).await;
             write_corpus(dir.path(), &["working-model/glm-5.1"]);
             write_config(dir.path(), &server.uri(), "working-model/glm-5.1");
@@ -24807,7 +24849,7 @@ mod reviewer_chain_dispatch_tests {
             .respond_with(ResponseTemplate::new(503).set_body_string("backend unavailable"))
             .mount(&server)
             .await;
-        mount_200_openai_chat_completion(&server).await;
+        mount_200_openai_chat_completion_as(&server, "working-model/glm-5.1").await;
 
         write_corpus(&home, &["broken-model/coder-6.7b", "working-model/glm-5.1"]);
         write_config(
@@ -24896,7 +24938,7 @@ model_provider = "custom.reviewer"
         .expect("write engine config.toml");
 
         let server = MockServer::start().await;
-        mount_200_openai_chat_completion(&server).await;
+        mount_200_openai_chat_completion_as(&server, "nemotron35").await;
 
         write_corpus(&home, &["nemotron35"]);
         // Deliberately `serves: ["nemotron35"]` only — no "reviewer" entry
@@ -25019,7 +25061,7 @@ model_provider = "custom.nemotron35"
         .expect("write engine config.toml");
 
         let server = MockServer::start().await;
-        mount_200_openai_chat_completion(&server).await;
+        mount_200_openai_chat_completion_as(&server, "nemotron35").await;
 
         // Also list the alias itself in `serves`, matching this project's
         // real convention (and the exact shape that broke the first
@@ -25099,7 +25141,7 @@ model_provider = "custom.nemotron35"
 
         let server = MockServer::start().await;
         mount_404_function_not_found(&server).await;
-        mount_200_openai_chat_completion(&server).await;
+        mount_200_openai_chat_completion_as(&server, "working-model/glm-5.1").await;
 
         write_corpus(&home, &["broken-model/coder-6.7b", "working-model/glm-5.1"]);
         write_config(
@@ -25413,7 +25455,7 @@ model_provider = "custom.nemotron35"
         // Single working model: a clean chain must produce a real
         // completion without any fallback-worthy errors, so we can
         // verify the SUCCESS path of `dispatch_reviewer_for_model`.
-        mount_200_openai_chat_completion(&server).await;
+        mount_200_openai_chat_completion_as(&server, "working-model/glm-5.1").await;
 
         write_corpus(&home, &["working-model/glm-5.1"]);
         write_config(&home, &server.uri(), "working-model/glm-5.1");
@@ -25625,7 +25667,7 @@ model_provider = "custom.nemotron35"
             8192,
         )
         .expect_err("an exclusion-emptied diff must not become an empty approve");
-        assert!(err.to_string().contains("exclusions removed every file"));
+        assert!(err.to_string().contains("exclusions removed changed files"));
         // An acquisition-truncated diff must be refused even if the configured
         // total cap would accept its (partial) byte length.
         let truncated = format!(
@@ -25703,7 +25745,7 @@ model_provider = "custom.nemotron35"
         let home = home_dir.path();
         let _guard = HomeGuard::new(home);
         let server = MockServer::start().await;
-        mount_200_openai_chat_completion(&server).await;
+        mount_200_openai_chat_completion_as(&server, "working-model/reviewer").await;
         write_corpus(home, &["working-model/reviewer"]);
         write_config(home, &server.uri(), "working-model/reviewer");
         let cli = dummy_cli();
@@ -25898,7 +25940,7 @@ model_provider = "custom.nemotron35"
                     "prose only, no json".to_string()
                 };
                 ResponseTemplate::new(200).set_body_json(
-                    json!({"choices":[{"message":{"content":content},"finish_reason":"stop"}]}),
+                    json!({"model":"working-model/reviewer","choices":[{"message":{"content":content},"finish_reason":"stop"}]}),
                 )
             })
             .mount(&server)
@@ -26058,6 +26100,7 @@ model_provider = "custom.nemotron35"
                 if max_tokens > 2048 {
                     // The repair call (doubled budget): answer with a verdict.
                     ResponseTemplate::new(200).set_body_json(json!({
+                        "model": "working-model/reviewer",
                         "choices": [{
                             "message": {"content": r#"{"verdict":"approve","summary":"ok on repair","findings":[],"next_steps":[]}"#},
                             "finish_reason": "stop"
@@ -26068,6 +26111,7 @@ model_provider = "custom.nemotron35"
                     // First call: the whole 2048 budget burned on reasoning,
                     // no answer.
                     ResponseTemplate::new(200).set_body_json(json!({
+                        "model": "working-model/reviewer",
                         "choices": [{
                             "message": {"role": "assistant", "content": "", "reasoning_content": "long hidden reasoning"},
                             "finish_reason": "length"
@@ -26156,6 +26200,7 @@ model_provider = "custom.nemotron35"
         Mock::given(method("POST"))
             .and(path("/working/v1/chat/completions"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "model": "working-model/reviewer",
                 "choices": [{
                     "message": {"role": "assistant", "content": "", "reasoning_content": "still thinking"},
                     "finish_reason": "length"
@@ -26232,6 +26277,7 @@ model_provider = "custom.nemotron35"
                 let max_tokens = value.get("max_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
                 if max_tokens > 2048 {
                     ResponseTemplate::new(200).set_body_json(json!({
+                        "model": "working-model/reviewer",
                         "choices": [{
                             "message": {"content": r#"{"verdict":"approve","summary":"ok on repair","findings":[],"next_steps":[]}"#},
                             "finish_reason": "stop"
@@ -26240,6 +26286,7 @@ model_provider = "custom.nemotron35"
                     }))
                 } else {
                     ResponseTemplate::new(200).set_body_json(json!({
+                        "model": "working-model/reviewer",
                         "choices": [{
                             "message": {"role": "assistant", "content": null},
                             "finish_reason": "length"
@@ -26299,6 +26346,7 @@ model_provider = "custom.nemotron35"
                 if !wants_stream && max_tokens > 2048 {
                     // The repair call: a normal non-stream verdict.
                     ResponseTemplate::new(200).set_body_json(json!({
+                        "model": "working-model/reviewer",
                         "choices": [{
                             "message": {"content": r#"{"verdict":"approve","summary":"ok on repair","findings":[],"next_steps":[]}"#},
                             "finish_reason": "stop"
@@ -26317,6 +26365,7 @@ data: [DONE]\n\n";
                 } else {
                     // The first call as a non-stream empty-at-length body.
                     ResponseTemplate::new(200).set_body_json(json!({
+                        "model": "working-model/reviewer",
                         "choices": [{
                             "message": {"role": "assistant", "content": "", "reasoning_content": "hmm"},
                             "finish_reason": "length"
@@ -26371,6 +26420,7 @@ data: [DONE]\n\n";
                 let max_tokens = value.get("max_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
                 if max_tokens > 2048 {
                     ResponseTemplate::new(200).set_body_json(json!({
+                        "model": "working-model/reviewer",
                         "choices": [{
                             "message": {"content": r#"{"verdict":"approve","summary":"ok on repair","findings":[],"next_steps":[]}"#},
                             "finish_reason": "stop"
@@ -26379,6 +26429,7 @@ data: [DONE]\n\n";
                     }))
                 } else {
                     ResponseTemplate::new(200).set_body_json(json!({
+                        "model": "working-model/reviewer",
                         "choices": [{
                             "message": {"role": "assistant", "content": ""},
                             "finish_reason": "length"
@@ -26432,6 +26483,7 @@ data: [DONE]\n\n";
                 let max_tokens = value.get("max_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
                 if max_tokens > 2048 {
                     ResponseTemplate::new(200).set_body_json(json!({
+                        "model": "working-model/reviewer",
                         "choices": [{
                             "message": {"content": r#"{"verdict":"approve","summary":"ok on repair","findings":[],"next_steps":[]}"#},
                             "finish_reason": "stop"
@@ -26440,6 +26492,7 @@ data: [DONE]\n\n";
                     }))
                 } else {
                     ResponseTemplate::new(200).set_body_json(json!({
+                        "model": "working-model/reviewer",
                         "choices": [{
                             "message": {"role": "assistant", "content": ""},
                             "finish_reason": "length"
@@ -27101,7 +27154,7 @@ data: [DONE]\n\n";
             .respond_with(ResponseTemplate::new(503).set_body_string("primary unavailable"))
             .mount(&server)
             .await;
-        mount_200_openai_chat_completion(&server).await;
+        mount_200_openai_chat_completion_as(&server, "working-model/reviewer").await;
         write_corpus(
             home,
             &[
@@ -27194,7 +27247,7 @@ data: [DONE]\n\n";
             .respond_with(ResponseTemplate::new(503).set_body_string("primary unavailable"))
             .mount(&server)
             .await;
-        mount_200_openai_chat_completion(&server).await;
+        mount_200_openai_chat_completion_as(&server, "working-model/reviewer").await;
         write_corpus(
             home,
             &[
@@ -27885,7 +27938,10 @@ uri = "{uri}/m3/v1"
             .and(path("/m3/v1/chat/completions"))
             .respond_with(move |_: &wiremock::Request| {
                 m3_counter.fetch_add(1, Ordering::SeqCst);
-                ResponseTemplate::new(200).set_body_string(openai_review_completion("sibling"))
+                ResponseTemplate::new(200).set_body_string(openai_review_completion_as(
+                    "sibling",
+                    "minimax-m3/reviewer",
+                ))
             })
             .mount(&server)
             .await;
@@ -28383,6 +28439,7 @@ mod reviewer_ledger_billing_tests {
             &server,
             "/free",
             serde_json::json!({
+                "model": "free-model/reviewer",
                 "choices": [{
                     "message": {"role": "assistant", "content": review},
                     "finish_reason": "stop"
@@ -28444,6 +28501,7 @@ mod reviewer_ledger_billing_tests {
             &server,
             "/metered",
             serde_json::json!({
+                "model": "metered-model/reviewer",
                 "choices": [{
                     "message": {"role": "assistant", "content": review},
                     "finish_reason": "stop"
@@ -28501,6 +28559,7 @@ mod reviewer_ledger_billing_tests {
             &server,
             "/metered",
             serde_json::json!({
+                "model": "metered-model/reviewer",
                 "choices": [{
                     "message": {"role": "assistant", "content": review},
                     "finish_reason": "stop"
@@ -28574,6 +28633,7 @@ mod reviewer_ledger_billing_tests {
             &server,
             "/metered",
             serde_json::json!({
+                "model": "metered-model/reviewer",
                 "choices": [{
                     "message": {"role": "assistant", "content": review},
                     "finish_reason": "stop"
