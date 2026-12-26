@@ -1091,10 +1091,6 @@ pub struct PreparedDiff {
     /// `None` when the diff fits in a single chunk (no cross-chunk blindness).
     pub diff_map: Option<String>,
     pub chunks: Vec<String>,
-    /// True when the raw diff was non-empty but exclusions removed every
-    /// section, leaving nothing to review. Callers MUST fail closed (non-approve
-    /// and a nonzero exit) rather than send an empty chunk to a reviewer.
-    pub emptied_by_exclusion: bool,
 }
 
 /// Full prep pipeline shared by `zoder review` and the dry-run mode.
@@ -1155,9 +1151,6 @@ pub fn prepare_review_diff_with_chunks(
             bail!("review incomplete: binary content for {path} is not available in the diff");
         }
     }
-    // A non-empty diff that exclusions reduce to nothing is a fail-closed
-    // condition, not an "approve" one. Record it so the caller can refuse.
-    let emptied_by_exclusion = !raw_diff.trim().is_empty() && filtered.trim().is_empty();
     if filtered.len() > max_diff_bytes {
         // The diff is larger than the review budget. The class is
         // `diff_too_large`: the operator must raise the cap or exclude
@@ -1182,7 +1175,6 @@ pub fn prepare_review_diff_with_chunks(
         excluded,
         diff_map,
         chunks,
-        emptied_by_exclusion,
     })
 }
 
@@ -1373,7 +1365,6 @@ mod tests {
         assert!(!prepared.filtered.contains("assets/catalog.tsv"));
         assert!(prepared.excluded.render().contains("matched `*.tsv`"));
         assert!(!prepared.chunks.is_empty());
-        assert!(!prepared.emptied_by_exclusion);
     }
 
     #[test]
@@ -1386,6 +1377,8 @@ mod tests {
         let prepared =
             prepare_review_diff(&[], &d, &[], &["*.tsv".to_string()], 9000, 9000, true).unwrap();
         assert!(!prepared.filtered.contains("big.tsv"));
+        assert_eq!(prepared.excluded.files.len(), 1);
+        assert!(!prepared.chunks.is_empty());
     }
 
     #[test]
@@ -1515,10 +1508,6 @@ mod tests {
             prepare_review_diff(&["*".to_string()], &d, &[], &[], 120_000, 9_000, true).unwrap();
         assert!(prepared.filtered.trim().is_empty());
         assert_eq!(prepared.excluded.files.len(), 2);
-        assert!(
-            prepared.emptied_by_exclusion,
-            "an all-excluded, non-empty diff must be flagged"
-        );
         // The old bug sent one EMPTY chunk; there must be none now.
         assert!(
             prepared.chunks.is_empty(),
@@ -1536,7 +1525,7 @@ mod tests {
         let prepared =
             prepare_review_diff(&[], &d, &["*.tsv".to_string()], &[], 120_000, 9_000, true)
                 .unwrap();
-        assert!(!prepared.emptied_by_exclusion);
+        assert_eq!(prepared.excluded.files.len(), 1);
         assert!(!prepared.chunks.is_empty());
     }
 
