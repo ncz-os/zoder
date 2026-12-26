@@ -1468,11 +1468,12 @@ fn plan_loop_review(
         caps.max_chunks,
         true,
     )?;
-    // An exclusion rule that removes every changed file must not turn into an
-    // empty prompt the reviewer approves.
+    // Any exclusion removes part of the requested whole-diff review. Refuse
+    // before dispatch instead of reviewing the remaining files.
     anyhow::ensure!(
-        !prepared.emptied_by_exclusion,
-        "review diff is non-empty but exclusions removed every file; refusing to approve an unreviewed diff"
+        prepared.excluded.is_empty(),
+        "review incomplete: exclusions removed changed files; refusing to approve a partial diff: {}",
+        prepared.excluded.render()
     );
     // The preamble goes INSIDE the baton, after the cache-stable head. It used
     // to be prepended to every chunk prompt, which put the task text and the
@@ -7375,17 +7376,15 @@ unbound, or missing imports:\n{context}"
         return Ok(());
     }
 
-    // Fail closed: a raw diff that exclusions reduce to nothing must NOT be
-    // sent to a reviewer as an empty chunk (which typically draws an APPROVE).
-    // Emit a structured non-approve payload that carries the exclusion report
-    // (counts + paths) to stdout / result.json, then exit nonzero so a CI gate
-    // cannot read this as a clean review.
-    if prepared.emptied_by_exclusion {
+    // Any excluded changed file makes the whole-diff review incomplete.
+    // Report it and refuse before dispatching a reviewer, so a filtered
+    // subset can never be mistaken for a complete review.
+    if !prepared.excluded.is_empty() {
         let report = prepared.excluded.render();
         let failed = ReviewerSlot::Failed {
             model: "(exclusions)".into(),
             err: format!(
-                "exclusions removed every changed file from a non-empty {label} diff; refusing to review an empty diff. {report}"
+                "exclusions removed changed files from the {label} diff; refusing to approve a partial review. {report}"
             ),
         };
         let aggregate = ReviewAggregate {
@@ -7399,15 +7398,13 @@ unbound, or missing imports:\n{context}"
             chunking: None,
             confirm: &[],
         };
-        // The exclusions removed every changed file. The diff was fine; the
-        // EXCLUSION SET emptied it, and the same invocation would empty it
-        // again. That is a configuration problem the operator must fix (or a
-        // diff that is entirely excluded), not a transient one.
+        // The same exclusion set would leave the review incomplete again;
+        // this is a configuration problem, not a transient provider error.
         let failure = crate::failure::ClassifiedFailure::new(
             crate::failure::FailureCode::ConfigError,
             format!(
-                "review refused: exclusions left nothing to review while the raw {label} diff was non-empty \
-                 ({} byte(s) raw -> 0; aggregate verdict `{}`); {report}",
+                "review refused: exclusions left a partial {label} diff \
+                 ({} byte(s) raw; aggregate verdict `{}`); {report}",
                 diff.len(),
                 aggregate_verdict(&aggregate)
             ),
