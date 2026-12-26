@@ -71,7 +71,7 @@ fn seed_home(dir: &Path, base_url: &str) {
     let corpus = serde_json::json!({
         "source": "test",
         "models": [
-            {"id": "seed-model/one", "kind": "chat", "free": true, "routable": true},
+            {"id": "seed-model/one", "kind": "chat", "free": true, "route_candidate": true},
             {"id": "seed-model/unroutable", "kind": "chat", "free": true,
              "route_candidate": false},
             {"id": "seed-model/embed", "kind": "embed", "free": true,
