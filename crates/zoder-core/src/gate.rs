@@ -160,7 +160,7 @@ fn ecosystem_matches(eco: Ecosystem, marker_files: &[&str]) -> bool {
 //    Rust, deny before audit).
 //  - REQUIREDNESS: build is required everywhere; fmt/lint/format is
 //    optional for Node and Python (package-manager or formatter absent
-//    mid-refactor should not block); every Rust/Node/Python/Go audit is
+//    mid-refactor should not block); every `deny`/`audit` step except Rust `cargo audit` is
 //    required. See `catalog_fixtures_*`.
 
 /// One catalog entry: step name, category, argv, tool, requiredness.

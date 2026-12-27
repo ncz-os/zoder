@@ -1466,7 +1466,7 @@ mod tests {
     #[test]
     fn touched_paths_are_sorted_deduplicated_and_map_renames() {
         let diff = format!(
-            "{}{}{}",
+            "{}{}{}{}",
             diff_file(
                 "src/beta.rs",
                 "@@ -1,2 +1,2 @@\n-old\n+use std::collections::BTreeSet;\n",
@@ -1479,9 +1479,7 @@ mod tests {
                 "src/alpha.rs",
                 "@@ -1 +1 @@\n-old\n+new\n",
             ),
-            format!(
-                "diff --git a/src/old_name.rs b/src/new_name.rs\nsimilarity index 90%\nrename from src/old_name.rs\nrename to src/new_name.rs\n--- a/src/old_name.rs\n+++ b/src/new_name.rs\n@@ -1 +1 @@\n-x\n+y\n"
-            )
+            "diff --git a/src/old_name.rs b/src/new_name.rs\nsimilarity index 90%\nrename from src/old_name.rs\nrename to src/new_name.rs\n--- a/src/old_name.rs\n+++ b/src/new_name.rs\n@@ -1 +1 @@\n-x\n+y\n"
         );
         let paths = touched_paths(&diff);
         assert_eq!(

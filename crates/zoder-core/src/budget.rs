@@ -252,7 +252,7 @@ impl Budget {
     /// the decline via `note_budget_decline`, so callers cannot forget the
     /// cooldown write.
     ///
-    /// Kept for the two-argument call shape: day and week windows read as
+    /// Kept for the month-only call shape: day and week windows read as
     /// zero here (no ledger evidence), so only per-call and monthly caps
     /// can trip. Callers with all three window spends use
     /// [`Budget::evaluate_windows_decline`].
@@ -948,7 +948,8 @@ mod tests {
             (0.15, WindowSpend::month_only(0.0)),
             (0.50, WindowSpend::new(0.0, 0.0, 0.0)),
         ] {
-            let verdict = b.evaluate(estimate, spend.month);
+            let dir = tempfile::tempdir().unwrap();
+            let verdict = b.evaluate(&dir.path().join("ledger.jsonl"), estimate, spend.month);
             let decline = b
                 .evaluate_decline(estimate, spend.month)
                 .unwrap()
