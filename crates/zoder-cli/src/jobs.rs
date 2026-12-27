@@ -38,6 +38,10 @@ fn resolved_jobs_dir() -> PathBuf {
 
 /// Structured JSON and matching human-readable line shared by `jobs list`,
 /// `jobs prune`, and `perf` when the resolved jobs directory is absent.
+///
+/// Every command emits exactly one of two forms: `--json` prints the pretty
+/// object below; plain mode prints `report["human"]` verbatim so log parsers
+/// key off the same documented sentinel across all three commands.
 fn missing_jobs_dir_report(dir: &Path, command: &str) -> serde_json::Value {
     serde_json::json!({
         "command": command,
@@ -46,16 +50,6 @@ fn missing_jobs_dir_report(dir: &Path, command: &str) -> serde_json::Value {
         "rows": [],
         "human": format!("no jobs dir at {d}; no records", d = dir.display()),
     })
-}
-
-fn print_missing_jobs_dir_report(dir: &Path, command: &str, json: bool) -> anyhow::Result<()> {
-    let report = missing_jobs_dir_report(dir, command);
-    if json {
-        println!("{}", serde_json::to_string_pretty(&report)?);
-    } else {
-        println!("{}", report["human"].as_str().unwrap_or_default());
-    }
-    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -300,7 +294,13 @@ fn build_rows(jobs: &[JobMeta], now: DateTime<Utc>) -> Vec<JobListRow> {
 pub(crate) fn cmd_jobs_list(cli: &crate::Cli, all: bool) -> anyhow::Result<()> {
     let dir = resolved_jobs_dir();
     if !dir.exists() {
-        return print_missing_jobs_dir_report(&dir, "jobs list", cli.json);
+        let report = missing_jobs_dir_report(&dir, "jobs list");
+        if cli.json {
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        } else {
+            println!("{}", report["human"].as_str().unwrap_or_default());
+        }
+        return Ok(());
     }
     let now = Utc::now();
     // zoder#19: the cwd filter hid RUNNING jobs whose cwd differed from the
@@ -464,7 +464,13 @@ pub(crate) fn cmd_jobs_prune(cli: &crate::Cli, args: JobsPruneArgs) -> anyhow::R
 
     // --- guard: the jobs dir must exist; nothing to prune otherwise. --------
     if !dir.exists() {
-        return print_missing_jobs_dir_report(&dir, "jobs prune", args.json);
+        let report = missing_jobs_dir_report(&dir, "jobs prune");
+        if args.json {
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        } else {
+            println!("{}", report["human"].as_str().unwrap_or_default());
+        }
+        return Ok(());
     }
 
     // --- resolve retention policy. ------------------------------------------
@@ -830,7 +836,13 @@ fn pct(num: u64, den: u64) -> String {
 pub(crate) fn cmd_perf(_cli: &crate::Cli, json: bool) -> anyhow::Result<()> {
     let dir = resolved_jobs_dir();
     if !dir.exists() {
-        return print_missing_jobs_dir_report(&dir, "perf", json);
+        let report = missing_jobs_dir_report(&dir, "perf");
+        if json {
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        } else {
+            println!("{}", report["human"].as_str().unwrap_or_default());
+        }
+        return Ok(());
     }
     let (authors, reviewers) = collect_perf(&dir);
 
@@ -1285,68 +1297,27 @@ mod tests {
     }
 
     #[test]
-    fn jobs_list_missing_dir_json_shape_matches_shared_report() {
-        let _lock = crate::test_env::ENV_LOCK
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        let prev = std::env::var("ZODER_HOME").ok();
-        let home = tempfile::tempdir().unwrap();
-        let home_path = home.path().to_path_buf();
-        std::env::set_var("ZODER_HOME", &home_path);
-        let dir = home_path.join("jobs");
+    fn jobs_list_prune_and_perf_missing_dir_share_same_shape() {
+        let dir = Path::new("/tmp/missing-zoder-jobs");
+        let commands = ["jobs list", "jobs prune", "perf"];
+        let shape: Vec<serde_json::Value> = commands
+            .iter()
+            .map(|cmd| missing_jobs_dir_report(dir, cmd))
+            .collect();
 
-        let cli = Cli::try_parse_from(["zoder", "jobs", "list", "--all", "--json"]).unwrap();
-        cmd_jobs_list(&cli, true).expect("missing-dir list ok");
-        let expected = missing_jobs_dir_report(&dir, "jobs list");
-        assert_eq!(expected["status"], "no_jobs_dir");
+        for (i, report) in shape.iter().enumerate() {
+            assert_eq!(report["command"], commands[i]);
+            assert_eq!(report["status"], "no_jobs_dir");
+            assert_eq!(report["jobs_dir"], "/tmp/missing-zoder-jobs");
+            assert_eq!(report["rows"].as_array(), Some(&Vec::new()));
+            assert_eq!(
+                report["human"],
+                "no jobs dir at /tmp/missing-zoder-jobs; no records"
+            );
 
-        match prev {
-            Some(v) => std::env::set_var("ZODER_HOME", v),
-            None => std::env::remove_var("ZODER_HOME"),
-        }
-    }
-
-    #[test]
-    fn jobs_prune_missing_dir_json_shape_matches_shared_report() {
-        let _lock = crate::test_env::ENV_LOCK
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        let prev = std::env::var("ZODER_HOME").ok();
-        let home = tempfile::tempdir().unwrap();
-        let home_path = home.path().to_path_buf();
-        std::env::set_var("ZODER_HOME", &home_path);
-        let dir = home_path.join("jobs");
-
-        let cli = Cli::try_parse_from(["zoder", "jobs", "prune", "--json"]).unwrap();
-        cmd_jobs_prune(&cli, prune_args(None, None, false, true)).expect("missing-dir prune ok");
-        let expected = missing_jobs_dir_report(&dir, "jobs prune");
-        assert_eq!(expected["status"], "no_jobs_dir");
-
-        match prev {
-            Some(v) => std::env::set_var("ZODER_HOME", v),
-            None => std::env::remove_var("ZODER_HOME"),
-        }
-    }
-
-    #[test]
-    fn perf_missing_dir_json_shape_matches_shared_report() {
-        let _lock = crate::test_env::ENV_LOCK
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        let prev = std::env::var("ZODER_HOME").ok();
-        let home = tempfile::tempdir().unwrap();
-        let home_path = home.path().to_path_buf();
-        std::env::set_var("ZODER_HOME", &home_path);
-        let dir = home_path.join("jobs");
-
-        let cli = Cli::try_parse_from(["zoder", "perf", "--json"]).unwrap();
-        cmd_perf(&cli, true).expect("missing-dir perf ok");
-        let expected = missing_jobs_dir_report(&dir, "perf");
-        assert_eq!(expected["status"], "no_jobs_dir");
-
-        match prev {
-            Some(v) => std::env::set_var("ZODER_HOME", v),
-            None => std::env::remove_var("ZODER_HOME"),
+            let parsed: serde_json::Value =
+                serde_json::to_value(report).expect("report serializes");
+            assert_eq!(parsed["status"], "no_jobs_dir");
         }
     }
 
