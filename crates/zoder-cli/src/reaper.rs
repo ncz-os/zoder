@@ -578,22 +578,41 @@ fn daemon_unidentified(id: &str) -> bool {
         .contains(id)
 }
 
+/// Report how many owned scratch roots could not be removed after their
+/// non-recursive cleanup pass.
+pub(crate) fn report_cleanup_left_roots(count: usize) {
+    if count == 0 {
+        return;
+    }
+    crate::oplog!(
+        "zoder",
+        "[zoder] NOTE: {} owned scratch root(s) were left in place after best-effort \
+         cleanup; their contents were not removed recursively",
+        count
+    );
+}
+
 /// Whether the teardown may declare the run quiet.
 ///
-/// Four things have to be true at once: nothing is left to cancel, the reap
-/// found no work, and no session is left whose stop was never PROVEN. A
-/// session whose cancel was never confirmed and whose daemon could not be
-/// identified is retired from the sweep, but it is not proof the session
-/// stopped -- the pid record is written best-effort, so a live daemon with no
-/// record is a real shape. It blocks the quiet claim for the same reason an
-/// unreachable session does.
+/// Five things have to be true at once: nothing is left to cancel, the reap
+/// found no work, no owned scratch root failed cleanup, and no session is
+/// left whose stop was never PROVEN. A session whose cancel was never
+/// confirmed and whose daemon could not be identified is retired from the
+/// sweep, but it is not proof the session stopped -- the pid record is
+/// written best-effort, so a live daemon with no record is a real shape. It
+/// blocks the quiet claim for the same reason an unreachable session does.
 fn teardown_is_quiet(
     pending_sessions_empty: bool,
     outcome_quiet: bool,
     unreachable: usize,
     unidentified: usize,
+    cleanup_left_roots: usize,
 ) -> bool {
-    pending_sessions_empty && outcome_quiet && unreachable == 0 && unidentified == 0
+    pending_sessions_empty
+        && outcome_quiet
+        && unreachable == 0
+        && unidentified == 0
+        && cleanup_left_roots == 0
 }
 
 /// Retire a session whose cancel could not be delivered because the engine was
@@ -795,13 +814,16 @@ impl ReapPlan {
 
     /// Best-effort cleanup of the per-run scratch directory. Non-recursive, so
     /// this can never delete agent output: if anything is in there the call
-    /// simply fails and the directory stays. Called on the normal exit path
+    /// simply fails and the directory stays, and the count is reported by the
+    /// caller. Called on the normal exit path
     /// ([`RuntimeWatchdog::finish_ok_path`]) and after every watchdog/signal
     /// reap; a `ReapPlan` has no `Drop`, so this is the only cleanup point.
-    pub(crate) fn cleanup_owned_roots(&self) {
-        for dir in &self.owned_roots {
-            let _ = std::fs::remove_dir(dir);
-        }
+    /// Returns the number of owned roots left in place.
+    pub(crate) fn cleanup_owned_roots(&self) -> usize {
+        self.owned_roots
+            .iter()
+            .filter(|dir| std::fs::remove_dir(dir).is_err())
+            .count()
     }
 }
 
@@ -2333,6 +2355,8 @@ struct TeardownReport {
     /// What the exit-path CANCEL came to. Read by the log and the tests; it is
     /// not an exit code and nothing maps it to one.
     exit_cleanup: ExitCleanup,
+    /// Owned scratch roots that could not be removed at reap time.
+    cleanup_left_roots: usize,
 }
 
 impl TeardownReport {
@@ -2397,13 +2421,16 @@ fn teardown_rounds(plan: &ReapPlan, grace: Duration, socket: &Path) -> TeardownR
         // session stopped: its daemon may still run on a socket inode nothing
         // can name. So it also blocks early convergence, and the loop keeps
         // reaping for every remaining round instead of declaring the run quiet.
+        let cleanup_left_roots = plan.cleanup_owned_roots();
+        report.cleanup_left_roots = cleanup_left_roots;
+        report_cleanup_left_roots(cleanup_left_roots);
         if teardown_is_quiet(
             pending_sessions().is_empty(),
             outcome.quiet(),
             unreachable_session_count(),
             unidentified_daemon_count(),
+            cleanup_left_roots,
         ) {
-            plan.cleanup_owned_roots();
             return report;
         }
         // The warning is about WORK, so it is gated on work: the final round's
@@ -2434,7 +2461,9 @@ fn teardown_rounds(plan: &ReapPlan, grace: Duration, socket: &Path) -> TeardownR
             socket.display()
         );
     }
-    plan.cleanup_owned_roots();
+    let cleanup_left_roots = plan.cleanup_owned_roots();
+    report.cleanup_left_roots = cleanup_left_roots;
+    report_cleanup_left_roots(cleanup_left_roots);
     report
 }
 
@@ -4007,13 +4036,78 @@ mod tests {
                 scratch.is_dir(),
                 "the scratch dir exists while the run does"
             );
-            guard.finish();
+            assert_eq!(
+                guard
+                    .plan
+                    .as_ref()
+                    .expect("armed guard has a plan")
+                    .cleanup_owned_roots(),
+                0,
+                "an empty owned scratch root is removed"
+            );
+            guard.finished = true;
             scratch
         };
         assert!(
             !scratch.exists(),
             "zoder's own scratch dir must not outlive the run"
         );
+    }
+
+    /// A non-empty owned scratch root stays in place, and the cleanup count
+    /// records it rather than treating a skipped removal as success.
+    #[test]
+    fn a_non_empty_owned_scratch_root_is_counted_and_kept() {
+        let _lock = reap_test_lock();
+        let ws = Workspace::new();
+        let mut guard = ws.begin();
+        let plan = guard.plan.clone().expect("armed guard has a plan");
+        let scratch = plan
+            .owned_roots
+            .first()
+            .cloned()
+            .expect("an owned scratch dir");
+        std::fs::write(scratch.join("agent-output.txt"), b"keep").expect("scratch fixture");
+
+        assert_eq!(
+            plan.cleanup_owned_roots(),
+            1,
+            "a non-empty owned root left in place is reported"
+        );
+        assert!(scratch.is_dir(), "the scratch root remains");
+        assert!(
+            scratch.join("agent-output.txt").is_file(),
+            "cleanup is non-recursive and leaves agent output in place"
+        );
+
+        guard.finished = true;
+    }
+
+    /// When a cleanup error prevents an owned scratch root from being removed,
+    /// cleanup reports the root instead of claiming it disappeared.
+    #[test]
+    fn a_cleanup_failure_is_counted_and_kept() {
+        let _lock = reap_test_lock();
+        let ws = Workspace::new();
+        let mut guard = ws.begin();
+        let plan = guard.plan.clone().expect("armed guard has a plan");
+        let scratch = plan
+            .owned_roots
+            .first()
+            .cloned()
+            .expect("an owned scratch dir");
+
+        assert!(std::fs::remove_dir(&scratch).is_ok());
+        std::fs::File::create(&scratch).expect("create scratch fixture");
+
+        assert_eq!(
+            plan.cleanup_owned_roots(),
+            1,
+            "a root that cannot be removed is reported"
+        );
+        assert!(scratch.is_file(), "the scratch root remains");
+
+        guard.finished = true;
     }
 
     /// `zoder loop -C /tmp` must not turn every other process on the host with
@@ -4950,20 +5044,24 @@ mod tests {
     #[test]
     fn an_unidentified_daemon_blocks_the_quiet_claim() {
         assert!(
-            teardown_is_quiet(true, true, 0, 0),
+            teardown_is_quiet(true, true, 0, 0, 0),
             "a teardown with nothing left to cancel and nothing unproven is quiet"
         );
         assert!(
-            !teardown_is_quiet(true, true, 0, 1),
+            !teardown_is_quiet(true, true, 0, 1, 0),
             "a session with an unidentified daemon must block the quiet claim"
         );
         assert!(
-            !teardown_is_quiet(true, true, 1, 0),
+            !teardown_is_quiet(true, true, 1, 0, 0),
             "an unreachable session must block the quiet claim"
         );
         assert!(
-            !teardown_is_quiet(false, true, 0, 0),
+            !teardown_is_quiet(false, true, 0, 0, 0),
             "a session still waiting to be cancelled must block the quiet claim"
+        );
+        assert!(
+            !teardown_is_quiet(true, true, 0, 0, 1),
+            "an owned scratch root left in place must block the quiet claim"
         );
     }
 
