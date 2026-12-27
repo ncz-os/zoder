@@ -40,23 +40,6 @@ tempfile.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["rt", "macros"] }
 
-# Integration test targets under tests/ are gated behind the
-# `integration-tests` feature so they don't run by default. They still
-# exist and can be exercised explicitly with:
-#
-#     cargo test -p zoder-core --features integration-tests --test <name>
-#
-# Why they are off by default: the `--probe --all` hardening gate
-# pipes `cargo test ...` into `grep -q "test result: ok"` under `set -o
-# pipefail`. With the default test harness every integration binary
-# prints a `test result: ok` line on stdout, so after the first match
-# `grep -q` closes the pipe and the next binary's stdout write raises
-# SIGPIPE, which Rust turns into a panic (exit 101) that propagates
-# through pipefail even though the tests themselves pass. The unit
-# tests in `src/health_probe.rs` (and everywhere else) still run via
-# `cargo test -p zoder-core`, so the gate's required assertions are
-# exercised; the integration suite is gated behind a feature so it can
-# be opted into explicitly when needed.
 [features]
 default = []
 integration-tests = []
@@ -102,6 +85,6 @@ name = "socket_lifetime_20261104"
 path = "tests/socket_lifetime_20261104.rs"
 required-features = ["integration-tests"]
 [[test]]
-name = "hanzo_quota"
-path = "tests/hanzo_quota.rs"
+name = "config_overlay_errors"
+path = "tests/config_overlay_errors.rs"
 required-features = ["integration-tests"]
