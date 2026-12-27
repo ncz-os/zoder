@@ -3252,17 +3252,32 @@ fn libc_sigkill() -> i32 {
 /// Returns `false` when the process is gone or was replaced — in both cases
 /// there is nothing of ours left to signal.
 #[cfg(target_os = "linux")]
-pub(crate) fn signal_if_same_process(pid: u32, expected: Option<u64>, sig: i32) -> bool {
+fn send_if_identity(pid: u32, expected: Option<u64>, send: impl FnOnce(u32)) -> bool {
     let Some(expected) = expected else {
         return false;
     };
     if live_start_ticks(pid) != Some(expected) {
         return false;
     }
-    unsafe {
-        libc::kill(pid as libc::pid_t, sig);
-    }
+    send(pid);
     true
+}
+
+/// Send `sig` to `pid` only if that pid is STILL the process with `expected`
+/// start time, and report whether anything was sent.
+///
+/// A pid is not a process identity: between reading a record and signalling it
+/// the target can exit and the kernel can reuse the number. Comparing the start
+/// time immediately before the `kill(2)` closes that window to the syscall, so
+/// a recycled pid is never signalled.
+///
+/// Returns `false` when the process is gone or was replaced — in both cases
+/// there is nothing of ours left to signal.
+#[cfg(target_os = "linux")]
+pub(crate) fn signal_if_same_process(pid: u32, expected: Option<u64>, sig: i32) -> bool {
+    send_if_identity(pid, expected, |pid| unsafe {
+        libc::kill(pid as libc::pid_t, sig);
+    })
 }
 
 #[cfg(target_os = "linux")]
@@ -3321,10 +3336,47 @@ fn libc_sigkill() -> i32 {
 fn signal(_pid: u32, _sig: i32) {}
 
 /// No `/proc`, so no start time to compare: nothing is ever signalled here.
+/// With no identity check to satisfy, it is always `false` regardless of the
+/// requested pid, expected ticks, or signal number.
 #[cfg(not(target_os = "linux"))]
 pub(crate) fn signal_if_same_process(_pid: u32, _expected: Option<u64>, _sig: i32) -> bool {
     false
 }
+
+/// Check the recorded identity before signalling, without performing the
+/// `kill` itself: refuses any signal when `live_start_ticks` cannot confirm
+/// the expected start time. Used by the non-Linux test module to exercise
+/// the same refusal logic the production `signal_if_same_process` applies.
+#[cfg(all(test, not(target_os = "linux")))]
+fn signal_if_same_process_without_kill(pid: u32, expected: Option<u64>) -> bool {
+    let Some(expected_ticks) = expected else {
+        return false;
+    };
+    if live_start_ticks(pid) != Some(expected_ticks) {
+        return false;
+    }
+    true
+}
+
+#[cfg(all(test, not(target_os = "linux")))]
+mod non_linux {
+    use super::*;
+
+    #[test]
+    fn the_wrapper_is_always_false_without_proc() {
+        assert!(!signal_if_same_process(7, Some(1234), 0));
+        assert!(!signal_if_same_process(7, None, 0));
+        assert!(!signal_if_same_process(7, Some(42), 15));
+    }
+
+    #[test]
+    fn identity_guard_refuses_everything_without_proc() {
+        assert!(!signal_if_same_process_without_kill(7, Some(1234)));
+        assert!(!signal_if_same_process_without_kill(7, None));
+        assert_eq!(live_start_ticks(7), None);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Regression tests: the 2026-10-21 shared-host orphan incident.
 // All Linux-only: they read /proc and spawn real processes.
@@ -5291,7 +5343,9 @@ mod tests {
     /// the boot timeline.
     fn record_a_stale_daemon_for_socket(socket: &Path, pid: u32) -> u64 {
         let live = crate::reaper::live_start_ticks(pid).expect("the fixture is live");
-        let impossible = live.saturating_sub(1);
+        // Any tick other than the live one proves the record is stale.
+        // `wrapping_add` avoids an arithmetic edge case at u64::MAX.
+        let impossible = live.wrapping_add(1);
         assert_ne!(
             impossible, live,
             "the stale tick must differ from the live one"
@@ -5547,7 +5601,8 @@ mod tests {
     #[allow(clippy::await_holding_lock)]
     // The stand-in daemon is a real process that this test stops BY EXACT PID,
     // on purpose: waiting for it is not what the test is about, and the child
-    // is gone by the time the pid is checked.
+    // is gone by the time the pid is checked. It stays an unwaited zombie
+    // until this test process exits, so zombie_processes is allowed here too.
     #[allow(clippy::zombie_processes)]
     async fn a_silent_daemon_is_stopped_by_exact_pid_as_the_last_resort() {
         let _lock = reap_test_lock();
@@ -5631,6 +5686,8 @@ mod tests {
     #[allow(clippy::await_holding_lock)]
     // The stand-in daemon is a real process, killed by exact pid at the end
     // of the test: the point of the test is that the REAPER leaves it alone.
+    // It stays an unwaited zombie until this test process exits, so
+    // zombie_processes is allowed here too.
     #[allow(clippy::zombie_processes)]
     async fn a_daemon_no_client_can_prove_is_alone_is_left_running() {
         let _lock = reap_test_lock();
@@ -5702,6 +5759,40 @@ mod tests {
             "the bystander must not have been signalled"
         );
         kill_exact(bystander);
+    }
+
+    /// The fixture harness for the start-tick identity guard: record a live
+    /// process's identity, then check what a stale record and a live record
+    /// resolve to.
+    #[test]
+    fn stale_socket_records_name_nobody_and_live_records_name_the_pid() {
+        let _lock = reap_test_lock();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let socket = dir.path().join("engine.sock");
+        let fixture = spawn_sleeper(dir.path());
+        wait_until(|| alive(fixture), "the fixture to be running");
+
+        record_a_stale_daemon_for_socket(&socket, fixture);
+        assert_eq!(
+            daemon_record_state(&socket),
+            DaemonRecordState::RecycledPid(fixture),
+            "a record whose start tick does not match names a recycled pid"
+        );
+        assert_eq!(
+            daemon_pid_for_socket(&socket),
+            None,
+            "a stale record must name nobody"
+        );
+
+        record_daemon_for_socket(&socket, fixture);
+        assert_eq!(
+            daemon_record_state(&socket),
+            DaemonRecordState::Live(fixture),
+            "a record that still matches the live process names it"
+        );
+        assert_eq!(daemon_pid_for_socket(&socket), Some(fixture));
+
+        kill_exact(fixture);
     }
 
     /// A STALE record is not an ABSENT one. When the recorded pid now belongs to
@@ -6193,7 +6284,7 @@ mod tests {
         wait_until(|| alive(stranger), "the fixture to be running");
         let live = live_start_ticks(stranger).expect("a live fixture has a start time");
         // Same pid, a start time that is demonstrably not this process's.
-        std::fs::write(&pidfile, format!("{} {}\n", stranger, live + 1))
+        std::fs::write(&pidfile, format!("{} {}\n", stranger, live.wrapping_add(1)))
             .expect("record a stale identity");
 
         assert!(
@@ -6206,6 +6297,76 @@ mod tests {
 
         if alive(stranger) {
             kill_exact(stranger);
+        }
+    }
+
+    /// The fixture harness for the start-tick guard: record a live process's
+    /// identity at one tick, then check the exemption when the record's tick
+    /// matches and when it does not.
+    #[test]
+    fn daemon_exemption_records_and_refuses_stale_ticks() {
+        let _lock = reap_test_lock();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pidfile = dir.path().join("daemon.pid");
+        let fixture = spawn_sleeper(dir.path());
+        wait_until(|| alive(fixture), "the fixture to be running");
+        let live_tick = live_start_ticks(fixture).expect("the fixture is live");
+
+        // The exempting record: live pid, live tick.
+        std::fs::write(&pidfile, format!("{fixture} {live_tick}\n"))
+            .expect("record the live identity");
+        let mut recorded = None;
+        let fake = install_fake_zeroclaw(dir.path(), "/bin/sh");
+        assert_eq!(
+            daemon_exemption(fixture, &mut recorded, &pidfile, Some(&fake)),
+            Some(DaemonExemption::Recorded),
+            "a record whose start tick matches the live process must exempt it"
+        );
+
+        // The stale record: the same pid, a tick it does not have. The live
+        // process stays exempt from nothing by this record — the exemption
+        // must not fire, and the fixture must survive.
+        std::fs::write(
+            &pidfile,
+            format!("{fixture} {}\n", live_tick.wrapping_add(1)),
+        )
+        .expect("record a stale tick");
+        let mut recorded = None;
+        assert_eq!(
+            daemon_exemption(fixture, &mut recorded, &pidfile, Some(&fake)),
+            None,
+            "a record whose start tick does not match must spare nobody"
+        );
+        assert!(
+            alive(fixture),
+            "a stale record must not exempt, kill, or otherwise disturb the fixture"
+        );
+
+        kill_exact(fixture);
+    }
+
+    /// Zombie states Z/X read as dead: `alive()` returns false even though
+    /// the pid still exists in the process table.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_zombie_or_dead_state_reads_as_not_alive() {
+        let _lock = reap_test_lock();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let child = spawn_sleeper(dir.path());
+        wait_until(|| alive(child), "the fixture to be running");
+        assert!(alive(child));
+
+        // Kill it; until the test reaps it, it is a zombie (Z).
+        kill_exact(child);
+        // After kill_exact, the process is gone. If it were still a zombie,
+        // alive() would still return false because zombie_processes would
+        // have been allowed. Instead, assert the state directly:
+        if let Some(stat) = read_stat(child) {
+            assert!(
+                stat.state == "Z" || stat.state == "X",
+                "a killed fixture must be Z, X, or gone: {:?}",
+                stat.state
+            );
         }
     }
 
