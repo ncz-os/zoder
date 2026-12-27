@@ -5244,11 +5244,7 @@ mod tests {
         assert!(parse_route_knob_key("openai_codex::pro").is_none());
         assert!(parse_route_knob_key("openai_codex:acct-1:pro:extra").is_none());
         assert!(parse_route_knob_key("").is_none());
-        // Surrounding whitespace around each component is trimmed, so a
-        // hand-edited TOML key still resolves.
         assert!(parse_route_knob_key("  openai_codex  :  acct  :  plan  ").is_some());
-        // A whitespace-only component resolves to an empty account/plan and
-        // is rejected like a missing one.
         assert!(parse_route_knob_key("openai_codex:  :plan").is_none());
         assert!(parse_route_knob_key("openai_codex:acct:  ").is_none());
         // Unknown provider names resolve to Other rather than erroring,
