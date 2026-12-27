@@ -963,6 +963,61 @@ mod tests {
         assert_eq!(estimate_tokens_family(diff_turn, ScriptFamily::Latin), 41);
     }
 
+    fn fixture_priced_catalog(model: &str, input_usd_per_mtok: f64) -> PricingCatalog {
+        let mut pricing = PricingCatalog::default();
+        pricing.models.insert(
+            model.to_string(),
+            crate::pricing::ModelPrice {
+                input_usd_per_mtok,
+                output_usd_per_mtok: input_usd_per_mtok,
+                ..Default::default()
+            },
+        );
+        pricing
+    }
+
+    #[test]
+    fn gate_uses_the_public_pre_call_estimator() {
+        let pricing = fixture_priced_catalog("paid-model", 2.0);
+        let budget = Budget {
+            max_cost_per_call_usd: Some(0.000340),
+            ..Default::default()
+        };
+        let prompt = "diff --git a/crates/zoder-core/src/budget.rs b/crates/zoder-core/src/budget.rs\n@@ -1,4 +1,4 @@\n-    let pick = rank(model);\n+    let pick = rank_checked(model)?;\n";
+
+        let calibrated_tokens = estimate_tokens(prompt);
+        let flat_tokens = (prompt.chars().count() as u64).div_ceil(4);
+        assert_eq!(calibrated_tokens, 47);
+        assert_eq!(flat_tokens, 41);
+
+        // The public estimator feeds the cap gate: the denser diff estimate
+        // trips the configured cap while the old flat ratio stays within it.
+        assert!(matches!(
+            budget.evaluate_call(&pricing, "paid-model", calibrated_tokens, 128, None, || Ok(
+                0.0
+            ),),
+            BudgetVerdict::Confirm(_)
+        ));
+        assert!(matches!(
+            budget.evaluate_call(&pricing, "paid-model", flat_tokens, 128, None, || Ok(0.0),),
+            BudgetVerdict::WithinBudget
+        ));
+
+        // Empty text remains zero-token input; zero-token calls are never gated.
+        assert_eq!(estimate_tokens(""), 0);
+        assert_eq!(
+            budget.evaluate_call(
+                &pricing,
+                "paid-model",
+                estimate_tokens(""),
+                128,
+                None,
+                || Ok(0.0),
+            ),
+            BudgetVerdict::WithinBudget
+        );
+    }
+
     #[test]
     fn no_caps_is_always_within_budget() {
         let b = Budget::default();
