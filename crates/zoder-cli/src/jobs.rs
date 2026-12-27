@@ -36,6 +36,74 @@ fn resolved_jobs_dir() -> PathBuf {
     agentic::jobs_dir()
 }
 
+/// Shared sentinel emitted by `jobs list`, `jobs prune`, and `perf` when the
+/// resolved jobs directory does not exist: one JSON shape (the fields below)
+/// plus one human-readable line (`human`) printed verbatim in plain mode, so
+/// scripting and log parsers have a single contract across all three commands.
+///
+/// `jobs prune` keeps its historical zero-valued `PruneReport` inside the
+/// `{report, jobs_dir, outcomes}` envelope; the shared sentinel rides
+/// alongside inside that envelope so existing prune consumers still find
+/// `report.removed` and friends.
+#[derive(Serialize)]
+struct MissingJobsDirReport {
+    command: &'static str,
+    status: &'static str,
+    jobs_dir: String,
+    human: String,
+}
+
+fn missing_jobs_dir_report(dir: &Path, command: &'static str) -> MissingJobsDirReport {
+    MissingJobsDirReport {
+        command,
+        status: "no_jobs_dir",
+        jobs_dir: dir.display().to_string(),
+        human: format!("no jobs dir at {d}; no records", d = dir.display()),
+    }
+}
+
+/// Plain-mode rendering: prints exactly `report.human`.
+fn print_missing_jobs_dir_human(report: &MissingJobsDirReport) {
+    println!("{}", report.human);
+}
+
+/// JSON-mode rendering for `jobs list` and `perf`: the sentinel object alone.
+fn print_missing_jobs_dir_json(report: &MissingJobsDirReport) -> anyhow::Result<()> {
+    println!("{}", serde_json::to_string_pretty(report)?);
+    Ok(())
+}
+
+/// JSON-mode rendering for `jobs prune`: the shared sentinel nested inside
+/// the historical `{report, jobs_dir, outcomes}` envelope, with the real
+/// zero-valued `PruneReport` (dry-run aware) so existing automation keeps
+/// parsing that schema.
+fn missing_jobs_dir_prune_payload(
+    report: &MissingJobsDirReport,
+    dry_run: bool,
+) -> serde_json::Value {
+    serde_json::json!({
+        "report": PruneReport {
+            removed: 0,
+            bytes_reclaimed: 0,
+            skipped_running: 0,
+            kept_by_keep: 0,
+            dry_run,
+        },
+        "jobs_dir": report.jobs_dir,
+        "outcomes": [],
+        "sentinel": report,
+    })
+}
+
+fn print_missing_jobs_dir_prune_json(
+    report: &MissingJobsDirReport,
+    dry_run: bool,
+) -> anyhow::Result<()> {
+    let payload = missing_jobs_dir_prune_payload(report, dry_run);
+    println!("{}", serde_json::to_string_pretty(&payload)?);
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Duration parsing — keep it small. Accepted shapes:
 //   30s, 5m, 24h, 7d, 2w
@@ -443,8 +511,16 @@ fn build_rows(jobs: &[JobMeta], now: DateTime<Utc>) -> Vec<JobListRow> {
         .collect()
 }
 
-pub(crate) fn cmd_jobs_list(_cli: &crate::Cli, all: bool) -> anyhow::Result<()> {
+pub(crate) fn cmd_jobs_list(cli: &crate::Cli, all: bool) -> anyhow::Result<()> {
     let dir = resolved_jobs_dir();
+    if !dir.exists() {
+        let report = missing_jobs_dir_report(&dir, "jobs list");
+        if cli.json {
+            return print_missing_jobs_dir_json(&report);
+        }
+        print_missing_jobs_dir_human(&report);
+        return Ok(());
+    }
     let now = Utc::now();
     // zoder#19: the cwd filter hid RUNNING jobs whose cwd differed from the
     // caller's, so a fan-out could not discover its own work. The first fix
@@ -477,7 +553,7 @@ pub(crate) fn cmd_jobs_list(_cli: &crate::Cli, all: bool) -> anyhow::Result<()> 
 
     let rows = build_rows(&all_jobs, now);
 
-    if _cli.json {
+    if cli.json {
         println!("{}", serde_json::to_string_pretty(&rows)?);
         return Ok(());
     }
@@ -621,18 +697,11 @@ pub(crate) fn cmd_jobs_prune(cli: &crate::Cli, args: JobsPruneArgs) -> anyhow::R
 
     // --- guard: the jobs dir must exist; nothing to prune otherwise. --------
     if !dir.exists() {
-        let report = PruneReport {
-            removed: 0,
-            bytes_reclaimed: 0,
-            skipped_running: 0,
-            kept_by_keep: 0,
-            dry_run: args.dry_run,
-        };
+        let report = missing_jobs_dir_report(&dir, "jobs prune");
         if args.json {
-            println!("{}", serde_json::to_string_pretty(&report)?);
-        } else {
-            println!("no jobs dir at {}; nothing to prune", dir.display());
+            return print_missing_jobs_dir_prune_json(&report, args.dry_run);
         }
+        print_missing_jobs_dir_human(&report);
         return Ok(());
     }
 
@@ -1013,6 +1082,14 @@ fn pct(num: u64, den: u64) -> String {
 
 pub(crate) fn cmd_perf(_cli: &crate::Cli, json: bool) -> anyhow::Result<()> {
     let dir = resolved_jobs_dir();
+    if !dir.exists() {
+        let report = missing_jobs_dir_report(&dir, "perf");
+        if json {
+            return print_missing_jobs_dir_json(&report);
+        }
+        print_missing_jobs_dir_human(&report);
+        return Ok(());
+    }
     let (authors, reviewers) = collect_perf(&dir);
 
     if authors.is_empty() && reviewers.is_empty() {
@@ -1479,6 +1556,68 @@ mod tests {
         // the "recent enough" rows because the bounds are tight.
         assert!(by_id("ok").age.contains('m') || by_id("ok").age.contains('h'));
         let _ = fs::remove_dir_all(&root);
+    }
+
+    // ---- missing jobs-dir report shape -----------------------------------
+
+    #[test]
+    fn missing_jobs_dir_report_has_shared_shape() {
+        let dir = Path::new("/tmp/missing-zoder-jobs");
+        let report = missing_jobs_dir_report(dir, "jobs list");
+
+        assert_eq!(report.command, "jobs list");
+        assert_eq!(report.status, "no_jobs_dir");
+        assert_eq!(report.jobs_dir, "/tmp/missing-zoder-jobs");
+        assert_eq!(
+            report.human,
+            "no jobs dir at /tmp/missing-zoder-jobs; no records"
+        );
+
+        let parsed = serde_json::to_value(&report).expect("missing-directory report serializes");
+        assert_eq!(parsed["command"], "jobs list");
+        assert_eq!(parsed["status"], "no_jobs_dir");
+        assert_eq!(parsed["jobs_dir"], "/tmp/missing-zoder-jobs");
+        assert_eq!(parsed["human"], report.human);
+    }
+
+    #[test]
+    fn jobs_list_prune_and_perf_missing_dir_share_same_shape() {
+        let dir = Path::new("/tmp/missing-zoder-jobs");
+        for (cmd, shared_status) in [
+            ("jobs list", "no_jobs_dir"),
+            ("jobs prune", "no_jobs_dir"),
+            ("perf", "no_jobs_dir"),
+        ] {
+            let report = missing_jobs_dir_report(dir, cmd);
+            let v = serde_json::to_value(&report).expect("sentinel serializes");
+            assert_eq!(v["command"], cmd);
+            assert_eq!(v["status"], shared_status);
+            assert_eq!(v["jobs_dir"], "/tmp/missing-zoder-jobs");
+            assert_eq!(
+                v["human"],
+                "no jobs dir at /tmp/missing-zoder-jobs; no records"
+            );
+        }
+    }
+
+    #[test]
+    fn prune_missing_dir_json_preserves_prune_report_fields() {
+        let dir = Path::new("/tmp/missing-zoder-jobs");
+        let report = missing_jobs_dir_report(dir, "jobs prune");
+        for dry_run in [false, true] {
+            let payload = missing_jobs_dir_prune_payload(&report, dry_run);
+
+            // Historical prune consumers keep finding their zero-valued report.
+            assert_eq!(payload["report"]["removed"], 0);
+            assert_eq!(payload["report"]["bytes_reclaimed"], 0);
+            assert_eq!(payload["report"]["skipped_running"], 0);
+            assert_eq!(payload["report"]["kept_by_keep"], 0);
+            assert_eq!(payload["report"]["dry_run"], dry_run);
+            // The shared sentinel rides alongside.
+            assert_eq!(payload["sentinel"]["command"], "jobs prune");
+            assert_eq!(payload["sentinel"]["status"], "no_jobs_dir");
+            assert_eq!(payload["outcomes"], serde_json::json!([]));
+        }
     }
 
     // ---- render_table: shape ---------------------------------------------
