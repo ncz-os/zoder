@@ -297,11 +297,16 @@ impl ModelPrice {
                 self.cache_read_usd_per_mtok,
             )
         } else {
-            // Blended rate is per-token; convert the token total via u128
-            // first so an overflow on the sum can't wrap and silently bill
-            // $0 for a u64::MAX-sized call.
-            let total = (tokens_in as u128).saturating_add(tokens_out as u128);
-            self.usd_per_mtok * (total as f64) / 1_000_000.0
+            // Blended rate; use cost_with_rates to allow cache-hit reductions.
+            // This keeps blended-rate models consistent with the split-rate path.
+            self.cost_with_rates(
+                tokens_in,
+                tokens_out,
+                cache_hit_tokens,
+                self.usd_per_mtok,
+                self.usd_per_mtok,
+                self.cache_read_usd_per_mtok,
+            )
         }
     }
 
@@ -322,7 +327,7 @@ impl ModelPrice {
         let hits = cache_hit_tokens.min(tokens_in);
         let misses = tokens_in - hits;
         let hit_rate = if cache_rate > 0.0 {
-            cache_rate
+            cache_rate.min(in_rate)
         } else {
             in_rate
         };
@@ -2515,6 +2520,113 @@ mod pricing_source_metadata_tests {
         assert!(resaved.contains("\"generated_at\": \"2026-10-14T05:00:00Z\""));
         assert!(resaved.contains("\"source\": \"an internal price database\""));
         assert!(file_is_managed(&path));
+    }
+
+    #[test]
+    fn cache_hit_tokens_are_clamped_to_input_count() {
+        let p = ModelPrice {
+            input_usd_per_mtok: 1.0,
+            output_usd_per_mtok: 1.0,
+            ..Default::default()
+        };
+        // hits (2M) > tokens_in (1M) -> must clamp to 1M
+        let cost = p.cost_io_with_cache(1_000_000, 0, 2_000_000);
+        assert_eq!(cost, 1.0, "hits must be clamped to tokens_in");
+    }
+
+    #[test]
+    fn cache_hit_cost_is_always_less_than_or_equal_to_miss_cost() {
+        let mut p_split = ModelPrice {
+            input_usd_per_mtok: 1.0,
+            output_usd_per_mtok: 1.0,
+            cache_read_usd_per_mtok: 0.5,
+            ..Default::default()
+        };
+        let mut p_blended = ModelPrice {
+            usd_per_mtok: 1.0,
+            cache_read_usd_per_mtok: 0.5,
+            ..Default::default()
+        };
+
+        let scenarios = [
+            (1_000_000, 1_000_000, 0),
+            (1_000_000, 1_000_000, 500_000),
+            (1_000_000, 1_000_000, 1_000_000),
+            (1_000_000, 0, 500_000),
+            (0, 1_000_000, 0),
+            (100, 100, 50),
+        ];
+
+        for (ti, to, ch) in scenarios {
+            let cost_split = p_split.cost_io_with_cache(ti, to, ch);
+            let cost_miss_split = p_split.cost_io(ti, to);
+            assert!(
+                cost_split <= cost_miss_split + 1e-9,
+                "split: cost_cache {cost_split} > cost_miss {cost_miss_split} for {ti}/{to}/{ch}"
+            );
+
+            let cost_blended = p_blended.cost_io_with_cache(ti, to, ch);
+            let cost_miss_blended = p_blended.cost_io(ti, to);
+            assert!(cost_blended <= cost_miss_blended + 1e-9,
+                "blended: cost_cache {cost_blended} > cost_miss {cost_miss_blended} for {ti}/{to}/{ch}");
+        }
+    }
+
+    #[test]
+    fn blended_rate_models_are_consistent_with_split_rate_path() {
+        let mut p_split = ModelPrice {
+            input_usd_per_mtok: 1.0,
+            output_usd_per_mtok: 1.0,
+            cache_read_usd_per_mtok: 0.5,
+            ..Default::default()
+        };
+        let mut p_blended = ModelPrice {
+            usd_per_mtok: 1.0,
+            cache_read_usd_per_mtok: 0.5,
+            ..Default::default()
+        };
+
+        for (ti, to, ch) in [(1_000_000, 1_000_000, 500_000), (500_000, 500_000, 250_000)] {
+            let cost_split = p_split.cost_io_with_cache(ti, to, ch);
+            let cost_blended = p_blended.cost_io_with_cache(ti, to, ch);
+            assert!(
+                (cost_split - cost_blended).abs() < 1e-9,
+                "equivalence failed"
+            );
+        }
+    }
+
+    #[test]
+    fn zero_cache_hit_cost_matches_standard_cost() {
+        let mut p_split = ModelPrice {
+            input_usd_per_mtok: 1.0,
+            output_usd_per_mtok: 1.0,
+            cache_read_usd_per_mtok: 0.5,
+            ..Default::default()
+        };
+        let mut p_blended = ModelPrice {
+            usd_per_mtok: 1.0,
+            cache_read_usd_per_mtok: 0.5,
+            ..Default::default()
+        };
+
+        for (ti, to) in [(1_000_000, 1_000_000), (1_000_000, 0), (0, 1_000_000)] {
+            assert!((p_split.cost_io_with_cache(ti, to, 0) - p_split.cost_io(ti, to)).abs() < 1e-9);
+            assert!(
+                (p_blended.cost_io_with_cache(ti, to, 0) - p_blended.cost_io(ti, to)).abs() < 1e-9
+            );
+        }
+    }
+
+    #[test]
+    fn large_token_counts_do_not_overflow_or_wrap() {
+        let p = ModelPrice {
+            usd_per_mtok: 1.0,
+            cache_read_usd_per_mtok: 0.5,
+            ..Default::default()
+        };
+        let cost = p.cost_io_with_cache(u64::MAX, 0, u64::MAX / 2);
+        assert!(cost.is_finite() && cost > 0.0);
     }
 
     #[test]
