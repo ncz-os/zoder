@@ -275,6 +275,44 @@ fn build_rows(jobs: &[JobMeta], now: DateTime<Utc>) -> Vec<JobListRow> {
         .collect()
 }
 
+/// Predicate used to filter jobs based on the caller's directory.
+/// Running jobs and jobs with `--all` are never hidden.
+/// Stale jobs (whose recorded cwd no longer exists or cannot be resolved) are never hidden.
+/// If the job's cwd is valid, it is compared canonically against the caller's.
+/// If the caller's directory cannot be canonicalized, we fall back to
+/// showing all jobs to avoid hiding history during transient filesystem issues.
+pub(crate) fn job_matches_cwd(
+    job_cwd: &str,
+    here_canonical: Option<&Path>,
+    _here_raw: &Path,
+    all: bool,
+    is_running: bool,
+) -> bool {
+    if all || is_running {
+        return true;
+    }
+    if job_cwd.is_empty() {
+        return true;
+    }
+
+    let job_path = Path::new(job_cwd);
+
+    // If the recorded cwd is relative, we cannot reliably canonicalize it
+    // against the current caller's context without knowing its original base.
+    // To avoid hiding history, we treat relative paths as "always match" (fail-open).
+    if job_path.is_relative() {
+        return true;
+    }
+
+    match std::fs::canonicalize(job_path) {
+        Ok(jc) => match here_canonical {
+            Some(hc) => jc == hc,
+            None => true, // Fallback: if caller's dir is unresolvable, show all jobs.
+        },
+        Err(_) => true, // Job's recorded dir is unresolvable (e.g. deleted). Do not hide.
+    }
+}
+
 pub(crate) fn cmd_jobs_list(_cli: &crate::Cli, all: bool) -> anyhow::Result<()> {
     let dir = resolved_jobs_dir();
     let now = Utc::now();
@@ -287,23 +325,19 @@ pub(crate) fn cmd_jobs_list(_cli: &crate::Cli, all: bool) -> anyhow::Result<()> 
     // Keep both. Running jobs are ALWAYS shown regardless of cwd -- an active
     // job is never something you want hidden -- while finished jobs stay
     // scoped to the current directory unless `--all` is passed.
-    let here = std::env::current_dir()
-        .ok()
-        .map(|p| p.to_string_lossy().into_owned());
+    let here_raw = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let here_canonical = std::fs::canonicalize(&here_raw).ok();
+
     let all_jobs: Vec<_> = collect_jobs(&dir)
         .into_iter()
         .filter(|j| {
-            // A job whose meta still says `running` is never hidden, whatever
-            // directory the operator happens to be in. That was the actual bug.
-            if all || j.status == "running" {
-                return true;
-            }
-            match (&here, j.cwd.as_str()) {
-                // A job with no recorded cwd cannot be filtered out safely.
-                (_, "") => true,
-                (Some(h), c) => c == h,
-                (None, _) => true,
-            }
+            job_matches_cwd(
+                &j.cwd,
+                here_canonical.as_deref(),
+                &here_raw,
+                all,
+                j.status == "running",
+            )
         })
         .collect();
 
@@ -1899,5 +1933,123 @@ mod tests {
             Some(v) => std::env::set_var("ZODER_HOME", v),
             None => std::env::remove_var("ZODER_HOME"),
         }
+    }
+
+    // ---- job_matches_cwd --------------------------------------------------
+
+    #[test]
+    fn job_matches_cwd_logic() {
+        use std::fs;
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+
+        // Create a real directory for canonicalization
+        let real_dir = base.join("real");
+        fs::create_dir_all(&real_dir).unwrap();
+
+        // Create a symlink
+        let symlink_dir = base.join("sym");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&real_dir, &symlink_dir).unwrap();
+
+        let here_raw = real_dir.to_path_buf();
+        let here_canonical = fs::canonicalize(&here_raw).ok();
+
+        // Case 1: Exact match (absolute)
+        assert!(job_matches_cwd(
+            real_dir.to_str().unwrap(),
+            here_canonical.as_deref(),
+            &here_raw,
+            false,
+            false
+        ));
+
+        // Case 2: Relative spelling (canonicalized)
+        let rel_path = format!("{}/../real", real_dir.display());
+        assert!(job_matches_cwd(
+            &rel_path,
+            here_canonical.as_deref(),
+            &here_raw,
+            false,
+            false
+        ));
+
+        // Case 3: Symlink match
+        #[cfg(unix)]
+        {
+            assert!(job_matches_cwd(
+                symlink_dir.to_str().unwrap(),
+                here_canonical.as_deref(),
+                &here_raw,
+                false,
+                false
+            ));
+        }
+
+        // Case 4: --all
+        let other_dir = base.join("other");
+        fs::create_dir_all(&other_dir).unwrap();
+        assert!(job_matches_cwd(
+            other_dir.to_str().unwrap(),
+            here_canonical.as_deref(),
+            &here_raw,
+            true,
+            false
+        ));
+
+        // Case 5: running
+        assert!(job_matches_cwd(
+            other_dir.to_str().unwrap(),
+            here_canonical.as_deref(),
+            &here_raw,
+            false,
+            true
+        ));
+
+        // Case 6: empty cwd
+        assert!(job_matches_cwd(
+            "",
+            here_canonical.as_deref(),
+            &here_raw,
+            false,
+            false
+        ));
+
+        // Case 7: relative recorded cwd (should return true)
+        assert!(job_matches_cwd(
+            "src",
+            here_canonical.as_deref(),
+            &here_raw,
+            false,
+            false
+        ));
+
+        // Case 8: stale job (directory gone)
+        let stale_path = base.join("stale");
+        assert!(job_matches_cwd(
+            stale_path.to_str().unwrap(),
+            here_canonical.as_deref(),
+            &here_raw,
+            false,
+            false
+        ));
+
+        // Case 9: canonicalize failure of here_raw (fallback to true)
+        assert!(job_matches_cwd(
+            real_dir.to_str().unwrap(),
+            None,
+            &here_raw,
+            false,
+            false
+        ));
+
+        // Case 10: Negative case - different absolute directory
+        assert!(!job_matches_cwd(
+            other_dir.to_str().unwrap(),
+            here_canonical.as_deref(),
+            &here_raw,
+            false,
+            false
+        ));
     }
 }
