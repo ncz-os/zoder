@@ -144,76 +144,217 @@ fn human_age(d: Duration) -> String {
 // Liveness — used as a SECOND line of defense alongside `status ==
 // "running"`. A crashed worker may leave a `running` meta behind; we
 // refuse to prune such a dir regardless until either the meta is
-// updated to a terminal state OR the pid is confirmed gone. (`kill(pid,
-// 0)` returns 0 only if the process exists; on most platforms it also
-// requires the same uid — close enough for our threat model since the
-// jobs dir is owned by the invoking user.)
+// updated to a terminal state OR the pid is confirmed gone.
+//
+// Unix: `kill(pid, 0)` errno classification.
+// Windows: `OpenProcess` + `GetExitCodeProcess` with `STILL_ACTIVE` check.
+//
+// Both return `PidAliveOutcome` so callers see the same facts regardless
+// of platform:
+//   * OutOfRange  — pid does not fit into a native signed pid (treat as stale)
+//   * NonPositive — pid is 0 or negative (probe-target ambiguity)
+//   * NotAlive    — probe conclusively said dead
+//   * Alive       — confirmed alive
+//   * Denied      — process exists but permission denied (conservatively alive)
+//   * ProbeFailure— transient error; conservatively treated as alive so an
+//                   interrupted probe never prunes a live worker
+//
+// Conservative rule: when a probe fails (Denied, ProbeFailure, or platform
+// unknown), we conservatively treat the pid as alive so that an interrupted
+// or uncertain probe can never prune an active worker.
 // ---------------------------------------------------------------------------
 
+/// Outcome of a pid liveness probe, normalized across Unix and Windows.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub(crate) enum PidAliveOutcome {
+    /// Pid does not fit into a native signed pid type; treat as stale.
+    OutOfRange,
+    /// Pid is 0 or negative; ambiguous probe target; treat as stale.
+    NonPositive,
+    /// Pid confirmed dead (ESRCH on Unix; non-STILL_ACTIVE or invalid handle on Windows).
+    NotAlive,
+    /// Pid confirmed alive.
+    Alive,
+    /// Process exists but permission denied (EPERM on Unix; ERROR_ACCESS_DENIED on
+    /// Windows); conservatively treated as alive.
+    Denied,
+    /// Transient probe failure; conservatively treated as alive so an
+    /// interrupted probe never prunes a live worker.
+    ProbeFailure,
+}
+
+impl PidAliveOutcome {
+    /// Returns true unless the probe conclusively said not-alive.
+    /// Conservative default: `Denied` and `ProbeFailure` are treated as alive.
+    pub(crate) fn is_alive_or_uncertain(self) -> bool {
+        !matches!(self, Self::NotAlive | Self::OutOfRange | Self::NonPositive)
+    }
+}
+
+/// Probe pid liveness. Unix uses `kill(pid, 0)` with errno classification;
+/// Windows uses `OpenProcess` + `GetExitCodeProcess`. Both classify into the
+/// same outcome set so platform-specific edge cases remain comparable.
 #[cfg(unix)]
-pub(crate) fn pid_alive(pid: u32) -> bool {
-    // `libc::pid_t` is a SIGNED `i32` on every unix we care about
-    // (Linux + macOS). `kill(pid, 0)` accepts that signed pid, but with
-    // these SPECIAL values that would NOT mean "probe this pid":
-    //
-    //   0  → "every process in my process group"
-    //   -1 → "every process I'm allowed to signal" (returns EPERM, which
-    //        our classification would mistake for "alive")
-    //   any negative → "process group |pid|" (a group, not a single pid)
-    //
-    // When the recorded pid doesn't fit into `i32` we can't probe it at
-    // all. Treat it as "definitely not alive" — it's a stale meta from
-    // before a pid wrap, and we should not refuse to prune on that
-    // account.
+pub(crate) fn probe_pid(pid: u32) -> PidAliveOutcome {
+    // `libc::pid_t` is a signed `i32`. Special values that would not probe
+    // a single process:
+    //   0        — every process in my process group
+    //   -1       — every process I'm allowed to signal (returns EPERM)
+    //   negative — process group |pid|, not a single pid
     let Ok(signed) = i32::try_from(pid) else {
-        return false;
+        return PidAliveOutcome::OutOfRange;
     };
     if signed <= 0 {
-        return false;
+        return PidAliveOutcome::NonPositive;
     }
     // SAFETY: `kill(pid, 0)` is a no-op signal; it only probes existence.
-    // We never block on it.
     let r = unsafe { libc::kill(signed as libc::pid_t, 0) };
     if r == 0 {
-        return true;
+        PidAliveOutcome::Alive
+    } else {
+        let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        if err == libc::EPERM {
+            PidAliveOutcome::Denied
+        } else if err == libc::ESRCH {
+            PidAliveOutcome::NotAlive
+        } else {
+            PidAliveOutcome::ProbeFailure
+        }
     }
-    // ESRCH = no such process; EPERM = exists but not ours — both mean "live
-    // from the kernel's point of view". Anything else (EINTR on a signal,
-    // etc.) we conservatively treat as "alive" so a transient kernel hiccup
-    // can never prune an active worker.
-    let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
-    err == libc::EPERM
 }
 
 #[cfg(windows)]
-pub(crate) fn pid_alive(pid: u32) -> bool {
+pub(crate) fn probe_pid(pid: u32) -> PidAliveOutcome {
     use windows_sys::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
     use windows_sys::Win32::System::Threading::{
         GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
     };
+    // Pid 0 is the idle/System process; OpenProcess(0) does not probe it.
     if pid == 0 {
-        return false;
+        return PidAliveOutcome::NonPositive;
     }
-    // SAFETY: plain handle open, query and close; the handle is never used
-    // after `CloseHandle`.
+    // SAFETY: plain handle open, query, and close; handle is never reused.
     unsafe {
         let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
         if handle.is_null() {
-            // Access denied means the process exists but is not ours: live.
-            // Anything else (no such pid) means it is gone.
-            return std::io::Error::last_os_error().raw_os_error() == Some(5);
+            let err = std::io::Error::last_os_error().raw_os_error();
+            if err == Some(5) {
+                // ERROR_ACCESS_DENIED: process exists but is not ours.
+                PidAliveOutcome::Denied
+            } else {
+                PidAliveOutcome::NotAlive
+            }
+        } else {
+            let mut code: u32 = 0;
+            let ok = GetExitCodeProcess(handle, &mut code);
+            CloseHandle(handle);
+            if ok == 0 {
+                PidAliveOutcome::ProbeFailure
+            } else if code == STILL_ACTIVE as u32 {
+                PidAliveOutcome::Alive
+            } else {
+                PidAliveOutcome::NotAlive
+            }
         }
-        let mut code: u32 = 0;
-        let ok = GetExitCodeProcess(handle, &mut code);
-        CloseHandle(handle);
-        // A failed query is treated as alive, like the Unix probe.
-        ok == 0 || code == STILL_ACTIVE as u32
     }
 }
 
 #[cfg(not(any(unix, windows)))]
-pub(crate) fn pid_alive(_pid: u32) -> bool {
-    true
+pub(crate) fn probe_pid(_pid: u32) -> PidAliveOutcome {
+    // Platform unknown: conservatively treat as alive.
+    PidAliveOutcome::Alive
+}
+
+/// Thin wrapper returning just a boolean for `is_terminal`.
+pub(crate) fn pid_alive(pid: u32) -> bool {
+    probe_pid(pid).is_alive_or_uncertain()
+}
+
+#[cfg(test)]
+mod pid_probe_tests {
+    use super::{is_terminal, pid_alive, probe_pid, PidAliveOutcome};
+    use crate::agentic::JobMeta;
+    use chrono::Utc;
+
+    fn test_meta(pid: u32) -> JobMeta {
+        JobMeta {
+            id: "test".to_string(),
+            kind: "loop".to_string(),
+            status: "done".to_string(),
+            cwd: String::new(),
+            pid,
+            started: Utc::now(),
+            finished: Some(Utc::now()),
+        }
+    }
+
+    /// Pure classification: only NotAlive / OutOfRange / NonPositive are
+    /// conclusive-stale; Denied and ProbeFailure stay conservatively alive.
+    #[test]
+    fn outcome_classification_is_consistent() {
+        assert!(PidAliveOutcome::Alive.is_alive_or_uncertain());
+        assert!(PidAliveOutcome::Denied.is_alive_or_uncertain());
+        assert!(PidAliveOutcome::ProbeFailure.is_alive_or_uncertain());
+        assert!(!PidAliveOutcome::NotAlive.is_alive_or_uncertain());
+        assert!(!PidAliveOutcome::OutOfRange.is_alive_or_uncertain());
+        assert!(!PidAliveOutcome::NonPositive.is_alive_or_uncertain());
+    }
+
+    /// Pid 0 is never a single-process target on either platform.
+    #[test]
+    fn probe_pid_zero_returns_non_positive() {
+        assert_eq!(probe_pid(0), PidAliveOutcome::NonPositive);
+    }
+
+    /// This test process's own pid is always probeable and alive.
+    #[test]
+    fn probe_pid_current_process_returns_alive() {
+        assert_eq!(probe_pid(std::process::id()), PidAliveOutcome::Alive);
+    }
+
+    /// The boolean wrapper preserves the shared outcome contract.
+    #[test]
+    fn pid_alive_wrapper_matches_outcome() {
+        assert!(pid_alive(std::process::id()));
+        assert!(!pid_alive(0));
+        #[cfg(unix)]
+        assert!(!pid_alive(2_147_483_648));
+    }
+
+    /// A pid above i32::MAX cannot be probed on Unix and is treated stale.
+    #[cfg(unix)]
+    #[test]
+    fn probe_pid_out_of_range_returns_out_of_range() {
+        assert_eq!(probe_pid(2_147_483_648), PidAliveOutcome::OutOfRange);
+    }
+
+    /// A pid in the valid signed range but almost certainly unused is
+    /// conclusively not alive (ESRCH) or denied (EPERM) — never conservatively
+    /// alive.
+    #[cfg(unix)]
+    #[test]
+    fn probe_pid_unused_pid_is_not_alive() {
+        let outcome = probe_pid(2_147_483_647);
+        assert!(
+            matches!(outcome, PidAliveOutcome::NotAlive | PidAliveOutcome::Denied),
+            "unused pid should be NotAlive or Denied, got {outcome:?}"
+        );
+    }
+
+    /// `is_terminal` consumes the shared contract: a finished job whose pid
+    /// is live is kept; one whose pid is probeably stale is pruned.
+    #[test]
+    fn is_terminal_respects_pid_probe() {
+        // Live pid with finished status → kept.
+        assert!(!is_terminal(&test_meta(std::process::id())));
+
+        // Pid 0 with finished status → pruned on every platform.
+        assert!(is_terminal(&test_meta(0)));
+
+        // Unix: out-of-range pid → pruned.
+        #[cfg(unix)]
+        assert!(is_terminal(&test_meta(2_147_483_648)));
+    }
 }
 
 /// A job is "terminal" iff meta.status has settled into a non-running value
