@@ -5247,6 +5247,8 @@ mod tests {
         assert!(parse_route_knob_key("  openai_codex  :  acct  :  plan  ").is_some());
         assert!(parse_route_knob_key("openai_codex:  :plan").is_none());
         assert!(parse_route_knob_key("openai_codex:acct:  ").is_none());
+        // Surrounding whitespace is trimmed; a whitespace-only component is
+        // rejected like a missing one.
         // Unknown provider names resolve to Other rather than erroring,
         // and still look up the Other account overrides.
         let mut s2 = RouteKnobSettings {
