@@ -357,13 +357,61 @@ mod pid_probe_tests {
     }
 }
 
-/// A job is "terminal" iff meta.status has settled into a non-running value
-/// AND the recorded pid is not currently alive. Pinned invariant: a job whose
-/// meta still says `running` — even with a dead pid — is NOT pruned. The
-/// status field is the source of truth for liveness; the pid probe is the
-/// belt-and-suspenders check the spec requires.
+// ---------------------------------------------------------------------------
+// Job status — an explicit enum parsed from meta.json so typos and unknown
+// values are never treated as terminal by default.
+// ---------------------------------------------------------------------------
+
+/// Parsed job status. Only `Running` is live; `Finished` and `Cancelled` are
+/// explicit terminal states. Any unrecognized status string parses to `Unknown`
+/// and is treated conservatively as live (never pruned).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum JobStatus {
+    Running,
+    Finished,
+    Cancelled,
+    Unknown,
+}
+
+impl JobStatus {
+    /// Parse a raw status string from meta.json. Trims whitespace and matches
+    /// on canonical lowercase strings. Unrecognized values return `Unknown`.
+    pub(crate) fn from_str(s: &str) -> Self {
+        match s.trim().to_lowercase().as_str() {
+            "running" => Self::Running,
+            "done" | "finished" | "failed" => Self::Finished,
+            "cancelled" | "canceled" => Self::Cancelled,
+            _ => Self::Unknown,
+        }
+    }
+
+    /// Stable name for table/JSON rendering: one of `running`, `finished`,
+    /// `cancelled`, `unknown`.
+    pub(crate) fn as_ref_name(&self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Finished => "finished",
+            Self::Cancelled => "cancelled",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    /// True iff this is an explicit terminal status (`Finished` or `Cancelled`).
+    /// `Running` is not terminal; `Unknown` is treated conservatively as not
+    /// terminal so a typo can never classify as prune-eligible.
+    pub(crate) fn is_terminal_status(self) -> bool {
+        matches!(self, Self::Finished | Self::Cancelled)
+    }
+}
+
+/// A job is "terminal" iff meta.status has settled into an explicit terminal
+/// state AND the recorded pid is not currently alive. Pinned invariant: a job
+/// whose meta still says `running` — even with a dead pid — is NOT pruned.
+/// Unknown status strings are also NOT pruned. The status field is the source
+/// of truth for liveness; the pid probe is the belt-and-suspenders check the
+/// spec requires.
 fn is_terminal(meta: &JobMeta) -> bool {
-    if meta.status == "running" {
+    if !JobStatus::from_str(&meta.status).is_terminal_status() {
         return false;
     }
     // Belt-and-suspenders: if a process is somehow still around (zombie reaped
@@ -416,7 +464,7 @@ fn render_table(rows: &[JobListRow]) -> String {
         // carries the full id; table just pastes the prefix.
         out.push_str(&format!(
             "{:<22} {:<10} {:<20} {:<10} {}\n",
-            &r.id, r.status, r.started, r.age, r.cwd,
+            r.id, r.status, r.started, r.age, r.cwd,
         ));
     }
     out
@@ -430,14 +478,15 @@ fn build_rows(jobs: &[JobMeta], now: DateTime<Utc>) -> Vec<JobListRow> {
     jobs.iter()
         .map(|m| {
             let age = now.signed_duration_since(m.started);
+            let status = JobStatus::from_str(&m.status);
             JobListRow {
                 id: m.id.clone(),
-                status: m.status.clone(),
+                status: status.as_ref_name().to_string(),
                 started: m.started.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
                 age: human_age(age),
                 cwd: m.cwd.clone(),
                 pid: m.pid,
-                running: m.status == "running",
+                running: status == JobStatus::Running,
             }
         })
         .collect()
@@ -463,7 +512,7 @@ pub(crate) fn cmd_jobs_list(_cli: &crate::Cli, all: bool) -> anyhow::Result<()> 
         .filter(|j| {
             // A job whose meta still says `running` is never hidden, whatever
             // directory the operator happens to be in. That was the actual bug.
-            if all || j.status == "running" {
+            if all || JobStatus::from_str(&j.status) == JobStatus::Running {
                 return true;
             }
             match (&here, j.cwd.as_str()) {
@@ -1143,6 +1192,39 @@ mod tests {
         dir
     }
 
+    /// Build a job dir with an arbitrary raw status string so tests can
+    /// exercise unrecognized values (typos, empty) directly.
+    fn make_job_raw_status(
+        parent: &Path,
+        id: &str,
+        raw_status: &str,
+        pid: u32,
+        age: Duration,
+        output_bytes: usize,
+    ) -> PathBuf {
+        let dir = parent.join(id);
+        fs::create_dir_all(&dir).unwrap();
+        let started = Utc::now() - age;
+        let finished = (JobStatus::from_str(raw_status) != JobStatus::Running).then(Utc::now);
+        let meta = JobMeta {
+            id: id.to_string(),
+            kind: "test".to_string(),
+            status: raw_status.to_string(),
+            cwd: "/tmp".to_string(),
+            pid,
+            started,
+            finished,
+        };
+        fs::write(
+            dir.join("meta.json"),
+            serde_json::to_string_pretty(&meta).unwrap(),
+        )
+        .unwrap();
+        let body = vec![b'.'; output_bytes];
+        fs::write(dir.join("output.txt"), &body).unwrap();
+        dir
+    }
+
     fn fresh_temp_jobs_dir() -> PathBuf {
         let dir = tempfile::tempdir().unwrap();
         // Hold onto the tempdir handle so the underlying path stays alive
@@ -1473,7 +1555,7 @@ mod tests {
         let by_id = |id: &str| rows.iter().find(|r| r.id == id).cloned().unwrap();
         assert_eq!(by_id("live").status, "running");
         assert!(by_id("live").running);
-        assert_eq!(by_id("ok").status, "done");
+        assert_eq!(by_id("ok").status, "finished");
         assert!(!by_id("ok").running);
         // Age is rendered in the most-natural unit. Allow either form for
         // the "recent enough" rows because the bounds are tight.
@@ -1521,6 +1603,112 @@ mod tests {
         assert!(pid_alive(self_pid), "our own pid must be reported alive");
     }
 
+    /// Job status parsing: canonical strings map to their enum variants;
+    /// typos and unrecognized strings parse to `Unknown`.
+    #[test]
+    fn job_status_parses_recognized_and_unrecognized_strings() {
+        assert_eq!(JobStatus::from_str("running"), JobStatus::Running);
+        assert_eq!(JobStatus::from_str("done"), JobStatus::Finished);
+        assert_eq!(JobStatus::from_str("failed"), JobStatus::Finished);
+        assert_eq!(JobStatus::from_str("finished"), JobStatus::Finished);
+        assert_eq!(JobStatus::from_str("cancelled"), JobStatus::Cancelled);
+        assert_eq!(JobStatus::from_str("canceled"), JobStatus::Cancelled);
+        // Whitespace toleration + case-insensitivity.
+        assert_eq!(JobStatus::from_str("  Running  "), JobStatus::Running);
+        assert_eq!(JobStatus::from_str("DONE"), JobStatus::Finished);
+        // Unrecognized values.
+        assert_eq!(JobStatus::from_str("weird-typo"), JobStatus::Unknown);
+        assert_eq!(JobStatus::from_str(""), JobStatus::Unknown);
+        assert_eq!(JobStatus::from_str("in-progress"), JobStatus::Unknown);
+    }
+
+    /// Only explicit terminal statuses are terminal; `Running` and `Unknown`
+    /// are both treated as live by the status check.
+    #[test]
+    fn job_status_is_terminal_status_only_for_explicit_terminal_values() {
+        assert!(!JobStatus::Running.is_terminal_status());
+        assert!(JobStatus::Finished.is_terminal_status());
+        assert!(JobStatus::Cancelled.is_terminal_status());
+        assert!(!JobStatus::Unknown.is_terminal_status());
+    }
+
+    /// `build_rows` maps canonical statuses to canonical strings and sets
+    /// `running` correctly.
+    #[test]
+    fn build_rows_maps_status_to_canonical_names() {
+        let root = fresh_temp_jobs_dir();
+        let _ = make_job(&root, "live", "running", 999_020, Duration::seconds(0), 4);
+        let _ = make_job(&root, "ok", "done", 999_021, Duration::hours(2), 4);
+        let _ = make_job(&root, "bad", "failed", 999_022, Duration::days(3), 4);
+        let _ = make_job(&root, "cancel", "cancelled", 999_023, Duration::days(1), 4);
+        let _ = make_job_raw_status(&root, "weird", "done2", u32::MAX, Duration::days(5), 4);
+
+        let jobs = collect_jobs(&root);
+        let now = Utc::now();
+        let rows = build_rows(&jobs, now);
+
+        let by_id = |id: &str| rows.iter().find(|r| r.id == id).cloned().unwrap();
+        assert_eq!(by_id("live").status, "running");
+        assert!(by_id("live").running);
+        assert_eq!(by_id("ok").status, "finished");
+        assert!(!by_id("ok").running);
+        assert_eq!(by_id("bad").status, "finished");
+        assert!(!by_id("bad").running);
+        assert_eq!(by_id("cancel").status, "cancelled");
+        assert!(!by_id("cancel").running);
+        assert_eq!(by_id("weird").status, "unknown");
+        assert!(!by_id("weird").running);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// `render_table` uses stable canonical names, not raw meta.json strings.
+    #[test]
+    fn render_table_uses_canonical_status_names() {
+        let rows = vec![
+            JobListRow {
+                id: "a".into(),
+                status: "running".into(),
+                started: "2026-01-01T00:00:00Z".into(),
+                age: "1h".into(),
+                cwd: "/repo".into(),
+                pid: 123,
+                running: true,
+            },
+            JobListRow {
+                id: "b".into(),
+                status: "finished".into(),
+                started: "2026-01-01T01:00:00Z".into(),
+                age: "2h".into(),
+                cwd: "/repo".into(),
+                pid: 124,
+                running: false,
+            },
+            JobListRow {
+                id: "c".into(),
+                status: "cancelled".into(),
+                started: "2026-01-01T02:00:00Z".into(),
+                age: "3h".into(),
+                cwd: "/repo".into(),
+                pid: 125,
+                running: false,
+            },
+            JobListRow {
+                id: "d".into(),
+                status: "unknown".into(),
+                started: "2026-01-01T03:00:00Z".into(),
+                age: "4h".into(),
+                cwd: "/repo".into(),
+                pid: 126,
+                running: false,
+            },
+        ];
+        let out = render_table(&rows);
+        assert!(out.contains("running"));
+        assert!(out.contains("finished"));
+        assert!(out.contains("cancelled"));
+        assert!(out.contains("unknown"));
+    }
+
     // ---- is_terminal --------------------------------------------------
 
     /// `running` is NEVER terminal — pins the spec's first guard.
@@ -1536,6 +1724,24 @@ mod tests {
             finished: None,
         };
         assert!(!is_terminal(&meta));
+    }
+
+    /// An unrecognized status string is NOT terminal (treated as live).
+    #[test]
+    fn is_terminal_treats_unknown_status_as_non_terminal() {
+        let meta = JobMeta {
+            id: "x".into(),
+            kind: "test".into(),
+            status: "weird-typo".into(),
+            cwd: "/tmp".into(),
+            pid: u32::MAX, // dead pid
+            started: Utc::now(),
+            finished: Some(Utc::now()),
+        };
+        assert!(
+            !is_terminal(&meta),
+            "unknown status with dead pid must NOT be terminal"
+        );
     }
 
     /// Done / failed / cancelled — all terminal in principle. The pid
@@ -2075,6 +2281,61 @@ mod tests {
         }
     }
 
+    /// An unrecognized status string with an old started time and dead pid
+    /// MUST survive prune (conservative: unknown is not terminal).
+    #[cfg(unix)]
+    #[test]
+    fn prune_refuses_unknown_status() {
+        let _lock = crate::test_env::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let prev = std::env::var("ZODER_HOME").ok();
+        let home = tempfile::tempdir().unwrap();
+        let home_path = home.path().to_path_buf();
+        std::env::set_var("ZODER_HOME", &home_path);
+        let jobs_dir = home_path.join("jobs");
+        fs::create_dir_all(&jobs_dir).unwrap();
+
+        let _unknown = make_job_raw_status(
+            &jobs_dir,
+            "weird-typo-job",
+            "done2",
+            u32::MAX,
+            Duration::days(30),
+            8,
+        );
+        let _unknown2 = make_job_raw_status(
+            &jobs_dir,
+            "empty-status-job",
+            "",
+            u32::MAX,
+            Duration::days(30),
+            8,
+        );
+
+        let cli = Cli::try_parse_from(["zoder", "jobs", "prune", "--older-than", "7d"]).unwrap();
+        cmd_jobs_prune(&cli, prune_args(None, Some("7d"), false, false)).expect("prune ok");
+
+        let after: std::collections::HashSet<String> = fs::read_dir(&jobs_dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        assert!(
+            after.contains("weird-typo-job"),
+            "unknown status MUST survive prune; after={after:?}"
+        );
+        assert!(
+            after.contains("empty-status-job"),
+            "empty status MUST survive prune; after={after:?}"
+        );
+
+        match prev {
+            Some(v) => std::env::set_var("ZODER_HOME", v),
+            None => std::env::remove_var("ZODER_HOME"),
+        }
+    }
+
     /// `cmd_jobs_list` over a tempdir producing a mix of statuses must
     /// return one row per existing job, with the matching status string.
     #[test]
@@ -2127,8 +2388,14 @@ mod tests {
 
         let by_id = |id: &str| jobs.iter().find(|m| m.id == id).cloned().unwrap();
         assert_eq!(by_id("row-running").status, "running");
-        assert_eq!(by_id("row-done").status, "done");
-        assert_eq!(by_id("row-failed").status, "failed");
+        assert_eq!(
+            JobStatus::from_str(&by_id("row-done").status),
+            JobStatus::Finished
+        );
+        assert_eq!(
+            JobStatus::from_str(&by_id("row-failed").status),
+            JobStatus::Finished
+        );
 
         match prev {
             Some(v) => std::env::set_var("ZODER_HOME", v),
@@ -2167,7 +2434,7 @@ mod tests {
         assert_eq!(arr.len(), 1);
         let row = &arr[0];
         assert_eq!(row["id"], "jr");
-        assert_eq!(row["status"], "done");
+        assert_eq!(row["status"], "finished");
         assert!(row["started"].is_string());
         assert!(row["age"].is_string());
         assert!(row["cwd"].is_string());
