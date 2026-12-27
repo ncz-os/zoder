@@ -18,6 +18,11 @@
 //!  - Slice 5 — managed tool bundle (`gate_bundle::default_bundle` +
 //!    `PathEnv`/`ToolLookup`/`InstallHint`) + `zoder gate` CLI
 //!    wiring (`crates/zoder-cli/src/main.rs::cmd_gate`).        ✅
+//!  - Slice 6 — fixed-order per-ecosystem gate step catalogs
+//!    (`CATALOG_RUST/NODE/PYTHON/GO` fixtures pinning step order and
+//!    required-vs-optional outcomes) + result rendering that aligns
+//!    skipped optional tools with the managed-bundle install hints
+//!    (`gate_bundle::render_results` / `GateReport::rendered_with`). ✅
 //!
 //! Everything is deterministic and unit-tested so the planning + reporting
 //! layer can be reasoned about without spinning a process.
@@ -140,167 +145,215 @@ fn ecosystem_matches(eco: Ecosystem, marker_files: &[&str]) -> bool {
     }
 }
 
+// === SLICE 4 (a) — per-ecosystem gate step catalogs: fixed-order step   ===
+// === lists + fixtures pinning names, argv, tools, and requiredness.     ===
+// ============================================================================
+//
+// The catalogs below are the single source of truth for what each
+// ecosystem's gate runs. `baseline_plan` keeps its historical shape but is
+// defined AS these catalogs, so a fixture mismatch is a compile-time or
+// test-time failure rather than a silent drift between the fixture, the
+// catalog, and the docs.
+//
+// Two invariants are pinned by fixtures:
+//  - ORDER: fmt/lint/format, then build, then test, then audit (and, for
+//    Rust, deny before audit).
+//  - REQUIREDNESS: build is required everywhere; fmt/lint/format is
+//    optional for Node and Python (package-manager or formatter absent
+//    mid-refactor should not block); every Rust/Node/Python/Go audit is
+//    required. See `catalog_fixtures_*`.
+
+/// One catalog entry: step name, category, argv, tool, requiredness.
+type CatalogEntry = (
+    &'static str,
+    StepCategory,
+    &'static [&'static str],
+    &'static str,
+    bool,
+);
+
+/// Rust baseline catalog (fixed order): cargo fmt, clippy, build, test,
+/// then `cargo deny check` (required) + `cargo audit` (advisory).
+const CATALOG_RUST: &[CatalogEntry] = &[
+    (
+        "fmt",
+        StepCategory::Format,
+        &["cargo", "fmt", "--all", "--", "--check"],
+        "cargo",
+        true,
+    ),
+    (
+        "clippy",
+        StepCategory::Lint,
+        &["cargo", "clippy", "--all-targets", "--", "-D", "warnings"],
+        "cargo",
+        true,
+    ),
+    (
+        "build",
+        StepCategory::Build,
+        &["cargo", "build", "--all-targets"],
+        "cargo",
+        true,
+    ),
+    (
+        "test",
+        StepCategory::Test,
+        &["cargo", "test", "--all-targets"],
+        "cargo",
+        true,
+    ),
+    (
+        "deny",
+        StepCategory::Security,
+        &["cargo", "deny", "check"],
+        "cargo-deny",
+        true,
+    ),
+    (
+        "audit",
+        StepCategory::Security,
+        &["cargo", "audit"],
+        "cargo-audit",
+        false,
+    ),
+];
+
+/// Node baseline catalog (fixed order): prettier fmt (advisory), npm lint,
+/// build, test, then `npm audit --audit-level=high` (required).
+const CATALOG_NODE: &[CatalogEntry] = &[
+    (
+        "fmt",
+        StepCategory::Format,
+        &["npx", "prettier", "--check", "."],
+        "npx",
+        false,
+    ),
+    (
+        "lint",
+        StepCategory::Lint,
+        &["npm", "run", "lint"],
+        "npm",
+        true,
+    ),
+    (
+        "build",
+        StepCategory::Build,
+        &["npm", "run", "build"],
+        "npm",
+        true,
+    ),
+    ("test", StepCategory::Test, &["npm", "test"], "npm", true),
+    (
+        "audit",
+        StepCategory::Security,
+        &["npm", "audit", "--audit-level=high"],
+        "npm",
+        true,
+    ),
+];
+
+/// Python baseline catalog (fixed order): ruff format (advisory), ruff
+/// check, `python -m build` (advisory), pytest, then `pip-audit` (required).
+const CATALOG_PYTHON: &[CatalogEntry] = &[
+    (
+        "fmt",
+        StepCategory::Format,
+        &["ruff", "format", "--check", "."],
+        "ruff",
+        false,
+    ),
+    (
+        "lint",
+        StepCategory::Lint,
+        &["ruff", "check", "."],
+        "ruff",
+        true,
+    ),
+    (
+        "build",
+        StepCategory::Build,
+        &["python", "-m", "build"],
+        "python",
+        false,
+    ),
+    (
+        "test",
+        StepCategory::Test,
+        &["pytest", "-q"],
+        "pytest",
+        true,
+    ),
+    (
+        "audit",
+        StepCategory::Security,
+        &["pip-audit"],
+        "pip-audit",
+        true,
+    ),
+];
+
+/// Go baseline catalog (fixed order): gofmt, go vet, go build, go test,
+/// then `govulncheck ./...` (required).
+const CATALOG_GO: &[CatalogEntry] = &[
+    (
+        "fmt",
+        StepCategory::Format,
+        &["gofmt", "-l", "."],
+        "gofmt",
+        true,
+    ),
+    (
+        "lint",
+        StepCategory::Lint,
+        &["go", "vet", "./..."],
+        "go",
+        true,
+    ),
+    (
+        "build",
+        StepCategory::Build,
+        &["go", "build", "./..."],
+        "go",
+        true,
+    ),
+    (
+        "test",
+        StepCategory::Test,
+        &["go", "test", "./..."],
+        "go",
+        true,
+    ),
+    (
+        "audit",
+        StepCategory::Security,
+        &["govulncheck", "./..."],
+        "govulncheck",
+        true,
+    ),
+];
+
+/// Build a [`GateStep`] from one catalog entry.
+fn catalog_step(entry: &CatalogEntry) -> GateStep {
+    let (name, category, command, tool, required) = *entry;
+    step(name, category, vec_strs(command), tool, required)
+}
+
+/// Expand an ecosystem catalog into a plan.
+fn catalog_plan(catalog: &[CatalogEntry]) -> Vec<GateStep> {
+    catalog.iter().map(catalog_step).collect()
+}
+
 /// The baseline OSS-hygiene plan for one ecosystem (applies even when a repo
-/// has no CI config). Includes per ecosystem: Format, Lint, Build, Test, and
-/// at least one Security step. See the module docs / spec for the exact
-/// commands.
+/// has no CI config). One fixed-order catalog per ecosystem: Format, Lint
+/// (Rust: clippy), Build, Test, and a Security step (`audit`; Rust also
+/// runs `deny`). See the fixtures pinned in the tests below.
 pub fn baseline_plan(eco: Ecosystem) -> Vec<GateStep> {
     match eco {
-        Ecosystem::Rust => vec![
-            step(
-                "fmt",
-                StepCategory::Format,
-                vec_strs(&["cargo", "fmt", "--all", "--", "--check"]),
-                "cargo",
-                true,
-            ),
-            step(
-                "clippy",
-                StepCategory::Lint,
-                vec_strs(&["cargo", "clippy", "--all-targets", "--", "-D", "warnings"]),
-                "cargo",
-                true,
-            ),
-            step(
-                "build",
-                StepCategory::Build,
-                vec_strs(&["cargo", "build", "--all-targets"]),
-                "cargo",
-                true,
-            ),
-            step(
-                "test",
-                StepCategory::Test,
-                vec_strs(&["cargo", "test", "--all-targets"]),
-                "cargo",
-                true,
-            ),
-            step(
-                "deny",
-                StepCategory::Security,
-                vec_strs(&["cargo", "deny", "check"]),
-                "cargo-deny",
-                true,
-            ),
-            step(
-                "audit",
-                StepCategory::Security,
-                vec_strs(&["cargo", "audit"]),
-                "cargo-audit",
-                false,
-            ),
-        ],
-        Ecosystem::Node => vec![
-            step(
-                "fmt",
-                StepCategory::Format,
-                vec_strs(&["npx", "prettier", "--check", "."]),
-                "npx",
-                false,
-            ),
-            step(
-                "lint",
-                StepCategory::Lint,
-                vec_strs(&["npm", "run", "lint"]),
-                "npm",
-                true,
-            ),
-            step(
-                "build",
-                StepCategory::Build,
-                vec_strs(&["npm", "run", "build"]),
-                "npm",
-                true,
-            ),
-            step(
-                "test",
-                StepCategory::Test,
-                vec_strs(&["npm", "test"]),
-                "npm",
-                true,
-            ),
-            step(
-                "audit",
-                StepCategory::Security,
-                vec_strs(&["npm", "audit", "--audit-level=high"]),
-                "npm",
-                true,
-            ),
-        ],
-        Ecosystem::Python => vec![
-            step(
-                "fmt",
-                StepCategory::Format,
-                vec_strs(&["ruff", "format", "--check", "."]),
-                "ruff",
-                false,
-            ),
-            step(
-                "lint",
-                StepCategory::Lint,
-                vec_strs(&["ruff", "check", "."]),
-                "ruff",
-                true,
-            ),
-            step(
-                "build",
-                StepCategory::Build,
-                vec_strs(&["python", "-m", "build"]),
-                "python",
-                false,
-            ),
-            step(
-                "test",
-                StepCategory::Test,
-                vec_strs(&["pytest", "-q"]),
-                "pytest",
-                true,
-            ),
-            step(
-                "audit",
-                StepCategory::Security,
-                vec_strs(&["pip-audit"]),
-                "pip-audit",
-                true,
-            ),
-        ],
-        Ecosystem::Go => vec![
-            step(
-                "fmt",
-                StepCategory::Format,
-                vec_strs(&["gofmt", "-l", "."]),
-                "gofmt",
-                true,
-            ),
-            step(
-                "lint",
-                StepCategory::Lint,
-                vec_strs(&["go", "vet", "./..."]),
-                "go",
-                true,
-            ),
-            step(
-                "build",
-                StepCategory::Build,
-                vec_strs(&["go", "build", "./..."]),
-                "go",
-                true,
-            ),
-            step(
-                "test",
-                StepCategory::Test,
-                vec_strs(&["go", "test", "./..."]),
-                "go",
-                true,
-            ),
-            step(
-                "audit",
-                StepCategory::Security,
-                vec_strs(&["govulncheck", "./..."]),
-                "govulncheck",
-                true,
-            ),
-        ],
+        Ecosystem::Rust => catalog_plan(CATALOG_RUST),
+        Ecosystem::Node => catalog_plan(CATALOG_NODE),
+        Ecosystem::Python => catalog_plan(CATALOG_PYTHON),
+        Ecosystem::Go => catalog_plan(CATALOG_GO),
     }
 }
 
@@ -1251,6 +1304,25 @@ impl GateReport {
             .collect()
     }
 
+    /// Render the per-step results through
+    /// `crate::gate_bundle::render_results`, so each Skipped reason for a
+    /// missing tool that IS in the managed bundle carries the pinned
+    /// install hint instead of the bare `"tool `x` not available"` wording.
+    ///
+    /// Returns a NEW report (no mutation of `self`) whose status is
+    /// recomputed from the rendered results exactly as [`GateReport::new`]
+    /// does. Rendering never changes outcomes — Skipped stays Skipped,
+    /// Passed/Failed are untouched — so the verdict (Green / Yellow / Red /
+    /// Inconclusive) is identical.
+    pub fn rendered_with(
+        &self,
+        plan: &[crate::gate::GateStep],
+        lookup: &crate::gate_bundle::ToolLookup,
+    ) -> Self {
+        let results = crate::gate_bundle::render_results(plan, &self.results, lookup);
+        Self::new(results, self.compatibility.clone(), self.mode)
+    }
+
     /// Single-line human verdict ("🟢 GREEN", "🟡 YELLOW (skipped: n)",
     /// "🔴 RED (failed: a, b)", "⚪ INCONCLUSIVE"). Useful for log
     /// lines / structured logs / dashboards where a `GateStatus` enum
@@ -1455,6 +1527,150 @@ mod tests {
 
     fn step_names(plan: &[GateStep]) -> Vec<&str> {
         plan.iter().map(|s| s.name.as_str()).collect()
+    }
+
+    #[test]
+    fn catalog_fixtures_rust_pins_order_and_requiredness() {
+        let plan = baseline_plan(Ecosystem::Rust);
+        assert_eq!(
+            step_names(&plan),
+            vec!["fmt", "clippy", "build", "test", "deny", "audit"],
+        );
+        let fmt = &plan[0];
+        assert_eq!(fmt.category, StepCategory::Format);
+        assert_eq!(fmt.command, vec!["cargo", "fmt", "--all", "--", "--check"]);
+        assert_eq!(fmt.tool, "cargo");
+        assert!(fmt.required);
+        let clippy = &plan[1];
+        assert_eq!(clippy.category, StepCategory::Lint);
+        assert_eq!(
+            clippy.command,
+            vec!["cargo", "clippy", "--all-targets", "--", "-D", "warnings"]
+        );
+        assert_eq!(clippy.tool, "cargo");
+        assert!(clippy.required);
+        let build = &plan[2];
+        assert_eq!(build.category, StepCategory::Build);
+        assert_eq!(build.command, vec!["cargo", "build", "--all-targets"]);
+        assert_eq!(build.tool, "cargo");
+        assert!(build.required);
+        let test = &plan[3];
+        assert_eq!(test.category, StepCategory::Test);
+        assert_eq!(test.command, vec!["cargo", "test", "--all-targets"]);
+        assert_eq!(test.tool, "cargo");
+        assert!(test.required);
+        let deny = &plan[4];
+        assert_eq!(deny.category, StepCategory::Security);
+        assert_eq!(deny.command, vec!["cargo", "deny", "check"]);
+        assert_eq!(deny.tool, "cargo-deny");
+        assert!(deny.required);
+        let audit = &plan[5];
+        assert_eq!(audit.category, StepCategory::Security);
+        assert_eq!(audit.command, vec!["cargo", "audit"]);
+        assert_eq!(audit.tool, "cargo-audit");
+        assert!(!audit.required);
+    }
+
+    #[test]
+    fn catalog_fixtures_node_pins_order_and_requiredness() {
+        let plan = baseline_plan(Ecosystem::Node);
+        assert_eq!(
+            step_names(&plan),
+            vec!["fmt", "lint", "build", "test", "audit"]
+        );
+        let fmt = &plan[0];
+        assert_eq!(fmt.category, StepCategory::Format);
+        assert_eq!(fmt.command, vec!["npx", "prettier", "--check", "."]);
+        assert_eq!(fmt.tool, "npx");
+        assert!(!fmt.required);
+        let lint = &plan[1];
+        assert_eq!(lint.category, StepCategory::Lint);
+        assert_eq!(lint.command, vec!["npm", "run", "lint"]);
+        assert_eq!(lint.tool, "npm");
+        assert!(lint.required);
+        let build = &plan[2];
+        assert_eq!(build.category, StepCategory::Build);
+        assert_eq!(build.command, vec!["npm", "run", "build"]);
+        assert_eq!(build.tool, "npm");
+        assert!(build.required);
+        let test = &plan[3];
+        assert_eq!(test.category, StepCategory::Test);
+        assert_eq!(test.command, vec!["npm", "test"]);
+        assert_eq!(test.tool, "npm");
+        assert!(test.required);
+        let audit = &plan[4];
+        assert_eq!(audit.category, StepCategory::Security);
+        assert_eq!(audit.command, vec!["npm", "audit", "--audit-level=high"]);
+        assert_eq!(audit.tool, "npm");
+        assert!(audit.required);
+    }
+
+    #[test]
+    fn catalog_fixtures_python_pins_order_and_requiredness() {
+        let plan = baseline_plan(Ecosystem::Python);
+        assert_eq!(
+            step_names(&plan),
+            vec!["fmt", "lint", "build", "test", "audit"]
+        );
+        let fmt = &plan[0];
+        assert_eq!(fmt.category, StepCategory::Format);
+        assert_eq!(fmt.command, vec!["ruff", "format", "--check", "."]);
+        assert_eq!(fmt.tool, "ruff");
+        assert!(!fmt.required);
+        let lint = &plan[1];
+        assert_eq!(lint.category, StepCategory::Lint);
+        assert_eq!(lint.command, vec!["ruff", "check", "."]);
+        assert_eq!(lint.tool, "ruff");
+        assert!(lint.required);
+        let build = &plan[2];
+        assert_eq!(build.category, StepCategory::Build);
+        assert_eq!(build.command, vec!["python", "-m", "build"]);
+        assert_eq!(build.tool, "python");
+        assert!(!build.required);
+        let test = &plan[3];
+        assert_eq!(test.category, StepCategory::Test);
+        assert_eq!(test.command, vec!["pytest", "-q"]);
+        assert_eq!(test.tool, "pytest");
+        assert!(test.required);
+        let audit = &plan[4];
+        assert_eq!(audit.category, StepCategory::Security);
+        assert_eq!(audit.command, vec!["pip-audit"]);
+        assert_eq!(audit.tool, "pip-audit");
+        assert!(audit.required);
+    }
+
+    #[test]
+    fn catalog_fixtures_go_pins_order_and_requiredness() {
+        let plan = baseline_plan(Ecosystem::Go);
+        assert_eq!(
+            step_names(&plan),
+            vec!["fmt", "lint", "build", "test", "audit"]
+        );
+        let fmt = &plan[0];
+        assert_eq!(fmt.category, StepCategory::Format);
+        assert_eq!(fmt.command, vec!["gofmt", "-l", "."]);
+        assert_eq!(fmt.tool, "gofmt");
+        assert!(fmt.required);
+        let lint = &plan[1];
+        assert_eq!(lint.category, StepCategory::Lint);
+        assert_eq!(lint.command, vec!["go", "vet", "./..."]);
+        assert_eq!(lint.tool, "go");
+        assert!(lint.required);
+        let build = &plan[2];
+        assert_eq!(build.category, StepCategory::Build);
+        assert_eq!(build.command, vec!["go", "build", "./..."]);
+        assert_eq!(build.tool, "go");
+        assert!(build.required);
+        let test = &plan[3];
+        assert_eq!(test.category, StepCategory::Test);
+        assert_eq!(test.command, vec!["go", "test", "./..."]);
+        assert_eq!(test.tool, "go");
+        assert!(test.required);
+        let audit = &plan[4];
+        assert_eq!(audit.category, StepCategory::Security);
+        assert_eq!(audit.command, vec!["govulncheck", "./..."]);
+        assert_eq!(audit.tool, "govulncheck");
+        assert!(audit.required);
     }
 
     #[test]
@@ -1893,6 +2109,207 @@ mod tests {
 
         let names: Vec<&str> = results.iter().map(|r| r.step_name.as_str()).collect();
         assert_eq!(names, vec!["alpha", "bravo", "charlie", "delta"]);
+    }
+
+    // ----- ecosystem catalogs: required-vs-optional run_plan outcomes ------
+
+    #[test]
+    fn catalog_rust_strict_all_tools_present_is_green_and_runs_every_step() {
+        let plan = baseline_plan(Ecosystem::Rust);
+        let env = FakeEnv::new(&["cargo", "cargo-deny", "cargo-audit"]);
+
+        let (results, status) = run_plan(&plan, GateMode::Strict, &env);
+
+        assert_eq!(status, GateStatus::Green);
+        assert_eq!(results.len(), plan.len());
+        assert!(results
+            .iter()
+            .all(|r| matches!(r.outcome, StepOutcome::Passed)));
+    }
+
+    #[test]
+    fn catalog_rust_strict_missing_optional_audit_is_yellow_and_names_only_the_audit() {
+        // cargo-deny is required; cargo-audit is optional. Missing
+        // cargo-audit under Strict must be a Skipped outcome, Yellow
+        // verdict, and the audit step's tool name must appear in the
+        // reason.
+        let plan = baseline_plan(Ecosystem::Rust);
+        let env = FakeEnv::new(&["cargo", "cargo-deny"]);
+
+        let (results, status) = run_plan(&plan, GateMode::Strict, &env);
+
+        assert_eq!(
+            status,
+            GateStatus::Yellow {
+                skipped: vec!["audit".to_string()],
+            },
+        );
+        let audit = results
+            .iter()
+            .find(|r| r.step_name == "audit")
+            .expect("audit");
+        assert!(!audit.required, "Rust audit is optional (advisory)");
+        match &audit.outcome {
+            StepOutcome::Skipped { reason } => {
+                assert!(reason.contains("cargo-audit"), "got {reason}");
+                assert!(reason.contains("not available"), "got {reason}");
+            }
+            other => panic!("expected Skipped, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn catalog_rust_strict_missing_required_deny_is_red() {
+        let plan = baseline_plan(Ecosystem::Rust);
+        // cargo-deny missing under Strict => required step fails closed.
+        let env = FakeEnv::new(&["cargo", "cargo-audit"]);
+
+        let (results, status) = run_plan(&plan, GateMode::Strict, &env);
+
+        assert_eq!(
+            status,
+            GateStatus::Red {
+                failures: vec!["deny".to_string()],
+            },
+        );
+        let deny = results
+            .iter()
+            .find(|r| r.step_name == "deny")
+            .expect("deny");
+        assert!(deny.required);
+        assert_eq!(deny.outcome, StepOutcome::Failed);
+    }
+
+    #[test]
+    fn catalog_node_strict_missing_optional_fmt_is_yellow() {
+        let plan = baseline_plan(Ecosystem::Node);
+        // npm present for lint/build/test/audit; npx (fmt) absent.
+        let env = FakeEnv::new(&["npm"]);
+
+        let (results, status) = run_plan(&plan, GateMode::Strict, &env);
+
+        assert_eq!(
+            status,
+            GateStatus::Yellow {
+                skipped: vec!["fmt".to_string()],
+            },
+        );
+        let fmt = results.iter().find(|r| r.step_name == "fmt").expect("fmt");
+        assert!(!fmt.required, "Node fmt is optional (advisory)");
+        assert!(matches!(fmt.outcome, StepOutcome::Skipped { .. }));
+    }
+
+    #[test]
+    fn catalog_node_strict_missing_required_test_is_red() {
+        let plan = baseline_plan(Ecosystem::Node);
+        let env = FakeEnv::new(&["npx"]); // npm absent
+
+        let (results, status) = run_plan(&plan, GateMode::Strict, &env);
+
+        assert!(
+            matches!(status, GateStatus::Red { .. }),
+            "expected Red, got {status:?}",
+        );
+        let test = results
+            .iter()
+            .find(|r| r.step_name == "test")
+            .expect("test");
+        assert!(test.required);
+        assert_eq!(test.outcome, StepOutcome::Failed);
+    }
+
+    #[test]
+    fn catalog_python_strict_missing_optional_build_is_yellow() {
+        let plan = baseline_plan(Ecosystem::Python);
+        // ruff + pytest + pip-audit present; `python` (build) absent.
+        let env = FakeEnv::new(&["ruff", "pytest", "pip-audit"]);
+
+        let (results, status) = run_plan(&plan, GateMode::Strict, &env);
+
+        assert_eq!(
+            status,
+            GateStatus::Yellow {
+                skipped: vec!["build".to_string()],
+            },
+        );
+        let fmt = results.iter().find(|r| r.step_name == "fmt").expect("fmt");
+        let build = results
+            .iter()
+            .find(|r| r.step_name == "build")
+            .expect("build");
+        assert!(!fmt.required && !build.required);
+        assert_eq!(fmt.outcome, StepOutcome::Passed);
+        assert!(matches!(build.outcome, StepOutcome::Skipped { .. }));
+    }
+
+    #[test]
+    fn catalog_python_strict_missing_required_tool_is_red() {
+        let plan = baseline_plan(Ecosystem::Python);
+        // ruff + python + pip-audit present; pytest absent => required
+        // test step fails closed under Strict.
+        let env = FakeEnv::new(&["ruff", "python", "pip-audit"]);
+
+        let (results, status) = run_plan(&plan, GateMode::Strict, &env);
+
+        assert!(
+            matches!(status, GateStatus::Red { .. }),
+            "expected Red, got {status:?}",
+        );
+        let test = results
+            .iter()
+            .find(|r| r.step_name == "test")
+            .expect("test");
+        assert!(test.required);
+        assert_eq!(test.outcome, StepOutcome::Failed);
+    }
+
+    #[test]
+    fn catalog_go_strict_all_tools_present_is_green() {
+        let plan = baseline_plan(Ecosystem::Go);
+        let env = FakeEnv::new(&["gofmt", "go", "govulncheck"]);
+
+        let (results, status) = run_plan(&plan, GateMode::Strict, &env);
+
+        assert_eq!(status, GateStatus::Green);
+        assert!(results
+            .iter()
+            .all(|r| matches!(r.outcome, StepOutcome::Passed)));
+    }
+
+    #[test]
+    fn catalog_go_strict_missing_required_tool_is_red() {
+        let plan = baseline_plan(Ecosystem::Go);
+        // go absent => go vet/build/test (required) fail closed; gofmt
+        // and govulncheck still present.
+        let env = FakeEnv::new(&["gofmt", "govulncheck"]);
+
+        let (_results, status) = run_plan(&plan, GateMode::Strict, &env);
+
+        assert!(
+            matches!(status, GateStatus::Red { .. }),
+            "expected Red, got {status:?}",
+        );
+    }
+
+    #[test]
+    fn catalog_node_local_iterate_missing_required_audit_is_skipped_yellow() {
+        // Same Node plan, LocalIterate: the missing required audit is a
+        // recorded skip (Yellow), not a failure.
+        let plan = baseline_plan(Ecosystem::Node);
+        // npm (audit) absent under LocalIterate => recorded skip, Yellow.
+        let env = FakeEnv::new(&["npx"]);
+
+        let (results, status) = run_plan(&plan, GateMode::LocalIterate, &env);
+
+        assert!(
+            matches!(status, GateStatus::Yellow { .. }),
+            "expected Yellow, got {status:?}",
+        );
+        let audit = results
+            .iter()
+            .find(|r| r.step_name == "audit")
+            .expect("audit");
+        assert!(matches!(audit.outcome, StepOutcome::Skipped { .. }));
     }
 
     // ----- derive_plan (CI-derivation classifier) --------------------------
@@ -3503,6 +3920,123 @@ mod tests {
         // Z-5: LocalIterate verdict is NOT authoritative.
         assert!(!report.was_strict());
         assert!(!report.is_authoritative_pass());
+    }
+
+    // ----- gate result rendering vs the managed-bundle probe ---------------
+
+    #[test]
+    fn gate_report_rendered_with_attaches_install_hint_to_managed_skipped_tool() {
+        // Rust baseline: `audit` is optional and needs cargo-audit
+        // (managed). Under Strict with cargo-audit missing, run_plan
+        // produces a bare Skipped reason; rendering through the
+        // managed bundle must attach the pinned install hint so the
+        // reviewer sees exactly what to run.
+        use crate::gate_bundle::{InstallHint, ToolLookup};
+        let plan = baseline_plan(Ecosystem::Rust);
+        let env = FakeEnv::new(&["cargo", "cargo-deny"]);
+        let (results, status) = run_plan(&plan, GateMode::Strict, &env);
+        assert!(matches!(status, GateStatus::Yellow { .. }));
+
+        let report = GateReport::new(results, compat(&["fmt"], &[], &["audit"]), GateMode::Strict);
+        let rendered = report.rendered_with(&plan, &ToolLookup::from_default_bundle());
+
+        // Verdict and outcome are unchanged by rendering.
+        assert_eq!(rendered.status, report.status);
+        let audit = rendered
+            .results
+            .iter()
+            .find(|r| r.step_name == "audit")
+            .unwrap();
+        match &audit.outcome {
+            StepOutcome::Skipped { reason } => {
+                let expected =
+                    InstallHint::for_missing("cargo-audit", &ToolLookup::from_default_bundle());
+                assert_eq!(reason, expected.reason_only());
+                assert!(
+                    reason.contains("install: `cargo install cargo-audit"),
+                    "{reason}"
+                );
+                assert!(reason.contains("managed v"), "{reason}");
+                assert!(
+                    reason.contains("https://github.com/rustsec/rustsec"),
+                    "{reason}"
+                );
+            }
+            other => panic!("expected Skipped, got {other:?}"),
+        }
+        // The pretty renderer surfaces the hint on the SKIPPED line.
+        assert!(rendered
+            .to_pretty()
+            .contains("install: `cargo install cargo-audit"));
+    }
+
+    #[test]
+    fn gate_report_rendered_with_leaves_unmanaged_and_custom_reasons_alone() {
+        use crate::gate_bundle::ToolLookup;
+        let plan = vec![
+            s("fmt", true),
+            s("cargo-audit", false),
+            s("custom-skip", false),
+            s("passed-step", false),
+        ];
+        // Only fmt available; cargo-audit missing (unmanaged in the
+        // synthetic lookup below); custom-skip carries its own reason.
+        let env = FakeEnv::new(&["fmt"]);
+        let (mut results, _status) = run_plan(&plan, GateMode::Strict, &env);
+        for r in results.iter_mut() {
+            if r.step_name == "custom-skip" {
+                r.outcome = StepOutcome::Skipped {
+                    reason: "operator opted out".to_string(),
+                };
+            }
+        }
+        let lookup = ToolLookup::from_tools(vec![]);
+        let rendered = crate::gate_bundle::render_results(&plan, &results, &lookup);
+        assert_eq!(rendered, results, "empty lookup must be a pass-through");
+        // With the real bundle: cargo-audit IS managed -> enriched;
+        // custom-skip -> unchanged; passed-step -> unchanged.
+        let lookup = ToolLookup::from_default_bundle();
+        let rendered = crate::gate_bundle::render_results(&plan, &results, &lookup);
+        assert_eq!(rendered.len(), results.len());
+        for (before, after) in results.iter().zip(&rendered) {
+            assert_eq!(before.step_name, after.step_name);
+            assert_eq!(before.required, after.required);
+            if before.step_name == "cargo-audit" {
+                // Managed tool: reason must be enriched with the hint.
+                match (&before.outcome, &after.outcome) {
+                    (StepOutcome::Skipped { reason: a }, StepOutcome::Skipped { reason: b }) => {
+                        assert_ne!(a, b, "managed skip reason must be enriched");
+                        assert!(b.contains("install:"), "{b}");
+                    }
+                    _ => panic!("expected Skipped/Skipped"),
+                }
+            } else {
+                // Unmanaged, custom-reason, and passed steps are untouched.
+                assert_eq!(
+                    before.outcome, after.outcome,
+                    "step `{}` outcome changed by rendering",
+                    before.step_name
+                );
+            }
+        }
+        let audit = rendered
+            .iter()
+            .find(|r| r.step_name == "cargo-audit")
+            .unwrap();
+        match &audit.outcome {
+            StepOutcome::Skipped { reason } => {
+                assert!(reason.contains("install:"), "{reason}");
+            }
+            other => panic!("expected Skipped, got {other:?}"),
+        }
+        let custom = rendered
+            .iter()
+            .find(|r| r.step_name == "custom-skip")
+            .unwrap();
+        assert!(matches!(
+            &custom.outcome,
+            StepOutcome::Skipped { reason } if reason == "operator opted out"
+        ));
     }
 
     #[test]
