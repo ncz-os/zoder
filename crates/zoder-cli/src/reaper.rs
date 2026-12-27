@@ -168,22 +168,37 @@ pub(crate) const REAP_CANCEL_BUDGET: Duration = zoder_core::CANCEL_SETTLE_BUDGET
 ///
 /// Either way the value applies per SESSION, never to the whole phase.
 pub(crate) fn cancel_budget_for(mode: zoder_core::config::DeploymentMode) -> Duration {
+    budget_for_mode(mode, REAP_CANCEL_BUDGET)
+}
+
+/// Derive a per-session cancel budget from a deployment mode and a base
+/// window. [`cancel_budget_for`] uses [`REAP_CANCEL_BUDGET`]; the signal path
+/// ([`signal_cancel_budget_for`]) starts from a tighter base window but keeps
+/// the same profile-surplus arithmetic over the legacy fleet baseline.
+fn budget_for_mode(mode: zoder_core::config::DeploymentMode, base: Duration) -> Duration {
     match mode {
-        zoder_core::config::DeploymentMode::Fleet => REAP_CANCEL_BUDGET,
+        zoder_core::config::DeploymentMode::Fleet => base,
         zoder_core::config::DeploymentMode::Standalone => {
             // The profile numbers are relative to the old fleet phase budget;
-            // carry the surplus over that baseline onto the new window. Taking
+            // carry the surplus over that baseline onto the base window. Taking
             // max(fleet, profile) instead would silently give standalone the
             // fleet window, since 1500 ms < 5 s.
             const LEGACY_FLEET_BUDGET_MS: u64 = 750;
             let profile_ms =
                 zoder_core::config::ProfileDefaults::for_mode(mode).daemon_cancel_budget_ms();
-            REAP_CANCEL_BUDGET
-                + Duration::from_millis(profile_ms.saturating_sub(LEGACY_FLEET_BUDGET_MS))
+            base + Duration::from_millis(profile_ms.saturating_sub(LEGACY_FLEET_BUDGET_MS))
         }
     }
 }
-/// Same, on the signal path (see `SIGNAL_REAP_GRACE`).
+
+/// Same, on the signal path (see `SIGNAL_REAP_GRACE`): the tighter fixed base
+/// window plus the same standalone profile surplus.
+fn signal_cancel_budget_for(mode: zoder_core::config::DeploymentMode) -> Duration {
+    budget_for_mode(mode, SIGNAL_CANCEL_BUDGET)
+}
+
+/// The fixed shorter cancel window a signalled run starts from (see
+/// [`signal_cancel_budget_for`]).
 const SIGNAL_CANCEL_BUDGET: Duration = Duration::from_millis(500);
 
 /// Per-session window for the exit-path `session/close` (connect, initialize,
@@ -2910,9 +2925,15 @@ fn install_signal_handler(plan: ReapPlan) {
              workspace processes before exit"
         );
         // Same teardown as every other exit path, with the shorter budgets a
-        // signalled run can afford. One cancel followed by one scan is not a
-        // teardown: the engine can mint a session while the reap is running.
-        cancel_recorded_sessions(&crate::engine_socket_path(), SIGNAL_CANCEL_BUDGET).await;
+        // signalled run can afford, derived from the same budget source as the
+        // exit path so a profile change reaches every path together. One cancel
+        // followed by one scan is not a teardown: the engine can mint a session
+        // while the reap is running.
+        cancel_recorded_sessions(
+            &crate::engine_socket_path(),
+            signal_cancel_budget_for(deployment_for_reap()),
+        )
+        .await;
         teardown_rounds(&plan, SIGNAL_REAP_GRACE, &crate::engine_socket_path());
         close_recorded_sessions(&crate::engine_socket_path(), SIGNAL_CLOSE_BUDGET).await;
         // Publish the decided code, then hand off in both directions: the
@@ -3485,6 +3506,30 @@ mod tests {
             cancel_budget_for(DeploymentMode::Fleet),
             zoder_core::CANCEL_SETTLE_BUDGET,
             "the fleet window is the settle budget itself, not a derived value"
+        );
+    }
+
+    /// Both paths derive from one budget source with one surplus rule: Fleet
+    /// keeps its base window unchanged; Standalone adds the profile's surplus
+    /// over the legacy 750 ms baseline (1500 - 750 = 750 ms) onto whatever base
+    /// it starts from. Pinned per mode x base so neither path can drift.
+    #[test]
+    fn signal_and_exit_budgets_share_the_profile_surplus_rule() {
+        use zoder_core::config::DeploymentMode;
+        // Fleet: unchanged base window on both paths.
+        assert_eq!(
+            signal_cancel_budget_for(DeploymentMode::Fleet),
+            SIGNAL_CANCEL_BUDGET
+        );
+        assert_eq!(cancel_budget_for(DeploymentMode::Fleet), REAP_CANCEL_BUDGET);
+        // Standalone: base + 750 ms surplus on both paths.
+        assert_eq!(
+            signal_cancel_budget_for(DeploymentMode::Standalone),
+            SIGNAL_CANCEL_BUDGET + Duration::from_millis(750)
+        );
+        assert_eq!(
+            cancel_budget_for(DeploymentMode::Standalone),
+            REAP_CANCEL_BUDGET + Duration::from_millis(750)
         );
     }
 
