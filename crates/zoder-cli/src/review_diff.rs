@@ -1847,4 +1847,53 @@ mod tests {
         assert!(c24.iter().all(|c| c.len() <= 24_000));
         assert!(c64.iter().all(|c| c.len() <= 64_000));
     }
+
+    #[test]
+    fn generated_extreme_hunk_sizes_preserve_byte_bounds() {
+        for cap in [4_096, 9_000] {
+            let body: String = (0..500)
+                .map(|i| format!("+{}\n", "x".repeat(3_000 + i % 500)))
+                .collect();
+            let diff = new_file("src/generated.rs", &body);
+
+            let chunks = review_diff_chunks(&diff, cap, true, 1_000).unwrap();
+            assert!(!chunks.is_empty(), "cap {cap} produced no chunks");
+            assert!(
+                chunks.iter().all(|chunk| chunk.len() <= cap),
+                "cap {cap} exceeded: {}",
+                chunks.iter().map(|chunk| chunk.len()).max().unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn generated_many_tiny_hunks_preserve_byte_bounds_and_headers() {
+        for cap in [224, 512, 2_048, 9_000] {
+            let header = "diff --git a/src/tiny.rs b/src/tiny.rs\nindex 1111111..2222222 100644\n--- a/src/tiny.rs\n+++ b/src/tiny.rs\n".to_string();
+            let diff = format!(
+                "{}{}",
+                header,
+                (0..400)
+                    .map(|i| format!("@@ -{0},1 +{0},1 @@\n-old {i}\n+new {i}\n", i + 1))
+                    .collect::<String>()
+            );
+
+            let chunks = review_diff_chunks(&diff, cap, true, 1_000).unwrap();
+            assert!(!chunks.is_empty(), "cap {cap} produced no chunks");
+            assert!(
+                chunks.iter().all(|chunk| chunk.len() <= cap),
+                "cap {cap} exceeded: {}",
+                chunks.iter().map(|chunk| chunk.len()).max().unwrap()
+            );
+            assert!(
+                chunks.iter().all(|chunk| chunk.starts_with(&header)),
+                "cap {cap} produced a chunk without its file header"
+            );
+            let hunks = chunks
+                .iter()
+                .map(|chunk| chunk.matches("\n@@ ").count())
+                .sum::<usize>();
+            assert_eq!(hunks, 400, "cap {cap} lost hunks");
+        }
+    }
 }
