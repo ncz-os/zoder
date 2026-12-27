@@ -112,15 +112,15 @@ fn update_tool_pending_for_event(
     matched_tool_event && agent_event_has_watchdog_activity(ev)
 }
 
-/// Serialize an AgentEvent to a JSONL line (one JSON object per line).
-/// Returns None if the event should not be serialized (e.g., empty events).
-fn agent_event_to_jsonl(ev: &AgentEvent) -> Option<String> {
-    use serde_json::json;
-
-    let ts = std::time::SystemTime::now()
+fn agent_event_timestamp_millis() -> u64 {
+    std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
-        .unwrap_or(0);
+        .unwrap_or(0)
+}
+
+fn agent_event_to_jsonl_at(ev: &AgentEvent, ts: u64) -> Option<String> {
+    use serde_json::json;
 
     let obj = match ev {
         AgentEvent::Text(text) => json!({
@@ -172,10 +172,18 @@ fn agent_event_to_jsonl(ev: &AgentEvent) -> Option<String> {
 }
 
 fn agent_event_to_jsonl_for_display(ev: &AgentEvent, show_reasoning: bool) -> Option<String> {
+    agent_event_to_jsonl_for_display_at(ev, show_reasoning, agent_event_timestamp_millis())
+}
+
+fn agent_event_to_jsonl_for_display_at(
+    ev: &AgentEvent,
+    show_reasoning: bool,
+    ts: u64,
+) -> Option<String> {
     if !show_reasoning && matches!(ev, AgentEvent::Thought(_)) {
         return None;
     }
-    agent_event_to_jsonl(ev)
+    agent_event_to_jsonl_at(ev, ts)
 }
 
 fn finops_task(cli: &Cli) -> &'static str {
@@ -26205,8 +26213,8 @@ mod events_file_tests {
     #[test]
     fn hidden_reasoning_is_not_written_to_events_file() {
         let thought = AgentEvent::Thought("private reasoning".into());
-        assert!(agent_event_to_jsonl_for_display(&thought, false).is_none());
-        assert!(agent_event_to_jsonl_for_display(&thought, true)
+        assert!(agent_event_to_jsonl_for_display_at(&thought, false, 1).is_none());
+        assert!(agent_event_to_jsonl_for_display_at(&thought, true, 1)
             .is_some_and(|line| line.contains("private reasoning")));
         assert!(agent_event_has_watchdog_activity(&thought));
     }
@@ -26253,101 +26261,108 @@ mod events_file_tests {
         assert_eq!(pending.load(std::sync::atomic::Ordering::Relaxed), 0);
     }
 
-    #[test]
-    fn agent_event_to_jsonl_text_produces_valid_json() {
-        let ev = AgentEvent::Text("Hello, world!".to_string());
-        let json_line = agent_event_to_jsonl(&ev).expect("should serialize");
+    fn events_jsonl_fixture(name: &str) -> String {
+        std::fs::read_to_string(format!(
+            "{}/tests/golden/{name}.jsonl",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .unwrap_or_else(|err| panic!("read golden fixture {name}.jsonl: {err}"))
+    }
 
-        let parsed: serde_json::Value =
-            serde_json::from_str(&json_line).expect("should be valid JSON");
-        assert_eq!(parsed["event"], "text");
-        assert_eq!(parsed["text"], "Hello, world!");
-        assert!(parsed["ts"].as_u64().is_some());
+    fn assert_jsonl_line(actual: &str, expected: &str) {
+        let mut actual: serde_json::Value =
+            serde_json::from_str(actual).expect("actual output should be valid JSON");
+        let mut expected: serde_json::Value =
+            serde_json::from_str(expected).expect("golden fixture should be valid JSON");
+        actual
+            .as_object_mut()
+            .expect("actual JSONL output should be an object")
+            .remove("ts");
+        expected
+            .as_object_mut()
+            .expect("golden JSONL fixture should be an object")
+            .remove("ts");
+        assert_eq!(actual, expected);
     }
 
     #[test]
-    fn agent_event_to_jsonl_thought_produces_valid_json() {
-        let ev = AgentEvent::Thought("Thinking about this...".to_string());
-        let json_line = agent_event_to_jsonl(&ev).expect("should serialize");
-
-        let parsed: serde_json::Value =
-            serde_json::from_str(&json_line).expect("should be valid JSON");
-        assert_eq!(parsed["event"], "thought");
-        assert_eq!(parsed["thought"], "Thinking about this...");
-        assert!(parsed["ts"].as_u64().is_some());
-    }
-
-    #[test]
-    fn agent_event_to_jsonl_tool_call_produces_valid_json() {
-        let ev = AgentEvent::ToolCall {
-            name: "file_write".to_string(),
-        };
-        let json_line = agent_event_to_jsonl(&ev).expect("should serialize");
-
-        let parsed: serde_json::Value =
-            serde_json::from_str(&json_line).expect("should be valid JSON");
-        assert_eq!(parsed["event"], "tool_call");
-        assert_eq!(parsed["name"], "file_write");
-        assert!(parsed["ts"].as_u64().is_some());
-    }
-
-    #[test]
-    fn agent_event_to_jsonl_tool_result_produces_valid_json() {
-        let ev = AgentEvent::ToolResult {
-            name: "read_file".to_string(),
-        };
-        let json_line = agent_event_to_jsonl(&ev).expect("should serialize");
-
-        let parsed: serde_json::Value =
-            serde_json::from_str(&json_line).expect("should be valid JSON");
-        assert_eq!(parsed["event"], "tool_result");
-        assert_eq!(parsed["name"], "read_file");
-        assert!(parsed["ts"].as_u64().is_some());
-    }
-
-    #[test]
-    fn agent_event_to_jsonl_approval_produces_valid_json() {
-        let ev = AgentEvent::Approval {
-            tool: "shell".to_string(),
-            approved: true,
-        };
-        let json_line = agent_event_to_jsonl(&ev).expect("should serialize");
-
-        let parsed: serde_json::Value =
-            serde_json::from_str(&json_line).expect("should be valid JSON");
-        assert_eq!(parsed["event"], "approval");
-        assert_eq!(parsed["tool"], "shell");
-        assert_eq!(parsed["approved"], true);
-        assert!(parsed["ts"].as_u64().is_some());
-    }
-
-    #[test]
-    fn agent_event_to_jsonl_usage_produces_valid_json() {
-        let ev = AgentEvent::Usage { input_tokens: 1234 };
-        let json_line = agent_event_to_jsonl(&ev).expect("should serialize");
-
-        let parsed: serde_json::Value =
-            serde_json::from_str(&json_line).expect("should be valid JSON");
-        assert_eq!(parsed["event"], "usage");
-        assert_eq!(parsed["input_tokens"], 1234);
-        assert!(parsed["ts"].as_u64().is_some());
-    }
-
-    #[test]
-    fn agent_event_to_jsonl_utilization_produces_valid_json() {
-        let headers = vec![
-            ("x-ratelimit-remaining".to_string(), "100".to_string()),
-            ("x-codex-window".to_string(), "hourly".to_string()),
+    fn agent_event_serialization_matches_full_fixtures() {
+        let ts = 1_766_845_069_000;
+        let events = [
+            AgentEvent::Text("Hello, world!".to_string()),
+            AgentEvent::Thought("Thinking about this...".to_string()),
+            AgentEvent::ToolCall {
+                name: "file_write".to_string(),
+            },
+            AgentEvent::ToolResult {
+                name: "read_file".to_string(),
+            },
+            AgentEvent::Approval {
+                tool: "shell".to_string(),
+                approved: true,
+            },
+            AgentEvent::Usage { input_tokens: 1234 },
+            AgentEvent::Utilization {
+                headers: vec![
+                    ("x-ratelimit-remaining".to_string(), "100".to_string()),
+                    ("x-codex-window".to_string(), "hourly".to_string()),
+                ],
+            },
         ];
-        let ev = AgentEvent::Utilization { headers };
-        let json_line = agent_event_to_jsonl(&ev).expect("should serialize");
+        let expected = events_jsonl_fixture("agent_events_full");
+        let actual: Vec<String> = events
+            .iter()
+            .map(|event| agent_event_to_jsonl_at(event, ts).expect("agent event should serialize"))
+            .collect();
 
-        let parsed: serde_json::Value =
-            serde_json::from_str(&json_line).expect("should be valid JSON");
-        assert_eq!(parsed["event"], "utilization");
-        assert_eq!(parsed["headers"]["x-ratelimit-remaining"], "100");
-        assert_eq!(parsed["headers"]["x-codex-window"], "hourly");
-        assert!(parsed["ts"].as_u64().is_some());
+        let mut actual_values: Vec<serde_json::Value> = actual
+            .iter()
+            .map(|line| serde_json::from_str(line).expect("JSONL line should be valid JSON"))
+            .collect();
+        let expected_values: Vec<serde_json::Value> = expected
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("golden JSONL fixture should be valid"))
+            .map(|mut value: serde_json::Value| {
+                assert!(value["ts"].as_u64().is_some());
+                value
+                    .as_object_mut()
+                    .expect("golden JSONL fixture should be an object")
+                    .remove("ts");
+                value
+            })
+            .collect();
+        for value in &mut actual_values {
+            assert!(value["ts"].as_u64().is_some());
+            value
+                .as_object_mut()
+                .expect("JSONL value should be an object")
+                .remove("ts");
+        }
+        assert_eq!(actual_values, expected_values);
+    }
+
+    #[test]
+    fn hidden_reasoning_matches_display_fixture() {
+        let ts = 1_766_845_069_000;
+        let hidden = agent_event_to_jsonl_for_display_at(
+            &AgentEvent::Thought("private reasoning".to_string()),
+            false,
+            ts,
+        );
+        let shown = agent_event_to_jsonl_for_display_at(
+            &AgentEvent::Thought("private reasoning".to_string()),
+            true,
+            ts,
+        );
+
+        assert!(hidden.is_none());
+        assert_jsonl_line(
+            shown.as_deref().expect("shown reasoning should serialize"),
+            events_jsonl_fixture("agent_events_hidden_reasoning")
+                .lines()
+                .next()
+                .expect("hidden reasoning fixture should have one line"),
+        );
     }
 
     #[test]
