@@ -62,8 +62,8 @@ by design — not Rust-only:
 | Node / TS (pnpm) | `npx prettier --check .` | `pnpm run lint` | `pnpm run build` | `pnpm test` | `pnpm audit --audit-level=high` |
 | Node / TS (bun) | `bunx prettier --check .` | `bun run lint` | `bun run build` | `bun test` | `bun audit --audit-level=high` |
 | Python (pip / setuptools) | `ruff format --check .` | `ruff check .` | `python -m build` | `pytest -q` | `pip-audit` |
-| Python (poetry) | `ruff format --check .` | `ruff check .` | `poetry build` | `poetry run pytest -q` | `pip-audit -r requirements.txt` |
-| Python (uv) | `ruff format --check .` | `ruff check .` | `uv build` | `uv run pytest -q` | `pip-audit -r requirements.txt` |
+| Python (poetry) | `ruff format --check .` | `ruff check .` | `poetry build` | `poetry run pytest -q` | `poetry run pip-audit` |
+| Python (uv) | `ruff format --check .` | `ruff check .` | `uv build` | `uv run pytest -q` | `uv run pip-audit` |
 | Go | `gofmt -l .` | `go vet ./...` | `go build ./...` | `go test ./...` | `govulncheck ./...` |
 
 The Rust / Node / Python / Go / package-manager defaults above are the
@@ -165,6 +165,13 @@ install keeps "fail-closed" from becoming "can't work because a tool is missing.
    remain the next slice, which will union repo-declared CI into the
    plan via `derive_plan` so the local simulation tracks the upstream
    CI verbatim.
-6. **Loop wiring** — make the gate the default `zoder loop --check`,
+6. ✅ **Fixed-order gate step catalogs + install-hint result
+   rendering** — `CATALOG_RUST/NODE/PYTHON/GO` fixed-order step
+   catalogs behind `baseline_plan`, fixture tests pinning per-ecosystem
+   step order, argv, tools, and required-vs-optional classification;
+   `gate_bundle::render_results` / `GateReport::rendered_with` attach
+   the managed-bundle install hint to Skipped results for missing
+   managed tools (bare reasons and unmanaged tools are preserved).
+7. **Loop wiring** — make the gate the default `zoder loop --check`,
    and ground the adversarial reviewer on the `GateReport` (no approve
    over Red).
