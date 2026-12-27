@@ -7440,7 +7440,7 @@ unbound, or missing imports:\n{context}"
             crate::failure::FailureCode::ConfigError,
             format!(
                 "review refused: {} {label} diff \
-                 ({} byte(s) raw; aggregate verdict `{}); {report}",
+                 ({} byte(s) raw; aggregate verdict `{}`): {report}",
                 if prepared.emptied_by_exclusion { "nothing to review in the" } else { "exclusions left a partial" },
                 diff.len(),
                 aggregate_verdict(&aggregate)

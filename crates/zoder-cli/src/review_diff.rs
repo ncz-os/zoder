@@ -1136,6 +1136,10 @@ pub struct PreparedDiff {
     /// `None` when the diff fits in a single chunk (no cross-chunk blindness).
     pub diff_map: Option<String>,
     pub chunks: Vec<String>,
+    /// True when the raw diff was non-empty but exclusions removed every
+    /// section, leaving nothing to review. Callers MUST fail closed (non-approve
+    /// and a nonzero exit) rather than send an empty chunk to a reviewer.
+    pub emptied_by_exclusion: bool,
     /// Effective caps: max_diff_bytes, max_hunk_bytes, max_chunks.
     #[allow(dead_code)]
     pub max_diff_bytes: usize,
@@ -1196,9 +1200,9 @@ pub fn prepare_review_diff_with_chunks(
     let (filtered, excluded_explicit) = filter_diff(&filtered_z, &explicit_patterns);
     
     // Merge explicit exclusions into the report.
+    let explicit_excluded = !excluded_explicit.files.is_empty();
     excluded.bytes += excluded_explicit.bytes;
     excluded.files.extend(excluded_explicit.files);
-    let explicit_excluded = !excluded_explicit.files.is_empty();
 
     for section in sections(&filtered) {
         if section.lines().any(|line| {
