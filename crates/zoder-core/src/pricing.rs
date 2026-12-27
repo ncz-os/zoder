@@ -313,6 +313,10 @@ impl ModelPrice {
     /// The shared arithmetic: the miss tokens at `in_rate`, the cache hits at
     /// `cache_rate` (the input rate when the catalog carries none) and the
     /// output tokens at `out_rate`.
+    ///
+    /// SECURITY: The `hit_rate` is clamped to `in_rate` so that if a catalog
+    /// specifies a cache rate higher than the input rate (an invalid config),
+    /// it does not result in charging more for cache hits than for misses.
     fn cost_with_rates(
         &self,
         tokens_in: u64,
@@ -2536,13 +2540,13 @@ mod pricing_source_metadata_tests {
 
     #[test]
     fn cache_hit_cost_is_always_less_than_or_equal_to_miss_cost() {
-        let mut p_split = ModelPrice {
+        let p_split = ModelPrice {
             input_usd_per_mtok: 1.0,
             output_usd_per_mtok: 1.0,
             cache_read_usd_per_mtok: 0.5,
             ..Default::default()
         };
-        let mut p_blended = ModelPrice {
+        let p_blended = ModelPrice {
             usd_per_mtok: 1.0,
             cache_read_usd_per_mtok: 0.5,
             ..Default::default()
@@ -2567,20 +2571,22 @@ mod pricing_source_metadata_tests {
 
             let cost_blended = p_blended.cost_io_with_cache(ti, to, ch);
             let cost_miss_blended = p_blended.cost_io(ti, to);
-            assert!(cost_blended <= cost_miss_blended + 1e-9,
-                "blended: cost_cache {cost_blended} > cost_miss {cost_miss_blended} for {ti}/{to}/{ch}");
+            assert!(
+                cost_blended <= cost_miss_blended + 1e-9,
+                "blended: cost_cache {cost_blended} > cost_miss {cost_miss_blended} for {ti}/{to}/{ch}"
+            );
         }
     }
 
     #[test]
     fn blended_rate_models_are_consistent_with_split_rate_path() {
-        let mut p_split = ModelPrice {
+        let p_split = ModelPrice {
             input_usd_per_mtok: 1.0,
             output_usd_per_mtok: 1.0,
             cache_read_usd_per_mtok: 0.5,
             ..Default::default()
         };
-        let mut p_blended = ModelPrice {
+        let p_blended = ModelPrice {
             usd_per_mtok: 1.0,
             cache_read_usd_per_mtok: 0.5,
             ..Default::default()
@@ -2598,13 +2604,13 @@ mod pricing_source_metadata_tests {
 
     #[test]
     fn zero_cache_hit_cost_matches_standard_cost() {
-        let mut p_split = ModelPrice {
+        let p_split = ModelPrice {
             input_usd_per_mtok: 1.0,
             output_usd_per_mtok: 1.0,
             cache_read_usd_per_mtok: 0.5,
             ..Default::default()
         };
-        let mut p_blended = ModelPrice {
+        let p_blended = ModelPrice {
             usd_per_mtok: 1.0,
             cache_read_usd_per_mtok: 0.5,
             ..Default::default()
@@ -2620,13 +2626,34 @@ mod pricing_source_metadata_tests {
 
     #[test]
     fn large_token_counts_do_not_overflow_or_wrap() {
-        let p = ModelPrice {
+        let p_blended = ModelPrice {
             usd_per_mtok: 1.0,
             cache_read_usd_per_mtok: 0.5,
             ..Default::default()
         };
-        let cost = p.cost_io_with_cache(u64::MAX, 0, u64::MAX / 2);
-        assert!(cost.is_finite() && cost > 0.0);
+        let cost_blended = p_blended.cost_io_with_cache(u64::MAX, 0, u64::MAX / 2);
+        assert!(cost_blended.is_finite() && cost_blended > 0.0);
+
+        let p_split = ModelPrice {
+            input_usd_per_mtok: 1.0,
+            output_usd_per_mtok: 1.0,
+            cache_read_usd_per_mtok: 0.5,
+            ..Default::default()
+        };
+        let cost_split = p_split.cost_io_with_cache(u64::MAX, 0, u64::MAX / 2);
+        assert!(cost_split.is_finite() && cost_split > 0.0);
+    }
+
+    #[test]
+    fn cache_rate_clamping_when_input_rate_is_zero() {
+        let p = ModelPrice {
+            usd_per_mtok: 0.0,
+            cache_read_usd_per_mtok: 1.0,
+            ..Default::default()
+        };
+        // hits (1M) @ $1.0, but in_rate is 0.0, so hit_rate = 0.0. Cost = 0.
+        let cost = p.cost_io_with_cache(1_000_000, 0, 1_000_000);
+        assert_eq!(cost, 0.0);
     }
 
     #[test]
