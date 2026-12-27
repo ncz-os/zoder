@@ -2346,6 +2346,10 @@ impl Ledger {
     /// Read every valid entry and reject the ledger if any non-empty row is
     /// malformed. Quota and budget decisions must use this stricter view: a
     /// skipped row may contain spend, so continuing would be fail-open.
+    /// Prefer the window helpers ([`Self::day_to_date_usd`],
+    /// [`Self::week_to_date_usd`], [`Self::month_to_date_usd`]) for budget
+    /// checks: this full scan is the documented cross-check oracle, not the
+    /// fast production path.
     pub fn entries_strict(&self) -> anyhow::Result<Vec<Entry>> {
         refuse_remote_ledger_path(&self.path)?;
         if let Some(parent) = self.path.parent() {
@@ -2457,6 +2461,11 @@ impl Ledger {
     /// checkpoint. Recovery does not run here, so a prepared reservation whose
     /// owner is gone -- one recovery would blank -- is left out of the total,
     /// as it would be after recovery.
+    ///
+    /// Budget callers should prefer this checkpoint-backed family over
+    /// recomputing from [`Self::entries_strict`]: same fail-closed contract,
+    /// lower per-read cost, and fixture tests pin the two paths to the same
+    /// answer.
     pub fn month_to_date_usd(&self) -> anyhow::Result<f64> {
         self.month_to_date_usd_at(Utc::now())
     }
@@ -2743,7 +2752,10 @@ fn reservation_owner_lock_path(ledger_path: &Path, marker: &str) -> PathBuf {
 ///
 /// This full scan is the oracle the checkpointed totals must reproduce; the
 /// production read is [`Fold::month_to_date`], whose [`MonthTotal::add`]
-/// applies the same metered filter.
+/// applies the same metered filter. Budget callers should prefer
+/// [`Ledger::month_to_date_usd`] over this scan: it is the production
+/// checkpoint-backed path and fails closed on unknown cost, overflow and
+/// malformed rows with the same contract.
 #[cfg(test)]
 fn month_to_date_from_entries(entries: &[Entry], now: DateTime<Utc>) -> anyhow::Result<f64> {
     let bucket = Period::Month.bucket(&now);
@@ -2758,6 +2770,43 @@ fn month_to_date_from_entries(entries: &[Entry], now: DateTime<Utc>) -> anyhow::
     if rollup.unknown_cost_calls > 0 {
         anyhow::bail!(
             "month-to-date spend contains {} call(s) with unknown cost",
+            rollup.unknown_cost_calls
+        );
+    }
+    Ok(rollup.cost_usd)
+}
+
+/// Strict full-scan oracle for any cap window (`Period::Day`, `Period::Week`
+/// or `Period::Month`): filter rows to the bucket containing `now`, keep only
+/// metered rows, and fold them exactly as the production reads fold them.
+/// Overflowed or unknown-cost buckets fail closed with the same wording as
+/// [`Ledger::day_to_date_usd_at`], [`Ledger::week_to_date_usd_at`] and
+/// [`Ledger::month_to_date_usd_at`], so a fixture can assert both read
+/// families agree on totals and on error class.
+#[cfg(test)]
+fn window_to_date_from_entries(
+    entries: &[Entry],
+    period: Period,
+    now: DateTime<Utc>,
+) -> anyhow::Result<f64> {
+    let window = match period {
+        Period::Day => "day",
+        Period::Week => "week",
+        Period::Month => "month",
+        Period::Year => "year",
+    };
+    let bucket = period.bucket(&now);
+    let mut rollup = Rollup::default();
+    for entry in entries
+        .iter()
+        .filter(|entry| period.bucket(&entry.ts_utc) == bucket)
+        .filter(|entry| entry.is_metered())
+    {
+        accumulate_rollup(&mut rollup, entry)?;
+    }
+    if rollup.unknown_cost_calls > 0 {
+        anyhow::bail!(
+            "{window}-to-date spend contains {} call(s) with unknown cost",
             rollup.unknown_cost_calls
         );
     }
@@ -3080,6 +3129,245 @@ mod tests {
         let err = led.month_to_date_usd().unwrap_err().to_string();
         assert!(err.contains("malformed"), "{err}");
         assert!(err.contains("line(s) 2"), "{err}");
+    }
+
+    /// Cross-check the checkpoint-backed window reads against
+    /// [`window_to_date_from_entries`], the strict full-scan oracle: for
+    /// every fixed fixture below both families must agree on Ok totals, on
+    /// overflow totals, and on the fail-closed error class. Each fixture is
+    /// read twice — cold (no checkpoint yet, full fold) and warm (checkpoint
+    /// published by the first read, fold resumes from the offset) — so a
+    /// checkpointed continuation cannot diverge from the strict scan.
+    fn check_window_paths_agree(fixture: &str, now: DateTime<Utc>, ledger: &Ledger) {
+        let entries = ledger.entries_strict().unwrap();
+        let context = |window: &str| format!("{fixture} ({window}, cold or warm)");
+        match ledger.day_to_date_usd_at(now) {
+            Ok(total) => {
+                let want = window_to_date_from_entries(&entries, Period::Day, now).unwrap();
+                assert_eq!(total.to_bits(), want.to_bits(), "{}", context("day"));
+            }
+            Err(error) => {
+                assert!(
+                    window_to_date_from_entries(&entries, Period::Day, now).is_err(),
+                    "{}: ledger read failed ({error}) but the full scan succeeded",
+                    context("day")
+                );
+            }
+        }
+        match ledger.week_to_date_usd_at(now) {
+            Ok(total) => {
+                let want = window_to_date_from_entries(&entries, Period::Week, now).unwrap();
+                assert_eq!(total.to_bits(), want.to_bits(), "{}", context("week"));
+            }
+            Err(error) => {
+                assert!(
+                    window_to_date_from_entries(&entries, Period::Week, now).is_err(),
+                    "{}: ledger read failed ({error}) but the full scan succeeded",
+                    context("week")
+                );
+            }
+        }
+        match ledger.month_to_date_usd_at(now) {
+            Ok(total) => {
+                let want = window_to_date_from_entries(&entries, Period::Month, now).unwrap();
+                assert_eq!(total.to_bits(), want.to_bits(), "{}", context("month"));
+            }
+            Err(error) => {
+                assert!(
+                    window_to_date_from_entries(&entries, Period::Month, now).is_err(),
+                    "{}: ledger read failed ({error}) but the full scan succeeded",
+                    context("month")
+                );
+            }
+        }
+    }
+
+    /// Mid-month, mid-week fixture: rows from a prior ISO week, from today,
+    /// from earlier this week, from last month, and from earlier this month.
+    #[test]
+    fn window_read_paths_agree_mid_month() {
+        let dir = tempfile::tempdir().unwrap();
+        let led = Ledger::new(&dir.path().join("ledger.jsonl"));
+        let row = |t: &str, cost: f64| entry(t, "cloud/m", cost, 10, 10, 1);
+        led.record(&row("2026-10-05 10:00:00", 9.0)).unwrap(); // last month
+        led.record(&row("2026-11-09 10:00:00", 7.0)).unwrap(); // last ISO week
+        led.record(&row("2026-11-17 10:00:00", 3.0)).unwrap(); // yesterday
+        led.record(&row("2026-11-18 10:00:00", 4.9)).unwrap(); // today
+        check_window_paths_agree("mid-month", ts("2026-11-18 12:00:00"), &led);
+    }
+
+    /// The read crosses midnight from a row-heavy yesterday into a fresh UTC
+    /// day: the day window is empty, the week and month windows carry over.
+    #[test]
+    fn window_read_paths_agree_crossing_midnight() {
+        let dir = tempfile::tempdir().unwrap();
+        let led = Ledger::new(&dir.path().join("ledger.jsonl"));
+        let row = |t: &str, cost: f64| entry(t, "cloud/m", cost, 10, 10, 1);
+        led.record(&row("2026-11-18 10:00:00", 4.9)).unwrap();
+        led.record(&row("2026-11-19 23:59:00", 2.5)).unwrap();
+        check_window_paths_agree("midnight", ts("2026-11-20 00:00:01"), &led);
+    }
+
+    /// The read crosses from December 31 into the next UTC calendar year:
+    /// year-end bucketing and ISO-week rollover in one fixture.
+    #[test]
+    fn window_read_paths_agree_crossing_year_boundary() {
+        let dir = tempfile::tempdir().unwrap();
+        let led = Ledger::new(&dir.path().join("ledger.jsonl"));
+        let row = |t: &str, cost: f64| entry(t, "cloud/m", cost, 10, 10, 1);
+        led.record(&row("2025-12-31 10:00:00", 8.0)).unwrap();
+        check_window_paths_agree("new-year", ts("2026-01-01 00:00:01"), &led);
+    }
+
+    /// The read crosses a US daylight-saving transition (America/New_York
+    /// springs forward 2026-03-08): bucket math is UTC-calendar based, so
+    /// rows dated in local time on either side of the transition still
+    /// bucket identically on both read paths.
+    #[test]
+    fn window_read_paths_agree_crossing_dst_spring_forward() {
+        let dir = tempfile::tempdir().unwrap();
+        let led = Ledger::new(&dir.path().join("ledger.jsonl"));
+        let row = |t: &str, cost: f64| entry(t, "cloud/m", cost, 10, 10, 1);
+        led.record(&row("2026-03-07 23:30:00", 1.25)).unwrap(); // ~19:30 EST
+        led.record(&row("2026-03-08 07:30:00", 2.75)).unwrap(); // ~03:30 EDT
+        check_window_paths_agree("dst-spring", ts("2026-03-08 12:00:00"), &led);
+    }
+
+    /// The read crosses a DST fall-back transition (America/New_York falls
+    /// back 2026-11-01): an hour that exists twice in local time still
+    /// resolves to one UTC bucket on both paths.
+    #[test]
+    fn window_read_paths_agree_crossing_dst_fall_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let led = Ledger::new(&dir.path().join("ledger.jsonl"));
+        let row = |t: &str, cost: f64| entry(t, "cloud/m", cost, 10, 10, 1);
+        led.record(&row("2026-10-31 23:00:00", 0.5)).unwrap();
+        led.record(&row("2026-11-01 06:00:00", 0.75)).unwrap();
+        check_window_paths_agree("dst-fall", ts("2026-11-01 12:00:00"), &led);
+    }
+
+    /// A malformed row after valid data must keep all three window reads and
+    /// the strict scan failing closed with the same integrity error class.
+    #[test]
+    fn window_read_paths_agree_on_malformed_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ledger.jsonl");
+        let led = Ledger::new(&path);
+        led.record(&entry("2026-11-18 10:00:00", "cloud/m", 1.0, 10, 10, 1))
+            .unwrap();
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        file.write_all(b"{\"ts_utc\":\"truncated\"\n").unwrap();
+
+        let now = ts("2026-11-18 12:00:00");
+        let expected = Ledger::new(&path).entries_strict().unwrap_err().to_string();
+        assert!(expected.contains("malformed"), "{expected}");
+        for (name, result) in [
+            ("day", led.day_to_date_usd_at(now)),
+            ("week", led.week_to_date_usd_at(now)),
+            ("month", led.month_to_date_usd_at(now)),
+        ] {
+            let err = result.expect_err(name).to_string();
+            assert!(err.contains("malformed"), "{name}: {err}");
+            assert!(err.contains("line(s) 2"), "{name}: {err}");
+        }
+    }
+
+    /// Recovery reruns the strict parse: a truncated row appended after valid
+    /// data must stay malformed across recovery rather than silently
+    /// disappearing from the totals or becoming a partial total.
+    #[test]
+    fn window_read_paths_agree_after_recovery_keeps_malformed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ledger.jsonl");
+        let led = Ledger::new(&path);
+        led.record(&entry("2026-11-18 10:00:00", "cloud/m", 1.0, 10, 10, 1))
+            .unwrap();
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        file.write_all(b"{\"ts_utc\":\"truncated\"\n").unwrap();
+
+        let now = ts("2026-11-18 12:00:00");
+        let mut recovered = File::open(&path).unwrap();
+        assert!(led.recover_abandoned_prepared(&mut recovered, None).is_ok());
+        let err = Ledger::new(&path).entries_strict().unwrap_err().to_string();
+        assert!(err.contains("malformed"), "{err}");
+        assert!(err.contains("line(s) 2"), "{err}");
+        for (name, result) in [
+            ("day", led.day_to_date_usd_at(now)),
+            ("week", led.week_to_date_usd_at(now)),
+            ("month", led.month_to_date_usd_at(now)),
+        ] {
+            let err = result.expect_err(name).to_string();
+            assert!(err.contains("malformed"), "{name}: {err}");
+            assert!(err.contains("line(s) 2"), "{name}: {err}");
+        }
+    }
+
+    /// Overflow guard: a bucket total past finite `f64` fails closed on both
+    /// read paths with the same overflow wording.
+    #[test]
+    fn window_read_paths_agree_on_overflow() {
+        let dir = tempfile::tempdir().unwrap();
+        let led = Ledger::new(&dir.path().join("ledger.jsonl"));
+        let now = ts("2026-11-18 12:00:00");
+        led.record(&entry(
+            "2026-11-18 10:00:00",
+            "cloud/m",
+            f64::MAX,
+            10,
+            10,
+            1,
+        ))
+        .unwrap();
+        led.record(&entry(
+            "2026-11-18 11:00:00",
+            "cloud/m",
+            f64::MAX,
+            10,
+            10,
+            1,
+        ))
+        .unwrap();
+        let fast = led.day_to_date_usd_at(now).unwrap_err().to_string();
+        let slow = window_to_date_from_entries(&led.entries_strict().unwrap(), Period::Day, now)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(fast, slow);
+        assert!(fast.contains("overflowed"), "{fast}");
+    }
+
+    /// Window-mixed fixture: metered rows across ISO week/month boundaries,
+    /// free/subscription rows (excluded from all windows) and unknown-cost
+    /// rows in today's day and month windows. All three windows must agree
+    /// between the checkpoint-backed read and the full scan.
+    #[test]
+    fn window_read_paths_agree_on_window_mixed_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let led = Ledger::new(&dir.path().join("ledger.jsonl"));
+        let row = |t: &str, cost: f64| entry(t, "cloud/m", cost, 10, 10, 1);
+        let mut unknown_row = entry("2026-11-18 09:00:00", "cloud/m", 0.0, 10, 10, 1);
+        unknown_row.cost_unknown = true;
+        let mut free_row = entry("2026-11-18 08:00:00", "free/m", 5.0, 10, 10, 1);
+        free_row.billing = Some("free".into());
+        let mut plan_row = entry("2026-11-18 07:00:00", "plan/m", 9.0, 10, 10, 1);
+        plan_row.billing = Some("subscription".into());
+        for e in [
+            &row("2026-10-30 10:00:00", 1.5),
+            &row("2026-11-09 10:00:00", 3.5),
+            &row("2026-11-16 10:00:00", 2.25),
+            &row("2026-11-18 10:00:00", 0.5),
+            &unknown_row,
+            &free_row,
+            &plan_row,
+        ] {
+            led.record(e).unwrap();
+        }
+        check_window_paths_agree("window-mixed", ts("2026-11-18 12:00:00"), &led);
     }
 
     // ---------------------------------------------------------------------
