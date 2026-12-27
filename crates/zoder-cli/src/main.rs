@@ -7915,6 +7915,9 @@ raise --max-tokens or lower its reasoning effort",
         estimated_cost_usd: None,
         served_model_claimed: None,
         provider_identity_verified: false,
+        // Record the ordered chain that was walked, so operators can see
+        // whether a fallback (not the configured head) served the turn.
+        fallback_chain: Some(chain.clone()),
     };
     reconcile_policy_checked_turn(
         winning_reservation.ok_or_else(|| {
@@ -13738,6 +13741,7 @@ mod ledger_integrity_tests {
             estimated_cost_usd: None,
             served_model_claimed: None,
             provider_identity_verified: false,
+            fallback_chain: None,
         }
     }
 
@@ -15145,6 +15149,7 @@ pub(crate) async fn agentic_turn(
         estimated_cost_usd,
         served_model_claimed: None,
         provider_identity_verified: false,
+        fallback_chain: None,
     };
     reconcile_policy_checked_turn(
         ledger_reservation,
@@ -17163,6 +17168,7 @@ async fn reconcile_probe_length_exhausted(
         estimated_cost_usd: None,
         served_model_claimed: None,
         provider_identity_verified: false,
+        fallback_chain: None,
     };
     tokio::task::spawn_blocking(move || record_turn_entry(reservation, &entry, "health probe"))
         .await
@@ -17247,6 +17253,7 @@ async fn reconcile_probe_success(
         estimated_cost_usd: None,
         served_model_claimed: None,
         provider_identity_verified: false,
+        fallback_chain: None,
     };
     // D5.9: the ledger write (flock + fsync) and the health-store update run
     // on a blocking thread; the caller gets the updated store back.
@@ -19601,6 +19608,7 @@ mod reconciliation_cost_tests {
             estimated_cost_usd: None,
             served_model_claimed: None,
             provider_identity_verified: false,
+            fallback_chain: None,
         };
         let (known, unknown) = reconciliation_local_cost(
             &[entry],
@@ -19642,6 +19650,7 @@ mod reconciliation_cost_tests {
             estimated_cost_usd: None,
             served_model_claimed: None,
             provider_identity_verified: false,
+            fallback_chain: None,
         };
         let (known, unknown) =
             reconciliation_local_cost(&[entry], "openai", &cat, BillingPosture::Free);
@@ -25799,6 +25808,7 @@ model_provider = "custom.minimax"
             estimated_cost_usd: None,
             served_model_claimed: None,
             provider_identity_verified: false,
+            fallback_chain: None,
         };
         let entries = vec![exhausted_entry; 10];
         let rc = RoutingContext {

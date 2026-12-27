@@ -6797,6 +6797,7 @@ model_provider = "custom.primary"
                 estimated_cost_usd: None,
                 served_model_claimed: None,
                 provider_identity_verified: false,
+                fallback_chain: None,
             })
             .collect()
     }
