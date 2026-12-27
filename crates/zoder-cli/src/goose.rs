@@ -941,7 +941,10 @@ fn run_config_editor(edit: bool, cfg_path: &std::path::Path) -> anyhow::Result<O
         .arg(cfg_path)
         .status()
         .with_context(|| format!("launching editor {editor}"))?;
-    Ok(status.code())
+    if !status.success() {
+        return Err(anyhow::anyhow!("editor exited with {}", status.code().unwrap_or(-1)));
+    }
+    Ok(Some(status.code().unwrap_or(0)))
 }
 
 pub(crate) fn cmd_configure(edit: bool, validate: bool) -> anyhow::Result<()> {
@@ -1595,8 +1598,8 @@ mod configure_tests {
         let mut env = zoder_test_support::EnvGuard::new();
         env.set("EDITOR", &script);
 
-        let code = super::run_config_editor(true, &path).unwrap();
-        assert_eq!(code, Some(7));
+        let result = super::run_config_editor(true, &path);
+        assert!(result.is_err(), "non-zero editor exit must be an error");
         assert!(path.exists(), "initial config must exist");
     }
 
