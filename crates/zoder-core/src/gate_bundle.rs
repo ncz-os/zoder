@@ -30,6 +30,9 @@
 //!  - [`InstallHint`] — the structured reason the runner attaches to a
 //!    missing-required-tool failure, so reviewers (and the CLI) can see
 //!    *why* the step was skipped and *how* to fix it.
+//!  - [`render_results`] — pairs a run plan's `StepResult`s with the
+//!    managed bundle so each Skipped reason for a missing managed tool
+//!    carries its pinned install hint (see `gate.rs`).
 //!
 //! ## Fail-closed posture (Slice 5 contract)
 //!
@@ -62,12 +65,12 @@
 //! test suite asserts the pins don't drift without a test update, so a
 //! bump is always a conscious act.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use crate::gate::{GateEnv, GateStep, StepExec};
+use crate::gate::{GateEnv, GateStep, StepExec, StepOutcome, StepResult};
 
 // ============================================================================
 // === ManagedTool — the canonical catalog entry.                            ===
@@ -657,6 +660,82 @@ pub fn render_probe(probe: &[ToolProbe]) -> String {
         out.push('\n');
     }
     out
+}
+
+// ============================================================================
+// === Result rendering — align runner outcomes with the probe findings.     ===
+// ============================================================================
+//
+// The bare runner produces `"tool `X` not available"` whenever a step's tool
+// cannot be found, but `probe_tools` / `ToolLookup` already know whether
+// `X` is a MANAGED catalog tool — and a managed tool has a pinned version
+// plus a copy-pasteable install hint. When a reviewer reads a Yellow gate
+// report for a missing optional (advisory) tool, the honest and useful
+// line is the install hint, not a generic message.
+//
+// `render_results` enriches each Skipped outcome whose reason still matches
+// the bare wording and whose tool IS in the lookup with
+// [`InstallHint::for_missing`]. Everything else — Failed outcomes, custom
+// reasons, unmanaged tools, tools that passed — is passed through unchanged,
+// so a caller's own annotations are never rewritten.
+
+/// Build a deterministic step-name -> tool map from a run plan.
+///
+/// `run_plan` returns one [`StepResult`] per [`GateStep`] in plan order, so
+/// pairing positional vectors recovers each step's tool. When the two vectors
+/// disagree in length (hand-built caller data), later steps resolve to `None`
+/// and are passed through unchanged.
+fn tool_by_step_name<'a>(
+    plan: &'a [GateStep],
+    results: &'a [StepResult],
+) -> HashMap<&'a str, &'a str> {
+    let mut map = HashMap::with_capacity(plan.len());
+    for (step, result) in plan.iter().zip(results.iter()) {
+        map.insert(result.step_name.as_str(), step.tool.as_str());
+    }
+    map
+}
+
+/// Enrich each Skipped outcome whose reason still matches the bare
+/// `"tool `X` not available"` wording with the managed-catalog install hint
+/// (see [`InstallHint::for_missing`]).
+///
+/// Rules (fail-open — nothing that would hide information):
+///  - Only `StepOutcome::Skipped` results are considered; `Failed` keeps its
+///    bare `(tool or command failed)` note, and `Passed` is untouched.
+///  - Only steps whose tool is listed in `lookup` are enriched. Unmanaged
+///    tools (cargo, go, npm, pytest, ...) keep the bare reason.
+///  - Custom or pre-enriched reasons are never rewritten: a caller-supplied
+///    reason that does not exactly match `tool `{X}` not available` passes
+///    through as-is.
+pub fn render_results(
+    plan: &[GateStep],
+    results: &[StepResult],
+    lookup: &ToolLookup,
+) -> Vec<StepResult> {
+    if lookup.all().is_empty() {
+        return results.to_vec();
+    }
+    let tools = tool_by_step_name(plan, results);
+    results
+        .iter()
+        .map(|r| {
+            let (StepOutcome::Skipped { reason }, Some(tool)) =
+                (&r.outcome, tools.get(r.step_name.as_str()))
+            else {
+                return r.clone();
+            };
+            if reason != &format!("tool `{tool}` not available") {
+                return r.clone();
+            }
+            StepResult {
+                outcome: StepOutcome::Skipped {
+                    reason: InstallHint::for_missing(tool, lookup).reason,
+                },
+                ..r.clone()
+            }
+        })
+        .collect()
 }
 
 // ============================================================================
