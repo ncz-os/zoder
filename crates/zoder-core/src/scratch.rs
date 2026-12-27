@@ -28,6 +28,11 @@
 //!   record the peak; exceeding the cap returns an error (the caller
 //!   decides whether to keep or dispose). `peak_bytes` in the ledger is the
 //!   last measured size.
+//! * Configured roots (`[scratch] root`, `ZODER_SCRATCH_ROOT`, CLI `--root`)
+//!   go through [`expand_scratch_root`]: `~` is expanded, relative, dot-only,
+//!   filesystem-root, symlink-escaping and unresolvable forms are refused,
+//!   and only canonicalized roots reach the run directory, lease files and
+//!   sweeps.
 //!
 //! Crash coverage: SIGKILL leaves no hook that can run, so a killed run is
 //! covered by the sweeper's dead-lease reaping (pid gone AND heartbeat
@@ -46,7 +51,7 @@ use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
 use std::os::unix::io::AsRawFd;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -181,7 +186,9 @@ fn cancelled(flag: Option<&AtomicBool>) -> bool {
 
 /// Expand a leading `~` in a configured path to the user's home directory.
 /// Anything else is returned unchanged (absolute paths win; a literal `~`
-/// that is not the whole first segment is left alone).
+/// that is not the whole first segment is left alone). Only
+/// [`expand_scratch_root`] applies the full validation rules; this is the
+/// shared tilde-expansion step.
 fn expand_tilde(raw: &str) -> PathBuf {
     if let Some(rest) = raw.strip_prefix("~/") {
         if let Some(home) = dirs::home_dir() {
@@ -195,18 +202,41 @@ fn expand_tilde(raw: &str) -> PathBuf {
     PathBuf::from(raw)
 }
 
-/// Public wrapper for the CLI: expand a configured scratch root path.
-/// Exposed so `zoder scratch new --root` / `[scratch] root` resolve `~`
-/// through one shared implementation instead of duplicating it.
+/// Canonicalize a configured scratch root: expand a leading `~`, refuse
+/// relative, dot-only, filesystem-root, symlink-escaping or unresolvable
+/// forms, and return the canonicalized path so every downstream consumer
+/// (run directories, leases, sweeps) records the same location.
 pub fn expand_scratch_root(raw: &str) -> Result<PathBuf> {
     let expanded = expand_tilde(raw);
     if !expanded.is_absolute() {
         return Err(anyhow!(
-            "scratch root {} is not an absolute path; use an absolute path or ~",
-            raw
+            "scratch root {raw:?} is not an absolute path; use an absolute path or ~"
         ));
     }
-    Ok(expanded)
+    // Refuse empty and dot-only shapes before touching the filesystem: `/`,
+    // `.`, `..`, `~/..` and `~/.` are not valid scratch roots.
+    if expanded == Path::new("/") {
+        return Err(anyhow!(
+            "scratch root {raw:?} resolves to the filesystem root; use a dedicated scratch directory"
+        ));
+    }
+    if expanded
+        .components()
+        .any(|c| matches!(c, Component::CurDir | Component::ParentDir))
+    {
+        return Err(anyhow!(
+            "scratch root {raw:?} contains '.' or '..' components; pass a direct path"
+        ));
+    }
+    // Canonicalize so symlinked ancestors resolve before any directory is
+    // created or recorded; an unresolvable path is refused, never created
+    // (zoder does not create the scratch root itself).
+    fs::canonicalize(&expanded).with_context(|| {
+        format!(
+            "failed to canonicalize scratch root {}: path does not resolve",
+            expanded.display()
+        )
+    })
 }
 
 /// Get current unix timestamp
@@ -734,8 +764,19 @@ pub struct ScratchDir {
 }
 
 impl ScratchDir {
-    /// Create a new scratch directory
+    /// Create a new scratch directory under an already canonicalized
+    /// configured root (`expand_scratch_root`), refuse relative roots before
+    /// any filesystem work, and detect the backend per the rules documented
+    /// at [`detect_backend`]: a forced `plain`/`btrfs` preference is honored
+    /// as given, and `auto` selects Btrfs only when the root sits on a
+    /// Btrfs filesystem AND the `btrfs` CLI is available — otherwise Plain.
     pub fn new(root: PathBuf, purpose: String, cap_bytes: u64) -> Result<Self> {
+        if !root.is_absolute() {
+            return Err(anyhow!(
+                "scratch root {} is not an absolute path; use an absolute path or ~",
+                root.display()
+            ));
+        }
         Self::with_heartbeat(root, purpose, cap_bytes, Duration::from_secs(30))
     }
 
@@ -1595,7 +1636,11 @@ impl ScratchDir {
         Ok(stdout.trim() == "true")
     }
 
-    /// Detect the scratch backend (Btrfs or Plain)
+    /// Detect the scratch backend (Btrfs or Plain).
+    ///
+    /// A forced preference (`Plain`/`Btrfs`) is honored as given. `Auto`
+    /// selects Btrfs only when BOTH hold: the `btrfs` CLI is available AND
+    /// `statfs` reports a Btrfs magic number for the root; otherwise Plain.
     fn detect_backend(root: &Path, preference: BackendPreference) -> Result<Backend> {
         // An explicit override is honored as given; the caller asked for it.
         if let Some(forced) = preference.forced() {
@@ -1807,7 +1852,7 @@ impl ScratchManager {
             expand_scratch_root(raw.trim())?
         } else {
             match cfg.root.as_deref() {
-                Some(r) => expand_tilde(r),
+                Some(r) => expand_scratch_root(r.trim())?,
                 None => Self::resolve_default_root()?,
             }
         };
@@ -1822,8 +1867,9 @@ impl ScratchManager {
     }
 
     /// Resolve the `[scratch] backend` string into a preference. Absent means
-    /// `Auto`; a value that is not auto/plain/dir/btrfs is an error so a
-    /// typo cannot silently pick the wrong backend.
+    /// `Auto` (detect at scratch creation); a value that is not
+    /// auto/plain/dir/btrfs is an error so a typo cannot silently pick the
+    /// wrong backend.
     fn parse_backend(cfg: &crate::config::ScratchConfig) -> Result<BackendPreference> {
         match cfg.backend.as_deref() {
             Some(raw) => BackendPreference::parse(raw),
@@ -3102,6 +3148,110 @@ mod tests {
             &fs::read_to_string(path.join(".zoder-scratch.json")).expect("lease readable"),
         )
         .expect("lease parses")
+    }
+
+    /// Expand tilde, relative, env-var and dot-component scratch-root forms:
+    /// valid forms canonicalize; unsafe forms are refused.
+    #[test]
+    fn test_expand_scratch_root_forms() {
+        let mut env = EnvGuard::new();
+        let Some(temp_dir) = test_root(&mut env) else {
+            eprintln!("scratch test skipped: no non-tmpfs temp root available");
+            return;
+        };
+        let real = temp_dir.path().join("real-root");
+        fs::create_dir_all(&real).unwrap();
+        let canonical = fs::canonicalize(&real).unwrap();
+
+        // Env override (`ZODER_SCRATCH_ROOT`) through the shared CLI
+        // resolver; env-free canonical checks next; the tilde form last
+        // (it mutates HOME).
+        env.set("ZODER_SCRATCH_ROOT", real.display().to_string());
+        assert_eq!(
+            ScratchManager::resolve_cli_scratch_root().unwrap(),
+            canonical
+        );
+
+        // Relative form: refused before any filesystem work.
+        let err = expand_scratch_root("scratch-root").unwrap_err();
+        assert!(err.to_string().contains("absolute path"), "{err}");
+
+        // Empty and dot-only forms: refused.
+        assert!(expand_scratch_root("").is_err());
+        assert!(expand_scratch_root(".").is_err());
+        assert!(expand_scratch_root("..").is_err());
+        assert!(expand_scratch_root("/").is_err());
+
+        // Parent-component forms: refused.
+        let with_parent = format!("{}/../real-root", canonical.display());
+        let parent_err = expand_scratch_root(&with_parent).unwrap_err();
+        assert!(parent_err.to_string().contains("'..'"), "{parent_err}");
+
+        // A symlink to a real root canonicalizes through the link.
+        #[cfg(unix)]
+        {
+            let link = temp_dir.path().join("link-root");
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+            let link_raw = link.display().to_string();
+            assert_eq!(expand_scratch_root(&link_raw).unwrap(), canonical);
+        }
+
+        // An unresolvable absolute path is refused, never created.
+        let missing = temp_dir.path().join("missing-root");
+        let missing_raw = missing.display().to_string();
+        let missing_err = expand_scratch_root(&missing_raw).unwrap_err();
+        assert!(
+            missing_err.to_string().contains("canonicalize"),
+            "{missing_err}"
+        );
+        assert!(!missing.exists(), "a refused root must not be created");
+
+        // Plain absolute path: canonicalized.
+        let canonical_raw = canonical.display().to_string();
+        assert_eq!(expand_scratch_root(&canonical_raw).unwrap(), canonical);
+    }
+
+    /// Tilde expansion through the shared resolver: `~` resolves against
+    /// `HOME` (which [`EnvGuard`] restores on drop).
+    #[test]
+    fn test_expand_scratch_root_tilde_form() {
+        let mut env = EnvGuard::new();
+        let Some(temp_dir) = test_root(&mut env) else {
+            eprintln!("scratch test skipped: no non-tmpfs temp root available");
+            return;
+        };
+        env.set("HOME", temp_dir.path());
+        env.set("ZODER_SCRATCH_ROOT", "~/zoder-scratch-tilde");
+        let root = temp_dir.path().join("zoder-scratch-tilde");
+        fs::create_dir_all(&root).unwrap();
+        let canonical = fs::canonicalize(&root).unwrap();
+        assert_eq!(
+            ScratchManager::resolve_cli_scratch_root().unwrap(),
+            canonical
+        );
+        assert_eq!(
+            expand_scratch_root("~/zoder-scratch-tilde").unwrap(),
+            canonical
+        );
+    }
+
+    /// A relative root is refused by `ScratchDir::new` before any directory
+    /// is created; absolute roots continue through creation.
+    #[test]
+    fn test_scratch_dir_new_rejects_relative_root() {
+        let mut env = EnvGuard::new();
+        let Some(temp_dir) = test_root(&mut env) else {
+            eprintln!("scratch test skipped: no non-tmpfs temp root available");
+            return;
+        };
+        let err = ScratchDir::new(PathBuf::from("relative-root"), "test".to_string(), 0)
+            .err()
+            .expect("a relative root must be refused");
+        assert!(err.to_string().contains("absolute path"), "{err}");
+
+        let root = temp_dir.path().join("new-root");
+        let scratch = ScratchDir::new(root, "test".to_string(), 0).unwrap();
+        assert!(scratch.path().exists());
     }
 
     /// Poll `f` until it returns `Some`, or panic after a deadline. The
