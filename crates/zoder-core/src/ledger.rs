@@ -1207,10 +1207,14 @@ const LOCK_BACKOFF_START: Duration = Duration::from_millis(5);
 const LOCK_BACKOFF_MAX: Duration = Duration::from_millis(100);
 
 /// Return the effective lock budget for a caller-bounded ledger operation.
-/// The caller's deadline remains a hard ceiling even when the configured
-/// ledger lock budget opts out of its own bound.
+/// A configured positive budget caps the caller's deadline; an explicit zero
+/// budget preserves the caller's deadline rather than turning its hard
+/// upper bound into an indefinite wait.
 pub fn bounded_ledger_lock_timeout(caller_bound: Duration) -> Duration {
-    ledger_lock_budget().map_or(caller_bound, |configured| configured.min(caller_bound))
+    match ledger_lock_budget() {
+        None => caller_bound,
+        Some(configured) => configured.min(caller_bound),
+    }
 }
 
 /// The configured ledger lock budget. `None` means unbounded.
@@ -4936,14 +4940,18 @@ mod lock_deadline_tests {
     }
 
     #[test]
-    fn billable_reservation_caller_timeout_overrides_unbounded_env_setting() {
-        with_budget(0.0, || {
+    fn billable_reservation_caller_timeout_overrides_default_env_setting() {
+        with_budget(30.0, || {
+            assert_eq!(
+                bounded_ledger_lock_timeout(Duration::from_millis(40)),
+                Duration::from_millis(40)
+            );
             let dir = tempfile::tempdir().unwrap();
             let ledger = Ledger::new(&dir.path().join("ledger.jsonl"));
             let holder = hold_from_another_open(&ledger.lock_path());
-            let started = std::time::Instant::now();
+            let started = Instant::now();
             let error = match ledger.reserve_billable_bounded(Duration::from_millis(40)) {
-                Ok(_) => panic!("caller bound must beat the unbounded env opt-out"),
+                Ok(_) => panic!("caller bound must beat the 30 s default env budget"),
                 Err(error) => error,
             };
             drop(holder);
@@ -4951,6 +4959,31 @@ mod lock_deadline_tests {
             assert!(
                 elapsed < Duration::from_secs(1),
                 "reserve_billable_bounded took {elapsed:?}, not bounded by its 40 ms deadline"
+            );
+            assert_bounded_error(error, "0.04");
+        });
+    }
+
+    #[test]
+    fn billable_reservation_zero_env_setting_keeps_caller_hard_ceiling() {
+        with_budget(0.0, || {
+            assert_eq!(
+                bounded_ledger_lock_timeout(Duration::from_millis(40)),
+                Duration::from_millis(40)
+            );
+            let dir = tempfile::tempdir().unwrap();
+            let ledger = Ledger::new(&dir.path().join("ledger.jsonl"));
+            let holder = hold_from_another_open(&ledger.lock_path());
+            let started = Instant::now();
+            let error = match ledger.reserve_billable_bounded(Duration::from_millis(40)) {
+                Ok(_) => panic!("a zero env budget must not remove the caller's hard ceiling"),
+                Err(error) => error,
+            };
+            drop(holder);
+            let elapsed = started.elapsed();
+            assert!(
+                elapsed < Duration::from_secs(1),
+                "reserve_billable_bounded took {elapsed:?}, not bounded by its 40 ms ceiling"
             );
             assert_bounded_error(error, "0.04");
         });
@@ -5155,7 +5188,7 @@ mod lock_deadline_tests {
             assert_eq!(
                 reservation.lock_timeout,
                 Some(caller_bound),
-                "ZODER_LEDGER_LOCK_TIMEOUT_S=0 must not make later reservation operations unbounded"
+                "ZODER_LEDGER_LOCK_TIMEOUT_S=0 must preserve the caller's hard ceiling for later reservation operations"
             );
             drop(reservation);
         });
