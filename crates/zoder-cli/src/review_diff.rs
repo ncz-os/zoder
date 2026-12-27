@@ -1098,7 +1098,8 @@ fn parse_hunk_header(header: &str) -> (usize, usize, usize, usize) {
 // ---------------------------------------------------------------------------
 
 /// The result of preparing a diff for review: what survived exclusion, the
-/// exclusion report, the reviewer chunks, and the cross-chunk diff map.
+/// exclusion report, the reviewer chunks, the cross-chunk diff map, and the
+/// effective caps applied.
 #[derive(Debug, Clone)]
 pub struct PreparedDiff {
     pub filtered: String,
@@ -1110,6 +1111,13 @@ pub struct PreparedDiff {
     /// section, leaving nothing to review. Callers MUST fail closed (non-approve
     /// and a nonzero exit) rather than send an empty chunk to a reviewer.
     pub emptied_by_exclusion: bool,
+    /// Effective caps: max_diff_bytes, max_hunk_bytes, max_chunks.
+    #[allow(dead_code)]
+    pub max_diff_bytes: usize,
+    #[allow(dead_code)]
+    pub max_hunk_bytes: usize,
+    #[allow(dead_code)]
+    pub max_chunks: usize,
 }
 
 /// Full prep pipeline shared by `zoder review` and the dry-run mode.
@@ -1198,6 +1206,9 @@ pub fn prepare_review_diff_with_chunks(
         diff_map,
         chunks,
         emptied_by_exclusion,
+        max_diff_bytes,
+        max_hunk_bytes,
+        max_chunks,
     })
 }
 
@@ -1216,6 +1227,46 @@ mod tests {
             "diff --git a/{path} b/{path}\nnew file mode 100644\nindex 0000000..2222222\n--- /dev/null\n+++ b/{path}\n@@ -0,0 +1,{} @@\n{body}",
             body.lines().count()
         )
+    }
+
+    #[test]
+    fn prepared_diff_exposes_effective_caps() {
+        let d = diff_file("src/real.c", "@@ -1 +1 @@\n-old\n+new\n");
+        let prepared =
+            prepare_review_diff_with_chunks(&[], &d, &[], &[], 50_000, 5_000, 12, true).unwrap();
+        assert_eq!(prepared.max_diff_bytes, 50_000);
+        assert_eq!(prepared.max_hunk_bytes, 5_000);
+        assert_eq!(prepared.max_chunks, 12);
+        assert!(!prepared.emptied_by_exclusion);
+        assert!(prepared.excluded.is_empty());
+    }
+
+    #[test]
+    fn prepared_diff_with_exclusion_report_and_caps() {
+        let d = format!(
+            "{}{}",
+            new_file("assets/big.tsv", "+a\n+b\n"),
+            diff_file("src/real.c", "@@ -1 +1 @@\n-old\n+new\n")
+        );
+        let prepared = prepare_review_diff_with_chunks(
+            &["*.tsv".to_string()],
+            &d,
+            &[],
+            &[],
+            50_000,
+            5_000,
+            8,
+            true,
+        )
+        .unwrap();
+        assert_eq!(prepared.excluded.files.len(), 1);
+        assert!(!prepared.excluded.is_empty());
+        assert_eq!(prepared.max_diff_bytes, 50_000);
+        assert_eq!(prepared.max_hunk_bytes, 5_000);
+        assert_eq!(prepared.max_chunks, 8);
+        assert!(!prepared.emptied_by_exclusion);
+        assert!(!prepared.filtered.contains("big.tsv"));
+        assert!(prepared.filtered.contains("src/real.c"));
     }
 
     #[test]
