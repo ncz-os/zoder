@@ -6,6 +6,8 @@
 //!    `[review].exclude` config list, and a repo-root `.zoderignore` file all
 //!    drop matching paths from the diff *and* from the size check, while
 //!    reporting how many files/bytes were dropped and which pattern matched.
+//!    A pattern with no `/` matches at any depth; a leading `/` anchors it to
+//!    the repository root (see [`glob_match`]).
 //! 2. **Chunk-aware context.** When a diff is split across several reviewer
 //!    requests, [`build_diff_map`] emits a compact, deterministic map of every
 //!    file's +/- counts and its added/removed definitions (plus rename pairs).
@@ -52,6 +54,18 @@ pub fn resolve_limit(flag: Option<usize>, config: Option<usize>, default: usize)
 /// Resolve a size cap with full per-route precedence:
 /// CLI flag > `[review.route_defaults.<model>].*` > `[review].*` > default.
 ///
+/// Precedence matrix:
+///
+/// | Flag | Route | Config | Result |
+/// | :--- | :--- | :--- | :--- |
+/// | Some(F) | - | - | F |
+/// | Some(F) | Some(R) | - | F |
+/// | Some(F) | Some(R) | Some(C) | F |
+/// | None | Some(R) | - | R |
+/// | None | Some(R) | Some(C) | R |
+/// | None | None | Some(C) | C |
+/// | None | None | None | default |
+///
 /// `route` is the reviewer-specific value (already looked up for the resolved
 /// reviewer model), so a caller only has to pass the three `Option`s it holds.
 pub fn resolve_limit_for_route(
@@ -69,6 +83,9 @@ pub fn resolve_limit_for_route(
 /// `[review.route_defaults.nemotron-3-ultra-550b-a55b]` entry matches the
 /// served id `nvidia/nemotron-3-ultra-550b-a55b` without the operator having to
 /// spell the provider prefix. The exact key always wins over a basename match.
+///
+/// This lookup provides the `Route` component in the precedence matrix
+/// used by `resolve_limit_for_route`.
 pub fn route_default_for<'a>(
     route_defaults: &'a BTreeMap<String, RouteReviewDefaults>,
     model: &str,
@@ -103,6 +120,18 @@ pub struct ReviewCaps {
 /// Resolve the sizing for `model` with precedence
 /// CLI flag > `[review.route_defaults.<model>]` > `[review]` > built-in
 /// default (9000 / 120000; chunks derived from the two caps).
+///
+/// Precedence matrix:
+///
+/// | Flag | Route | Config | Result |
+/// | :------ | :--- | :--- | :--- |
+/// | Some(F) | - | - | F |
+/// | Some(F) | Some(R) | - | F |
+/// | Some(F) | Some(R) | Some(C) | F |
+/// | None | Some(R) | - | R |
+/// | None | Some(R) | Some(C) | R |
+/// | None | None | Some(C) | C |
+/// | None | None | None | default |
 pub fn resolve_review_caps(
     flag_hunk: Option<usize>,
     flag_diff: Option<usize>,
@@ -157,7 +186,15 @@ pub fn derived_max_chunks(max_diff_bytes: usize, max_hunk_bytes: usize) -> usize
 /// * `**` matches any number of whole segments.
 /// * A pattern with no `/` matches the path's basename at any depth
 ///   (`*.min.js` excludes `dist/app.min.js`).
-/// * A trailing `/` is treated as "this directory and everything beneath".
+/// * A leading `/` anchors the pattern to the repository root, so
+///   `/docs/*.md` matches `docs/index.md` but never `src/docs/index.md`.
+///   Without the leading `/` the same pattern matches at any depth.
+/// * A trailing `/` means "this directory and everything beneath"
+///   (`generated/` excludes `generated/a/b.json`).
+/// * A pattern containing another `/` starts at the first path segment:
+///   `generated/` matches `generated/a/b.json` but not
+///   `src/generated/a/b.json`, and `src/*.rs` matches `src/lib.rs` but not
+///   `nested/src/lib.rs`.
 pub fn glob_match(pattern: &str, path: &str) -> bool {
     let mut pat = pattern.trim().to_string();
     if pat.is_empty() {
@@ -257,22 +294,21 @@ fn sections(diff: &str) -> Vec<&str> {
     out
 }
 
-/// Repo-relative paths of every file the diff touches, in diff order.
-///
-/// Used by the confirmation layer's grounding check: a finding's quoted
-/// code must occur in the code under review, and the code under review is
-/// the changed files at their post-image.
+/// Repo-relative paths of every file the diff touches, deduplicated and
+/// sorted lexicographically so downstream display is stable regardless of
+/// section order in the diff. Rename pairs (a pre-image `---` header with a
+/// different post-image `+++` header) map to the post-image path.
 pub fn touched_paths(diff: &str) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
+    let mut out: BTreeSet<String> = BTreeSet::new();
     for section in sections(diff) {
-        let Some(path) = section_path(section) else {
-            continue;
-        };
-        if !out.iter().any(|p| p == &path) {
-            out.push(path);
+        // Prefer the post-image path (`+++`), including when a rename changes
+        // the file path. Fall back to the pre-image only when the post-image is
+        // absent (`/dev/null` in a deletion).
+        if let Some(path) = section_path(section) {
+            out.insert(path);
         }
     }
-    out
+    out.into_iter().collect()
 }
 
 /// Repo-relative path for one diff section, taken from the `+++`/`---` header
@@ -437,9 +473,14 @@ impl ExclusionReport {
     }
 }
 
-/// Remove every diff section whose path matches one of `patterns`. Returns the
+/// Drop every diff section whose path matches one of `patterns`. Returns the
 /// filtered diff (byte-for-byte identical to the input minus the dropped
 /// sections) and a report naming the matched pattern for each dropped file.
+///
+/// Pattern semantics come from [`glob_match`]: a pattern with no `/` matches at
+/// any depth, a leading `/` anchors to the repository root, and a trailing `/`
+/// selects a directory and everything beneath it. Unanchored patterns that
+/// contain another `/` start at the first path segment.
 pub fn filter_diff(diff: &str, patterns: &[String]) -> (String, ExclusionReport) {
     let mut report = ExclusionReport::default();
     if patterns.is_empty() {
@@ -1083,7 +1124,8 @@ fn parse_hunk_header(header: &str) -> (usize, usize, usize, usize) {
 // ---------------------------------------------------------------------------
 
 /// The result of preparing a diff for review: what survived exclusion, the
-/// exclusion report, the reviewer chunks, and the cross-chunk diff map.
+/// exclusion report, the reviewer chunks, the cross-chunk diff map, and the
+/// effective caps applied.
 #[derive(Debug, Clone)]
 pub struct PreparedDiff {
     pub filtered: String,
@@ -1091,6 +1133,13 @@ pub struct PreparedDiff {
     /// `None` when the diff fits in a single chunk (no cross-chunk blindness).
     pub diff_map: Option<String>,
     pub chunks: Vec<String>,
+    /// Effective caps: max_diff_bytes, max_hunk_bytes, max_chunks.
+    #[allow(dead_code)]
+    pub max_diff_bytes: usize,
+    #[allow(dead_code)]
+    pub max_hunk_bytes: usize,
+    #[allow(dead_code)]
+    pub max_chunks: usize,
 }
 
 /// Full prep pipeline shared by `zoder review` and the dry-run mode.
@@ -1175,6 +1224,9 @@ pub fn prepare_review_diff_with_chunks(
         excluded,
         diff_map,
         chunks,
+        max_diff_bytes,
+        max_hunk_bytes,
+        max_chunks,
     })
 }
 
@@ -1193,6 +1245,44 @@ mod tests {
             "diff --git a/{path} b/{path}\nnew file mode 100644\nindex 0000000..2222222\n--- /dev/null\n+++ b/{path}\n@@ -0,0 +1,{} @@\n{body}",
             body.lines().count()
         )
+    }
+
+    #[test]
+    fn prepared_diff_exposes_effective_caps() {
+        let d = diff_file("src/real.c", "@@ -1 +1 @@\n-old\n+new\n");
+        let prepared =
+            prepare_review_diff_with_chunks(&[], &d, &[], &[], 50_000, 5_000, 12, true).unwrap();
+        assert_eq!(prepared.max_diff_bytes, 50_000);
+        assert_eq!(prepared.max_hunk_bytes, 5_000);
+        assert_eq!(prepared.max_chunks, 12);
+        assert!(prepared.excluded.is_empty());
+    }
+
+    #[test]
+    fn prepared_diff_with_exclusion_report_and_caps() {
+        let d = format!(
+            "{}{}",
+            new_file("assets/big.tsv", "+a\n+b\n"),
+            diff_file("src/real.c", "@@ -1 +1 @@\n-old\n+new\n")
+        );
+        let prepared = prepare_review_diff_with_chunks(
+            &["*.tsv".to_string()],
+            &d,
+            &[],
+            &[],
+            50_000,
+            5_000,
+            8,
+            true,
+        )
+        .unwrap();
+        assert_eq!(prepared.excluded.files.len(), 1);
+        assert!(!prepared.excluded.is_empty());
+        assert_eq!(prepared.max_diff_bytes, 50_000);
+        assert_eq!(prepared.max_hunk_bytes, 5_000);
+        assert_eq!(prepared.max_chunks, 8);
+        assert!(!prepared.filtered.contains("big.tsv"));
+        assert!(prepared.filtered.contains("src/real.c"));
     }
 
     #[test]
@@ -1241,6 +1331,65 @@ mod tests {
         assert!(glob_match("src/*.rs", "src/lib.rs"));
         assert!(!glob_match("src/*.rs", "src/nested/lib.rs"));
         assert!(glob_match("generated/", "generated/a/b.json"));
+    }
+
+    /// A leading `/` pins the pattern to the repository root instead of
+    /// letting it match the basename (or a trailing segment) at any depth.
+    #[test]
+    fn glob_leading_slash_anchors_to_the_repo_root() {
+        assert!(glob_match("/src/*.rs", "src/lib.rs"));
+        assert!(!glob_match("/src/*.rs", "nested/src/lib.rs"));
+        assert!(glob_match("/src/*.rs", "/src/lib.rs"));
+        assert!(glob_match("/docs/*.md", "docs/index.md"));
+        assert!(!glob_match("/docs/*.md", "src/docs/index.md"));
+        assert!(glob_match("/generated/", "generated/a/b.json"));
+        assert!(!glob_match("/generated/", "src/generated/a/b.json"));
+        // An unanchored pattern containing `/` still starts at the first path
+        // segment; the leading `/` makes that rooted match explicit.
+        assert!(!glob_match("src/*.rs", "nested/src/lib.rs"));
+        assert!(glob_match("src/*.rs", "src/lib.rs"));
+    }
+
+    /// A trailing `/` selects that directory and everything beneath it.
+    #[test]
+    fn glob_trailing_slash_selects_a_directory_and_everything_beneath() {
+        assert!(glob_match("generated/", "generated/a/b.json"));
+        assert!(glob_match("generated/", "generated/x.json"));
+        assert!(!glob_match("generated/", "generator/x.json"));
+        // Explicitly anchored directory form: root `build/` only.
+        assert!(glob_match("/build/", "build/out/app.js"));
+        assert!(!glob_match("/build/", "src/build/out/app.js"));
+    }
+
+    #[test]
+    fn filter_diff_honors_anchored_unanchored_and_directory_patterns() {
+        let d = format!(
+            "{}{}{}{}",
+            new_file("docs/index.md", "+root doc\n"),
+            new_file("src/docs/nested.md", "+nested doc\n"),
+            new_file("src/generated/x.json", "+x\n"),
+            diff_file("src/real.c", "@@ -1 +1 @@\n-old\n+new\n")
+        );
+
+        let (out, rep) = filter_diff(&d, &["/docs/*.md".to_string()]);
+        assert!(!out.contains("docs/index.md"));
+        assert!(
+            out.contains("src/docs/nested.md"),
+            "an anchored pattern must not reach a nested segment: {out}"
+        );
+        assert_eq!(rep.files.len(), 1);
+        assert_eq!(rep.files[0].pattern, "/docs/*.md");
+
+        let (out, rep) = filter_diff(&d, &["*.md".to_string()]);
+        assert!(!out.contains("docs/index.md"));
+        assert!(!out.contains("src/docs/nested.md"));
+        assert_eq!(rep.files.len(), 2);
+
+        let (out, rep) = filter_diff(&d, &["src/generated/".to_string()]);
+        assert!(!out.contains("src/generated/x.json"));
+        assert!(out.contains("src/real.c"));
+        assert_eq!(rep.files.len(), 1);
+        assert_eq!(rep.files[0].pattern, "src/generated/");
     }
 
     #[test]
@@ -1302,6 +1451,31 @@ mod tests {
             "{map}"
         );
         assert!(map.contains("new_name"), "{map}");
+    }
+
+    #[test]
+    fn touched_paths_are_sorted_deduplicated_and_map_renames() {
+        let diff = format!(
+            "{}{}{}{}",
+            diff_file(
+                "src/beta.rs",
+                "@@ -1,2 +1,2 @@\n-old\n+use std::collections::BTreeSet;\n",
+            ),
+            diff_file(
+                "src/beta.rs",
+                "@@ -10,2 +10,2 @@\n-old1\n+new1\n-old2\n+new2\n",
+            ),
+            diff_file(
+                "src/alpha.rs",
+                "@@ -1 +1 @@\n-old\n+new\n",
+            ),
+            "diff --git a/src/old_name.rs b/src/new_name.rs\nsimilarity index 90%\nrename from src/old_name.rs\nrename to src/new_name.rs\n--- a/src/old_name.rs\n+++ b/src/new_name.rs\n@@ -1 +1 @@\n-x\n+y\n"
+        );
+        let paths = touched_paths(&diff);
+        assert_eq!(
+            paths,
+            vec!["src/alpha.rs", "src/beta.rs", "src/new_name.rs"]
+        );
     }
 
     #[test]
@@ -1761,9 +1935,16 @@ mod tests {
     #[test]
     fn resolve_limit_prefers_flag_then_route_then_config_then_default() {
         use super::{resolve_limit_for_route, DEFAULT_MAX_HUNK_BYTES};
+        // Row 1, 2, 3: Flag wins
         assert_eq!(resolve_limit_for_route(Some(1), Some(2), Some(3), 9), 1);
+        assert_eq!(resolve_limit_for_route(Some(1), None, Some(3), 9), 1);
+        assert_eq!(resolve_limit_for_route(Some(1), None, None, 9), 1);
+        // Row 4, 5: Route wins
         assert_eq!(resolve_limit_for_route(None, Some(2), Some(3), 9), 2);
+        assert_eq!(resolve_limit_for_route(None, Some(2), None, 9), 2);
+        // Row 6: Config wins
         assert_eq!(resolve_limit_for_route(None, None, Some(3), 9), 3);
+        // Row 7: Default wins
         assert_eq!(
             resolve_limit_for_route(None, None, None, DEFAULT_MAX_HUNK_BYTES),
             9_000
@@ -1835,5 +2016,54 @@ mod tests {
         assert!(c9.iter().all(|c| c.len() <= 9_000));
         assert!(c24.iter().all(|c| c.len() <= 24_000));
         assert!(c64.iter().all(|c| c.len() <= 64_000));
+    }
+
+    #[test]
+    fn generated_extreme_hunk_sizes_preserve_byte_bounds() {
+        for cap in [4_096, 9_000] {
+            let body: String = (0..500)
+                .map(|i| format!("+{}\n", "x".repeat(3_000 + i % 500)))
+                .collect();
+            let diff = new_file("src/generated.rs", &body);
+
+            let chunks = review_diff_chunks(&diff, cap, true, 1_000).unwrap();
+            assert!(!chunks.is_empty(), "cap {cap} produced no chunks");
+            assert!(
+                chunks.iter().all(|chunk| chunk.len() <= cap),
+                "cap {cap} exceeded: {}",
+                chunks.iter().map(|chunk| chunk.len()).max().unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn generated_many_tiny_hunks_preserve_byte_bounds_and_headers() {
+        for cap in [224, 512, 2_048, 9_000] {
+            let header = "diff --git a/src/tiny.rs b/src/tiny.rs\nindex 1111111..2222222 100644\n--- a/src/tiny.rs\n+++ b/src/tiny.rs\n".to_string();
+            let diff = format!(
+                "{}{}",
+                header,
+                (0..400)
+                    .map(|i| format!("@@ -{0},1 +{0},1 @@\n-old {i}\n+new {i}\n", i + 1))
+                    .collect::<String>()
+            );
+
+            let chunks = review_diff_chunks(&diff, cap, true, 1_000).unwrap();
+            assert!(!chunks.is_empty(), "cap {cap} produced no chunks");
+            assert!(
+                chunks.iter().all(|chunk| chunk.len() <= cap),
+                "cap {cap} exceeded: {}",
+                chunks.iter().map(|chunk| chunk.len()).max().unwrap()
+            );
+            assert!(
+                chunks.iter().all(|chunk| chunk.starts_with(&header)),
+                "cap {cap} produced a chunk without its file header"
+            );
+            let hunks = chunks
+                .iter()
+                .map(|chunk| chunk.matches("\n@@ ").count())
+                .sum::<usize>();
+            assert_eq!(hunks, 400, "cap {cap} lost hunks");
+        }
     }
 }

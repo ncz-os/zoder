@@ -24,6 +24,24 @@
 //!
 //! Aliases translate only an EXPLICIT id an operator typed (exact match, exact
 //! ids win over aliases) — they never feed the ranking or the fallback chain.
+//!
+//! # Merge rules
+//!
+//!   1. The shipped catalog (`Corpus::load_without_overlay`) is the baseline.
+//!   2. `Corpus::load` merges the optional alias overlay through
+//!      `Corpus::apply_alias_overlay`.
+//!   3. For an id already present in the catalog, every existing catalog field
+//!      wins: routing flags, free/paid state, scores, Elo, economics, source,
+//!      and gated reason. The overlay only appends aliases to that row.
+//!   4. For an overlay id absent from the catalog, zoder appends a
+//!      metadata-only row with routing/free/paid state disabled, no invented
+//!      pricing or Elo, and `source = "overlay"`.
+//!   5. An exact overlay alias is folded onto its target row and removed from
+//!      every other row. A target that names no live row is skipped.
+//!   6. `routable()` and `free_chat()` remain catalog-driven: overlay-added
+//!      rows are known for explicit lookup but never become routing candidates.
+//!   7. `Corpus::load_metadata` reads only catalog provenance scalars and is
+//!      independent of the alias overlay.
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -222,6 +240,73 @@ pub struct ModelEntry {
 }
 
 #[cfg(test)]
+mod alias_env_guard {
+    //! One lock for every test that reads or sets `$ZODER_MODEL_ALIASES`.
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NONCE: AtomicU64 = AtomicU64::new(0);
+
+    /// Process-wide mutex around `$ZODER_MODEL_ALIASES`, which `Corpus::load`
+    /// reads. EVERY test in this binary that mutates that variable — or that
+    /// calls `Corpus::load`/`Corpus::load_with_cap` and then asserts model
+    /// counts, alias resolution, or `OverlayReport` contents — must hold it
+    /// for its whole body, otherwise a developer's real
+    /// `~/.zoder/model-aliases.json` (or a sibling test's overlay) can change
+    /// what `load` returns. Same contract as `zoder-cli`'s
+    /// `test_env::ENV_LOCK` for `ZODER_HOME`.
+    static OVERLAY_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// RAII override of `$ZODER_MODEL_ALIASES`. Holds [`OVERLAY_ENV_LOCK`] for
+    /// its lifetime and restores the previous value on drop, so the env is only
+    /// redirected for the duration of one test.
+    pub(super) struct AliasEnvGuard {
+        _lock: std::sync::MutexGuard<'static, ()>,
+        prev: Option<std::ffi::OsString>,
+    }
+
+    impl AliasEnvGuard {
+        /// Point the overlay lookup at `path`.
+        pub(super) fn new(path: &Path) -> Self {
+            let lock = OVERLAY_ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+            let prev = std::env::var_os(MODEL_ALIASES_ENV);
+            std::env::set_var(MODEL_ALIASES_ENV, path);
+            Self { _lock: lock, prev }
+        }
+
+        /// Pin the overlay to a path that does not exist — the "no overlay
+        /// deployed" state, made explicit so a test asserting on the corpus
+        /// shape can never pick up the machine's real overlay.
+        pub(super) fn none() -> Self {
+            let mut missing = std::env::temp_dir();
+            missing.push(format!(
+                "zoder-absent-overlay-{}-{}",
+                std::process::id(),
+                NONCE.fetch_add(1, Ordering::Relaxed)
+            ));
+            Self::new(&missing)
+        }
+
+        /// Re-point an existing guard at `path` WITHOUT releasing the lock.
+        /// Tests that load several overlay fixtures hold one guard for their
+        /// whole body and move the env var between fixtures instead of
+        /// re-acquiring it (which would also drop the protection in between).
+        pub(super) fn retarget(&mut self, path: &Path) {
+            std::env::set_var(MODEL_ALIASES_ENV, path);
+        }
+    }
+
+    impl Drop for AliasEnvGuard {
+        fn drop(&mut self) {
+            match &self.prev {
+                Some(v) => std::env::set_var(MODEL_ALIASES_ENV, v),
+                None => std::env::remove_var(MODEL_ALIASES_ENV),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 mod ingest_free_chat_tests {
     use super::*;
 
@@ -388,6 +473,138 @@ mod ingest_free_chat_tests {
         let served = corpus.get("model-x").unwrap();
         assert_eq!(served.w_swe, Some(0.8));
         assert_eq!(served.agentic_score, Some(0.6));
+    }
+}
+
+#[cfg(test)]
+mod overlay_merge_tests {
+    use super::alias_env_guard::AliasEnvGuard;
+    use super::*;
+
+    const OVERLAY: &str = r#"{
+        "models": [
+            {
+                "id": "vendor/benched",
+                "provider": "vendor-cloud",
+                "aliases": ["vendor:benched"]
+            },
+            {
+                "id": "vendor/new",
+                "provider": "vendor-cloud",
+                "aliases": ["vendor:new"]
+            }
+        ],
+        "aliases": {
+            "vendor:benched": "vendor/benched",
+            "vendor:new": "vendor/new"
+        }
+    }"#;
+
+    const CATALOG: &str = r#"{
+        "source": "test-catalog",
+        "generated": "2026-12-20",
+        "arena_date": "2026-11-01",
+        "generated_at": "2026-12-20T05:00:00Z",
+        "models": [
+            {
+                "id": "vendor/benched",
+                "free": true,
+                "route_candidate": true,
+                "kind": "chat",
+                "agentic_score": 0.81,
+                "w_swe": 0.75
+            }
+        ]
+    }"#;
+
+    fn write(dir: &Path, name: &str, body: &str) -> PathBuf {
+        let path = dir.join(name);
+        std::fs::write(&path, body).unwrap();
+        path
+    }
+
+    #[test]
+    fn overlay_cannot_replace_an_existing_catalog_row() {
+        let _env = AliasEnvGuard::none();
+        let dir = tempfile::tempdir().unwrap();
+        let catalog = write(dir.path(), "catalog.json", CATALOG);
+        let overlay = write(dir.path(), "overlay.json", OVERLAY);
+
+        let baseline = Corpus::load_without_overlay(&catalog).unwrap();
+        assert!(baseline.get("vendor/new").is_none());
+
+        let mut corpus = Corpus::load(&catalog).unwrap();
+        let report = corpus.apply_alias_overlay_from(&overlay);
+
+        assert_eq!(report.added, vec!["vendor/new".to_string()]);
+        assert_eq!(report.aliased, vec!["vendor/benched".to_string()]);
+
+        let pinned = corpus.get("vendor/benched").unwrap();
+        assert_eq!(pinned.agentic_score, Some(0.81));
+        assert_eq!(pinned.w_swe, Some(0.75));
+        assert!(pinned.free && pinned.route_candidate && pinned.routable());
+        assert!(!pinned.is_overlay());
+        assert_eq!(pinned.aliases, vec!["vendor:benched".to_string()]);
+        assert_eq!(corpus.resolve_alias("vendor:benched"), "vendor/benched");
+        assert!(corpus.free_chat().any(|m| m.id == "vendor/benched"));
+    }
+
+    #[test]
+    fn overlay_unknown_row_is_metadata_only_and_not_in_free_chat() {
+        let _env = AliasEnvGuard::none();
+        let dir = tempfile::tempdir().unwrap();
+        let catalog = write(dir.path(), "catalog.json", CATALOG);
+        let overlay = write(dir.path(), "overlay.json", OVERLAY);
+
+        let mut corpus = Corpus::load(&catalog).unwrap();
+        let report = corpus.apply_alias_overlay_from(&overlay);
+
+        assert!(report.added.contains(&"vendor/new".to_string()));
+        let added = corpus.get("vendor/new").expect("overlay id is known");
+        assert!(added.is_overlay());
+        assert!(!added.route_candidate && !added.routable());
+        assert!(!added.free && !added.paid);
+        assert_eq!(added.agentic_score, None);
+        assert!(!corpus.free_chat().any(|m| m.id == "vendor/new"));
+    }
+
+    #[test]
+    fn load_without_overlay_bypasses_the_deployed_overlay() {
+        let dir = tempfile::tempdir().unwrap();
+        let catalog = write(dir.path(), "catalog.json", CATALOG);
+        let overlay = write(dir.path(), "overlay.json", OVERLAY);
+        let _env = AliasEnvGuard::new(&overlay);
+
+        let without = Corpus::load_without_overlay(&catalog).unwrap();
+        assert_eq!(without.models.len(), 1);
+        assert!(without.get("vendor/new").is_none());
+        assert!(without.aliases.is_empty());
+
+        let with = Corpus::load(&catalog).unwrap();
+        assert_eq!(with.models.len(), 2);
+        assert!(with.get("vendor/new").is_some());
+        assert_eq!(with.resolve_alias("vendor:benched"), "vendor/benched");
+    }
+
+    #[test]
+    fn load_metadata_preserves_fresh_catalog_provenance() {
+        let _env = AliasEnvGuard::none();
+        let dir = tempfile::tempdir().unwrap();
+        let catalog = write(dir.path(), "catalog.json", CATALOG);
+        let overlay = write(dir.path(), "overlay.json", OVERLAY);
+
+        let meta = Corpus::load_metadata(&catalog).expect("catalog metadata");
+        assert_eq!(meta.source, "test-catalog");
+        assert_eq!(meta.generated, "2026-12-20");
+        assert_eq!(meta.generated_at.as_deref(), Some("2026-12-20T05:00:00Z"));
+        assert_eq!(
+            meta.data_date(),
+            Some(chrono::NaiveDate::from_ymd_opt(2026, 12, 20).unwrap())
+        );
+
+        let mut corpus = Corpus::load_without_overlay(&catalog).unwrap();
+        corpus.apply_alias_overlay_from(&overlay);
+        assert_eq!(Corpus::load_metadata(&catalog).unwrap(), meta);
     }
 }
 
@@ -1992,66 +2209,9 @@ mod capability_tests {
 
 #[cfg(test)]
 mod corpus_io_tests {
+    use super::alias_env_guard::AliasEnvGuard;
     use super::*;
     use std::io::Write;
-
-    /// Process-wide mutex around `$ZODER_MODEL_ALIASES`, which `Corpus::load`
-    /// reads. EVERY test in this binary that mutates that variable — or that
-    /// calls `Corpus::load`/`Corpus::load_with_cap` and then asserts model
-    /// counts, alias resolution, or `OverlayReport` contents — must hold it
-    /// for its whole body, otherwise a developer's real
-    /// `~/.zoder/model-aliases.json` (or a sibling test's overlay) can change
-    /// what `load` returns. Same contract as `zoder-cli`'s
-    /// `test_env::ENV_LOCK` for `ZODER_HOME`.
-    static OVERLAY_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    /// RAII override of `$ZODER_MODEL_ALIASES`. Holds [`OVERLAY_ENV_LOCK`] for
-    /// its lifetime and restores the previous value on drop, so the env is only
-    /// redirected for the duration of one test.
-    struct AliasEnvGuard {
-        _lock: std::sync::MutexGuard<'static, ()>,
-        prev: Option<std::ffi::OsString>,
-    }
-
-    impl AliasEnvGuard {
-        /// Point the overlay lookup at `path`.
-        fn new(path: &Path) -> Self {
-            let lock = OVERLAY_ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-            let prev = std::env::var_os(MODEL_ALIASES_ENV);
-            std::env::set_var(MODEL_ALIASES_ENV, path);
-            Self { _lock: lock, prev }
-        }
-
-        /// Pin the overlay to a path that does not exist — the "no overlay
-        /// deployed" state, made explicit so a test asserting on the corpus
-        /// shape can never pick up the machine's real overlay.
-        fn none() -> Self {
-            let mut missing = std::env::temp_dir();
-            missing.push(format!(
-                "zoder-absent-overlay-{}-{}",
-                std::process::id(),
-                SAVE_NONCE.fetch_add(1, Ordering::Relaxed)
-            ));
-            Self::new(&missing)
-        }
-
-        /// Re-point an existing guard at `path` WITHOUT releasing the lock.
-        /// Tests that load several overlay fixtures hold one guard for their
-        /// whole body and move the env var between fixtures instead of
-        /// re-acquiring it (which would also drop the protection in between).
-        fn retarget(&mut self, path: &Path) {
-            std::env::set_var(MODEL_ALIASES_ENV, path);
-        }
-    }
-
-    impl Drop for AliasEnvGuard {
-        fn drop(&mut self) {
-            match &self.prev {
-                Some(v) => std::env::set_var(MODEL_ALIASES_ENV, v),
-                None => std::env::remove_var(MODEL_ALIASES_ENV),
-            }
-        }
-    }
 
     fn tmpdir() -> std::path::PathBuf {
         let mut d = std::env::temp_dir();

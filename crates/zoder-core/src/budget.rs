@@ -112,29 +112,102 @@ pub struct BudgetDecline {
     /// Which cap tripped. `None` when the decline was not a cap trip at all
     /// (an unpriceable model, an unreadable ledger).
     pub tripped: Option<TrippedCap>,
-    /// The configured cap that was exceeded, in USD.
+    /// The configured per-call cap that was exceeded, in USD.
     pub limit_usd: Option<f64>,
     /// The window-to-date BILLED spend that was already on the books when the
     /// cap tripped, in USD. `None` when no window spend was read (a per-call
     /// trip never reads the ledger).
     pub spent_usd: Option<f64>,
+    /// The tripped cap KINDS, ordered per-call, daily, weekly, monthly.
+    ///
+    /// Exactly one entry per tripped cap (a kind that did not trip is absent),
+    /// identical across every evaluation API for the same input, and the single
+    /// source [`BudgetDecline::message`] builds verdict prose from — so wording
+    /// cannot drift between APIs.
+    pub tripped_caps: Vec<TrippedCap>,
 }
 
 impl BudgetDecline {
+    /// Build ONE verdict message from a tripped cap-kind set. Every budget
+    /// evaluation API routes through this builder, so callers that switch APIs
+    /// see byte-identical wording.
+    fn message_for(
+        tripped_caps: &[TrippedCap],
+        estimate_usd: f64,
+        spend: WindowSpend,
+        caps: (Option<f64>, Option<f64>, Option<f64>, Option<f64>),
+    ) -> String {
+        let (per_call_cap, daily_cap, weekly_cap, monthly_cap) = caps;
+        let mut reasons = Vec::new();
+        for cap in tripped_caps {
+            match cap {
+                TrippedCap::PerCall => {
+                    if let Some(cap_usd) = per_call_cap {
+                        reasons.push(format!(
+                            "estimated call cost ${estimate_usd:.4} exceeds the per-call cap ${cap_usd:.2}"
+                        ));
+                    }
+                }
+                TrippedCap::Daily => {
+                    if let (Some(cap_usd), Some(already)) = (daily_cap, non_zero_spend(spend.day)) {
+                        let after = spend.day + estimate_usd;
+                        reasons.push(format!(
+                            "this call (~${estimate_usd:.4}) would push day-to-date spend to \
+                             ${after:.2}, over the daily cap ${cap_usd:.2} (already ${already:.2})",
+                        ));
+                    }
+                }
+                TrippedCap::Weekly => {
+                    if let (Some(cap_usd), Some(already)) = (weekly_cap, non_zero_spend(spend.week))
+                    {
+                        let after = spend.week + estimate_usd;
+                        reasons.push(format!(
+                            "this call (~${estimate_usd:.4}) would push week-to-date spend to \
+                             ${after:.2}, over the weekly cap ${cap_usd:.2} (already ${already:.2})",
+                        ));
+                    }
+                }
+                TrippedCap::Monthly => {
+                    if let (Some(cap_usd), Some(already)) = (monthly_cap, Some(spend.month)) {
+                        let after = spend.month + estimate_usd;
+                        reasons.push(format!(
+                            "this call (~${estimate_usd:.4}) would push month-to-date spend to \
+                             ${after:.2}, over the monthly cap ${cap_usd:.2} (already ${already:.2})",
+                        ));
+                    }
+                }
+            }
+        }
+        format!("BUDGET: {}", reasons.join("; "))
+    }
+
     /// `true` when the MONTHLY cap tripped — the host-wide condition that
     /// must write the cooldown marker.
     pub fn monthly_cap_tripped(&self) -> bool {
-        self.tripped == Some(TrippedCap::Monthly)
+        self.tripped_caps.contains(&TrippedCap::Monthly)
     }
 
     /// `true` when any SPEND-WINDOW cap (daily, weekly, monthly) tripped —
     /// the host-wide conditions that must write the cooldown marker. A
     /// per-call trip is a per-CALL condition and must NOT park the host.
     pub fn any_cap_tripped(&self) -> bool {
-        matches!(
-            self.tripped,
-            Some(TrippedCap::Daily | TrippedCap::Weekly | TrippedCap::Monthly)
-        )
+        self.tripped_caps.iter().any(|cap| {
+            matches!(
+                cap,
+                TrippedCap::Daily | TrippedCap::Weekly | TrippedCap::Monthly
+            )
+        })
+    }
+}
+
+/// Spend evidence for a day/week window: a non-zero billed total. The
+/// legacy month-only shape keeps day and week at zero (no ledger evidence),
+/// so those windows stay silent rather than inventing spend.
+fn non_zero_spend(window_usd: f64) -> Option<f64> {
+    if window_usd > 0.0 {
+        Some(window_usd)
+    } else {
+        None
     }
 }
 
@@ -175,14 +248,28 @@ impl Budget {
     /// month-to-date total. A non-positive estimate is always within budget
     /// (the free path is never gated by spend caps).
     ///
-    /// Kept for the two-argument call shape: day and week windows read as
+    /// On a spend-window cap trip (daily, weekly, monthly) this method records
+    /// the decline via `note_budget_decline`, so callers cannot forget the
+    /// cooldown write.
+    ///
+    /// Kept for the month-only call shape: day and week windows read as
     /// zero here (no ledger evidence), so only per-call and monthly caps
     /// can trip. Callers with all three window spends use
     /// [`Budget::evaluate_windows_decline`].
-    pub fn evaluate(&self, estimate_usd: f64, month_spent_usd: f64) -> BudgetVerdict {
+    pub fn evaluate(
+        &self,
+        ledger_path: &Path,
+        estimate_usd: f64,
+        month_spent_usd: f64,
+    ) -> BudgetVerdict {
         match self.evaluate_windows_decline(estimate_usd, WindowSpend::month_only(month_spent_usd))
         {
-            Ok(Some(decline)) => BudgetVerdict::Confirm(decline.message),
+            Ok(Some(decline)) => {
+                if decline.any_cap_tripped() {
+                    let _ = note_budget_decline(Some(ledger_path), Some(&decline), Utc::now());
+                }
+                BudgetVerdict::Confirm(decline.message)
+            }
             Ok(None) => BudgetVerdict::WithinBudget,
             // `evaluate_windows_decline` never fails on these inputs; a
             // decline is still the safe answer if it ever did.
@@ -227,7 +314,9 @@ impl Budget {
         if estimate_usd <= 0.0 {
             return Ok(None);
         }
-        let mut reasons = Vec::new();
+        // The tripped cap-kind set is the single source for BOTH the typed
+        // fields and the message, so wording cannot drift across APIs.
+        let mut tripped_caps = Vec::new();
         // `None` = no cap of this kind is configured; `Some` = it tripped.
         let mut per_call_tripped = false;
         let mut daily_tripped = false;
@@ -236,47 +325,32 @@ impl Budget {
         if let Some(cap) = self.max_cost_per_call_usd {
             if estimate_usd > cap {
                 per_call_tripped = true;
-                reasons.push(format!(
-                    "estimated call cost ${estimate_usd:.4} exceeds the per-call cap ${cap:.2}"
-                ));
+                tripped_caps.push(TrippedCap::PerCall);
             }
         }
         if let Some(cap) = self.daily_cap_usd {
-            let after = spend.day + estimate_usd;
-            if after > cap {
+            if spend.day + estimate_usd > cap {
                 daily_tripped = true;
-                reasons.push(format!(
-                    "this call (~${estimate_usd:.4}) would push day-to-date spend to \
-                     ${after:.2}, over the daily cap ${cap:.2} (already ${:.2})",
-                    spend.day
-                ));
+                tripped_caps.push(TrippedCap::Daily);
             }
         }
         if let Some(cap) = self.weekly_cap_usd {
-            let after = spend.week + estimate_usd;
-            if after > cap {
+            if spend.week + estimate_usd > cap {
                 weekly_tripped = true;
-                reasons.push(format!(
-                    "this call (~${estimate_usd:.4}) would push week-to-date spend to \
-                     ${after:.2}, over the weekly cap ${cap:.2} (already ${:.2})",
-                    spend.week
-                ));
+                tripped_caps.push(TrippedCap::Weekly);
             }
         }
         if let Some(cap) = self.monthly_cap_usd {
-            let after = spend.month + estimate_usd;
-            if after > cap {
+            if spend.month + estimate_usd > cap {
                 monthly_tripped = true;
-                reasons.push(format!(
-                    "this call (~${estimate_usd:.4}) would push month-to-date spend to \
-                     ${after:.2}, over the monthly cap ${cap:.2} (already ${:.2})",
-                    spend.month
-                ));
+                tripped_caps.push(TrippedCap::Monthly);
             }
         }
-        if reasons.is_empty() {
+        if tripped_caps.is_empty() {
             return Ok(None);
         }
+        // The canonical tripped cap: monthly beats weekly beats daily beats
+        // per-call (the widest window owns the longest back-off).
         let tripped = if monthly_tripped {
             Some(TrippedCap::Monthly)
         } else if weekly_tripped {
@@ -298,8 +372,19 @@ impl Budget {
             None => (None, None),
         };
         Ok(Some(BudgetDecline {
-            message: format!("BUDGET: {}", reasons.join("; ")),
+            message: BudgetDecline::message_for(
+                &tripped_caps,
+                estimate_usd,
+                spend,
+                (
+                    self.max_cost_per_call_usd,
+                    self.daily_cap_usd,
+                    self.weekly_cap_usd,
+                    self.monthly_cap_usd,
+                ),
+            ),
             tripped,
+            tripped_caps,
             limit_usd,
             spent_usd,
         }))
@@ -463,6 +548,7 @@ impl Budget {
                     message: msg,
                     // NOT a cap trip: the cost is unknown, not over a cap.
                     tripped: None,
+                    tripped_caps: Vec::new(),
                     limit_usd: None,
                     spent_usd: None,
                 }));
@@ -482,6 +568,7 @@ impl Budget {
                     // Parking the host on an unreadable ledger would be
                     // exactly the phantom back-off D8 step 12 must avoid.
                     tripped: None,
+                    tripped_caps: Vec::new(),
                     limit_usd: None,
                     spent_usd: None,
                 }));
@@ -751,7 +838,54 @@ mod tests {
     #[test]
     fn no_caps_is_always_within_budget() {
         let b = Budget::default();
-        assert_eq!(b.evaluate(9999.0, 9999.0), BudgetVerdict::WithinBudget);
+        let ledger = std::path::Path::new("ledger.jsonl");
+        assert_eq!(
+            b.evaluate(ledger, 9999.0, 9999.0),
+            BudgetVerdict::WithinBudget
+        );
+    }
+
+    /// `Budget::evaluate` wires the decline side-effect itself: a tripped
+    /// spend-window cap confirms, and `note_budget_decline` records it so
+    /// callers cannot forget the cooldown write.
+    #[test]
+    fn evaluate_records_monthly_cap_decline() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = dir.path().join("ledger.jsonl");
+        let b = Budget {
+            monthly_cap_usd: Some(10.0),
+            ..Default::default()
+        };
+        assert!(
+            matches!(b.evaluate(&ledger, 0.75, 9.50), BudgetVerdict::Confirm(_)),
+            "the monthly cap must trip"
+        );
+        let marker = crate::host_cooldown::read_cooldown(&ledger)
+            .expect("reading the marker must not fail")
+            .expect("a monthly cap trip through evaluate must leave a live marker");
+        assert_eq!(marker.reason, crate::host_cooldown::REASON_MONTHLY_CAP);
+        assert_eq!(marker.limit_usd, Some(10.0));
+        assert_eq!(marker.spent_usd, Some(9.50));
+    }
+
+    /// A non-window decline (per-call cap) still confirms and still reaches
+    /// `note_budget_decline`, which filters it out rather than parking the host.
+    #[test]
+    fn evaluate_per_call_decline_records_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = dir.path().join("ledger.jsonl");
+        let b = Budget {
+            max_cost_per_call_usd: Some(0.50),
+            ..Default::default()
+        };
+        assert!(
+            matches!(b.evaluate(&ledger, 0.75, 0.0), BudgetVerdict::Confirm(_)),
+            "the per-call cap must trip"
+        );
+        assert!(
+            !crate::host_cooldown::cooldown_active(&ledger),
+            "a per-call cap is a per-CALL condition: it must not park the host"
+        );
     }
 
     #[test]
@@ -761,8 +895,9 @@ mod tests {
             monthly_cap_usd: Some(0.01),
             ..Default::default()
         };
+        let ledger = std::path::Path::new("ledger.jsonl");
         // $0 estimate (free model) passes even with tiny caps already blown.
-        assert_eq!(b.evaluate(0.0, 100.0), BudgetVerdict::WithinBudget);
+        assert_eq!(b.evaluate(ledger, 0.0, 100.0), BudgetVerdict::WithinBudget);
     }
 
     #[test]
@@ -771,8 +906,9 @@ mod tests {
             max_cost_per_call_usd: Some(0.50),
             ..Default::default()
         };
-        assert_eq!(b.evaluate(0.40, 0.0), BudgetVerdict::WithinBudget);
-        match b.evaluate(0.75, 0.0) {
+        let ledger = std::path::Path::new("ledger.jsonl");
+        assert_eq!(b.evaluate(ledger, 0.40, 0.0), BudgetVerdict::WithinBudget);
+        match b.evaluate(ledger, 0.75, 0.0) {
             BudgetVerdict::Confirm(m) => assert!(m.contains("per-call cap")),
             _ => panic!("expected Confirm over per-call cap"),
         }
@@ -784,13 +920,131 @@ mod tests {
             monthly_cap_usd: Some(10.0),
             ..Default::default()
         };
+        let ledger = std::path::Path::new("ledger.jsonl");
         // 9.50 already spent + 0.40 = 9.90, under 10 -> ok.
-        assert_eq!(b.evaluate(0.40, 9.50), BudgetVerdict::WithinBudget);
+        assert_eq!(b.evaluate(ledger, 0.40, 9.50), BudgetVerdict::WithinBudget);
         // 9.50 + 0.75 = 10.25, over 10 -> confirm.
-        match b.evaluate(0.75, 9.50) {
+        match b.evaluate(ledger, 0.75, 9.50) {
             BudgetVerdict::Confirm(m) => assert!(m.contains("monthly cap")),
             _ => panic!("expected Confirm over monthly cap"),
         }
+    }
+
+    /// The documented byte-identical guarantee: for the same inputs, the
+    /// verdict-string API and the decline API must emit the exact same
+    /// message.
+    #[test]
+    fn verdict_and_decline_messages_are_byte_identical() {
+        let b = Budget {
+            max_cost_per_call_usd: Some(0.10),
+            daily_cap_usd: Some(1.0),
+            weekly_cap_usd: Some(2.0),
+            monthly_cap_usd: Some(3.0),
+            ..Default::default()
+        };
+        for (estimate, spend) in [
+            (0.50, WindowSpend::month_only(2.90)),
+            (0.50, WindowSpend::new(0.90, 1.90, 2.90)),
+            (0.15, WindowSpend::month_only(0.0)),
+            (0.50, WindowSpend::new(0.0, 0.0, 0.0)),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let verdict = b.evaluate(&dir.path().join("ledger.jsonl"), estimate, spend.month);
+            let decline = b
+                .evaluate_decline(estimate, spend.month)
+                .unwrap()
+                .expect("a cap must trip in each case");
+            assert_eq!(
+                verdict,
+                BudgetVerdict::Confirm(decline.message.clone()),
+                "the message must be byte-identical across APIs for {estimate:?} / {spend:?}"
+            );
+        }
+    }
+
+    /// Exact-message snapshot for a per-call trip, cross-checked against the
+    /// typed reason predicates.
+    #[test]
+    fn per_call_trip_message_snapshot() {
+        let b = Budget {
+            max_cost_per_call_usd: Some(0.50),
+            ..Default::default()
+        };
+        let decline = b.evaluate_decline(0.75, 0.0).unwrap().unwrap();
+        assert_eq!(
+            decline.message,
+            "BUDGET: estimated call cost $0.7500 exceeds the per-call cap $0.50"
+        );
+        assert_eq!(decline.tripped, Some(TrippedCap::PerCall));
+        assert_eq!(decline.tripped_caps, vec![TrippedCap::PerCall]);
+        assert!(!decline.monthly_cap_tripped());
+        assert!(!decline.any_cap_tripped());
+    }
+
+    /// Exact-message snapshot for a daily trip, cross-checked against the
+    /// typed reason predicates.
+    #[test]
+    fn daily_trip_message_snapshot() {
+        let b = Budget {
+            daily_cap_usd: Some(5.0),
+            ..Default::default()
+        };
+        let decline = b
+            .evaluate_windows_decline(0.50, WindowSpend::new(4.90, 0.0, 0.0))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            decline.message,
+            "BUDGET: this call (~$0.5000) would push day-to-date spend to \
+             $5.40, over the daily cap $5.00 (already $4.90)"
+        );
+        assert_eq!(decline.tripped, Some(TrippedCap::Daily));
+        assert_eq!(decline.tripped_caps, vec![TrippedCap::Daily]);
+        assert!(!decline.monthly_cap_tripped());
+        assert!(decline.any_cap_tripped());
+    }
+
+    /// Exact-message snapshot for a weekly trip, cross-checked against the
+    /// typed reason predicates.
+    #[test]
+    fn weekly_trip_message_snapshot() {
+        let b = Budget {
+            weekly_cap_usd: Some(20.0),
+            ..Default::default()
+        };
+        let decline = b
+            .evaluate_windows_decline(0.50, WindowSpend::new(0.0, 19.80, 0.0))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            decline.message,
+            "BUDGET: this call (~$0.5000) would push week-to-date spend to \
+             $20.30, over the weekly cap $20.00 (already $19.80)"
+        );
+        assert_eq!(decline.tripped, Some(TrippedCap::Weekly));
+        assert_eq!(decline.tripped_caps, vec![TrippedCap::Weekly]);
+        assert!(!decline.monthly_cap_tripped());
+        assert!(decline.any_cap_tripped());
+    }
+
+    /// Exact-message snapshot for a monthly trip via the two-argument API
+    /// (day/week absent), cross-checked against the typed reason predicates.
+    #[test]
+    fn monthly_trip_message_snapshot() {
+        let b = Budget {
+            monthly_cap_usd: Some(10.0),
+            ..Default::default()
+        };
+        let decline = b.evaluate_decline(0.75, 9.50).unwrap().unwrap();
+        assert_eq!(
+            decline.message,
+            "BUDGET: this call (~$0.7500) would push month-to-date spend to \
+             $10.25, over the monthly cap $10.00 (already $9.50)"
+        );
+        assert_eq!(decline.tripped, Some(TrippedCap::Monthly));
+        assert_eq!(decline.tripped_caps, vec![TrippedCap::Monthly]);
+        assert!(decline.monthly_cap_tripped());
+        assert!(decline.any_cap_tripped());
     }
 
     #[test]
@@ -800,7 +1054,8 @@ mod tests {
             monthly_cap_usd: Some(1.0),
             ..Default::default()
         };
-        match b.evaluate(0.50, 0.80) {
+        let ledger = std::path::Path::new("ledger.jsonl");
+        match b.evaluate(ledger, 0.50, 0.80) {
             BudgetVerdict::Confirm(m) => {
                 assert!(m.contains("per-call cap"));
                 assert!(m.contains("monthly cap"));
@@ -1188,6 +1443,7 @@ mod cap_trip_sets_host_cooldown {
         let decline = BudgetDecline {
             message: "over the monthly cap".into(),
             tripped: Some(TrippedCap::Monthly),
+            tripped_caps: vec![TrippedCap::Monthly],
             limit_usd: Some(10.0),
             spent_usd: Some(12.0),
         };

@@ -332,6 +332,11 @@ pub struct HanzoState {
     /// When the allowance was last refreshed.
     #[serde(default)]
     pub refreshed_at: Option<DateTime<Utc>>,
+    /// When a rate-limit response (429) was last recorded. Kept in state
+    /// alongside the limit observation so callers can distinguish a 429
+    /// from an exhausted allowance.
+    #[serde(default)]
+    pub last_rate_limit_at: Option<DateTime<Utc>>,
 }
 
 impl HanzoState {
@@ -340,6 +345,7 @@ impl HanzoState {
     /// fresh observation, so it is dropped.
     pub fn record_rate_limit(&mut self, now: DateTime<Utc>) {
         self.limit_observed_at = Some(now);
+        self.last_rate_limit_at = Some(now);
         if let Some(reset) = self.resets_at {
             if reset <= now {
                 self.resets_at = None;
@@ -362,6 +368,19 @@ impl HanzoState {
         } else {
             self.limit_observed_at = None;
             self.resets_at = None;
+        }
+    }
+
+    /// Whether the last recorded rate-limit response (429) is no older
+    /// than `window`. The persisted state distinguishes a 429 from an
+    /// exhausted allowance.
+    pub fn rate_limited_at(&self, now: DateTime<Utc>, window: std::time::Duration) -> bool {
+        match self.last_rate_limit_at {
+            Some(ts) => {
+                let elapsed = now.signed_duration_since(ts).to_std().unwrap_or_default();
+                elapsed <= window
+            }
+            None => false,
         }
     }
 
@@ -972,19 +991,53 @@ mod tests {
 
     #[test]
     fn classify_http_table() {
-        for s in [200, 201, 204, 299] {
-            assert_eq!(classify_http(s, ""), CallClass::Ok);
+        // 2xx: every success code classifies as Ok.
+        for s in 200..=299 {
+            assert_eq!(classify_http(s, ""), CallClass::Ok, "{s}");
         }
+        // 3xx: redirects are not successes and must never be transient.
+        for s in 300..=399 {
+            assert_eq!(classify_http(s, ""), CallClass::Permanent, "{s}");
+        }
+        // 401 and 408 are transient gateway conditions.
+        for s in [401, 408] {
+            assert_eq!(classify_http(s, ""), CallClass::Transient, "{s}");
+        }
+        // 429 is rate limited and distinct from transient.
         assert_eq!(classify_http(429, ""), CallClass::RateLimited);
-        for s in [401, 408, 500, 502, 503, 504, 524] {
+        // Common 4xx client errors are permanent.
+        for s in [400, 402, 403, 404, 405, 409, 413, 422] {
+            assert_eq!(classify_http(s, ""), CallClass::Permanent, "{s}");
+        }
+        // 4xx codes not in the transient list are permanent.
+        for s in [410, 418, 451] {
+            assert_eq!(classify_http(s, ""), CallClass::Permanent, "{s}");
+        }
+        // Unusual 5xx and known gateway timeouts are transient.
+        for s in [500, 502, 503, 504, 524] {
             assert_eq!(classify_http(s, ""), CallClass::Transient, "{s}");
         }
         assert_eq!(
             classify_http(503, r#"{"error":"audit_unavailable"}"#),
             CallClass::Transient
         );
-        for s in [400, 402, 403, 404, 422] {
+        // Any other status is permanent.
+        for s in [199, 300, 405, 600, 700] {
             assert_eq!(classify_http(s, ""), CallClass::Permanent, "{s}");
+        }
+    }
+
+    #[test]
+    fn retry_delay_stays_within_cap() {
+        use rand::{Rng, SeedableRng};
+        let mut rng = rand::rngs::StdRng::seed_from_u64(42);
+        for _ in 0..10_000 {
+            let attempt: u32 = rng.gen();
+            let delay = retry_delay_secs(attempt);
+            assert!(delay <= 30, "attempt {attempt} produced {delay}");
+            if attempt == 0 {
+                assert_eq!(delay, 0);
+            }
         }
     }
 
@@ -1002,6 +1055,61 @@ mod tests {
         assert!(!should_retry(1, CallClass::RateLimited));
         assert!(!should_retry(1, CallClass::Permanent));
         assert!(!should_retry(1, CallClass::Ok));
+    }
+
+    #[test]
+    fn classify_response_matches_classify_http() {
+        assert_eq!(classify_response(200, "{}"), HanzoOutcome::Success);
+        assert_eq!(classify_response(299, "{}"), HanzoOutcome::Success);
+        assert_eq!(classify_response(301, "{}"), HanzoOutcome::Failed);
+        assert_eq!(classify_response(429, "{}"), HanzoOutcome::RateLimited);
+        assert_eq!(
+            classify_response(503, r#"{"error":{"code":"audit_unavailable"}}"#),
+            HanzoOutcome::Transient
+        );
+        assert_eq!(classify_response(502, "{}"), HanzoOutcome::Transient);
+        assert_eq!(classify_response(524, "{}"), HanzoOutcome::Transient);
+        assert_eq!(classify_response(400, "{}"), HanzoOutcome::Failed);
+        assert_eq!(classify_response(500, "{}"), HanzoOutcome::Transient);
+        assert_eq!(classify_response(401, "{}"), HanzoOutcome::Transient);
+        assert_eq!(classify_response(408, "{}"), HanzoOutcome::Transient);
+    }
+
+    #[test]
+    fn rate_limit_state_and_clear_on_healthy_allowance() {
+        let t0 = at(1_700_000_000);
+        let mut s = HanzoState::default();
+        s.record_rate_limit(t0);
+        assert!(s.is_exhausted_at(t0));
+        assert_eq!(s.last_rate_limit_at, Some(t0));
+        assert!(
+            s.rate_limited_at(
+                t0 + chrono::TimeDelta::seconds(59),
+                std::time::Duration::from_secs(60)
+            ),
+            "fresh 429 stays in the rate-limit window"
+        );
+
+        // An exhausted allowance does not replace the 429 observation.
+        let spent = parse_allowance(
+            r#"{"plan":"free","limit":10,"used":10,"spent":true,"resets":1700000500}"#,
+        )
+        .unwrap();
+        s.record_allowance(spent, t0 + chrono::TimeDelta::seconds(10));
+        assert_eq!(s.last_rate_limit_at, Some(t0));
+
+        // A healthy allowance clears the rate-limit window.
+        let ok = parse_allowance(ALLOWANCE_BODY).unwrap();
+        s.record_allowance(ok, t0 + chrono::TimeDelta::seconds(120));
+        assert_eq!(s.limit_observed_at, None);
+        assert_eq!(s.resets_at, None);
+        assert!(
+            !s.rate_limited_at(
+                t0 + chrono::TimeDelta::seconds(121),
+                std::time::Duration::from_secs(60)
+            ),
+            "healthy allowance clears the rate-limit window"
+        );
     }
 
     #[test]

@@ -2921,6 +2921,7 @@ async fn dispatch_reviewer_for_model(
                         estimated_cost_usd: None,
                         served_model_claimed: None,
                         provider_identity_verified: false,
+                        fallback_chain: None,
                     };
                     let mut health = HealthStore::load(&eng.cfg.health_path);
                     let reconciled = tokio::task::spawn_blocking(move || {
@@ -3223,6 +3224,8 @@ async fn dispatch_reviewer_for_model(
         estimated_cost_usd: None,
         served_model_claimed: None,
         provider_identity_verified: false,
+        // A single resolved dispatch: no fallback walk happened here.
+        fallback_chain: None,
     };
     if zoder_core::hanzo::is_hanzo_provider(&provider_cfg.id, &provider_cfg.base_url) {
         // Hanzo may serve a different model than the one requested. Record
@@ -3420,6 +3423,7 @@ mod reviewer_policy_tests {
             estimated_cost_usd: None,
             served_model_claimed: None,
             provider_identity_verified: false,
+            fallback_chain: None,
         };
         let reservation = Ledger::new(&ledger_path).reserve_billable().unwrap();
         let mut health = HealthStore::load(&health_path);
@@ -27822,6 +27826,7 @@ uri = "{uri}/m3/v1"
                 estimated_cost_usd: None,
                 served_model_claimed: None,
                 provider_identity_verified: true,
+                fallback_chain: None,
             })
             .unwrap();
 

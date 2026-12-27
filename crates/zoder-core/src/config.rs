@@ -15,6 +15,12 @@
 //!
 //! A duplicate provider `id` contributed by two overlays is a hard load error;
 //! fix the TOML, don't let the last-writer silently win.
+//!
+//! Overlay files are visited in deterministic alphabetical order by vendor
+//! stem (e.g. `config.acme.toml`, `config.fleet.toml`, `config.ibm.toml`)
+//! regardless of filesystem enumeration order. When multiple overlays define
+//! the same key (e.g. `[model_families]`), the alphabetically-last overlay
+//! wins; `[profile].default_provider` requires exactly one claiming overlay.
 
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
@@ -5384,10 +5390,10 @@ fn read_bounded_regular_file(path: &Path, max_bytes: u64) -> anyhow::Result<Stri
     Ok(s)
 }
 
-/// Apply every `config.<vendor>.toml` in alphabetical order. Tracks the set of
-/// provider ids contributed by each vendor so `--vendor <name>` can filter
-/// the report. On any duplicate-id collision or ambiguous `default = true`,
-/// returns an error.
+/// Apply every `config.<vendor>.toml` in alphabetical order by vendor stem.
+/// Tracks the set of provider ids contributed by each vendor so `--vendor <name>`
+/// can filter the report. On any duplicate-id collision or ambiguous
+/// `default = true`, returns an error.
 fn apply_overlays(cfg: &mut Config, home: &Path) -> anyhow::Result<()> {
     apply_overlays_filtered(cfg, home, None)?;
     apply_review_file(cfg, home);
@@ -5709,10 +5715,10 @@ fn collect_overlays(home: &Path, only_vendor: Option<&str>) -> anyhow::Result<Co
             Some((stem.to_string(), e.path()))
         })
         .collect();
-    // Deterministic: alphabetical by vendor stem. `config.ibm.toml` overrides
-    // nothing in `config.enterprise.toml` (we forbid duplicates instead), but the
-    // load order is at least stable for any cross-overlay `[profile].default`
-    // tiebreak.
+    // Deterministic: alphabetical by vendor stem so the overlay order is
+    // reproducible across machines and independent of readdir enumeration
+    // order. When two overlays define the same key (e.g. `[model_families]`),
+    // the alphabetically-last overlay wins.
     entries.sort_by(|a, b| a.0.cmp(&b.0));
 
     let mut out = Vec::with_capacity(entries.len());
@@ -6797,6 +6803,7 @@ model_provider = "custom.primary"
                 estimated_cost_usd: None,
                 served_model_claimed: None,
                 provider_identity_verified: false,
+                fallback_chain: None,
             })
             .collect()
     }
@@ -9753,6 +9760,52 @@ auth = { type = "env", var = "GUARD_KEY" }
         assert_eq!(cfg.model_family("overlap/model-x"), "from-overlay-a");
         assert_eq!(cfg.model_family("base-only/model-x"), "from-base");
         assert_eq!(cfg.model_family("shared/model-x"), "from-overlay-z");
+    }
+
+    #[test]
+    fn overlay_provider_merge_order_is_alphabetical_by_vendor_stem() {
+        let dir = tempfile::tempdir().unwrap();
+        // Create overlay files out of alphabetical order (zenith before alpha)
+        // so the test would catch an accidental dependency on creation order.
+        std::fs::write(
+            dir.path().join("config.zenith.toml"),
+            r#"
+[[providers]]
+id = "zenith-gw"
+base_url = "https://zenith.example.invalid/v1"
+kind = "openai-chat"
+auth = { type = "env", var = "ZENITH_KEY" }
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("config.alpha.toml"),
+            r#"
+[[providers]]
+id = "alpha-gw"
+base_url = "https://alpha.example.invalid/v1"
+kind = "openai-chat"
+auth = { type = "env", var = "ALPHA_KEY" }
+"#,
+        )
+        .unwrap();
+
+        let mut cfg = Config::default_provider(dir.path());
+        apply_overlays(&mut cfg, dir.path()).unwrap();
+
+        // The provider list records overlays in alphabetical order: `alpha`
+        // comes before `zenith` regardless of readdir order.
+        let overlay_providers: Vec<_> = cfg
+            .providers
+            .iter()
+            .skip(1) // skip the base default provider
+            .map(|p| p.id.clone())
+            .collect();
+        assert_eq!(
+            overlay_providers,
+            vec!["alpha-gw".to_string(), "zenith-gw".to_string()],
+            "overlay providers must appear in alphabetical order by vendor stem"
+        );
     }
 
     #[test]

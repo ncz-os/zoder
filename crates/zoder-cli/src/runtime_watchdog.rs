@@ -1184,6 +1184,60 @@ mod tests {
         assert_eq!(config.max_idle, Some(Duration::from_secs(9)));
     }
 
+    #[test]
+    fn config_precedence_matrix() {
+        // Both unset/zero -> disabled
+        let config = config_from_sources(None, None, None, None);
+        assert_eq!(config, WatchdogConfig::default());
+        assert!(!config.is_enabled());
+
+        let config = config_from_sources(Some(0), Some(0), Some("0"), Some("0"));
+        assert_eq!(config, WatchdogConfig::default());
+        assert!(!config.is_enabled());
+
+        // Max Runtime Precedence
+        // 1. Flag wins over Env
+        let config = config_from_sources(Some(10), None, Some("20"), None);
+        assert_eq!(config.max_runtime, Some(Duration::from_secs(10)));
+        assert_eq!(config.max_idle, None);
+
+        // 2. Env wins if Flag is unset
+        let config = config_from_sources(None, None, Some("20"), None);
+        assert_eq!(config.max_runtime, Some(Duration::from_secs(20)));
+        assert_eq!(config.max_idle, None);
+
+        // 3. Flag wins if Env is invalid/unset
+        let config = config_from_sources(Some(10), None, Some("invalid"), None);
+        assert_eq!(config.max_runtime, Some(Duration::from_secs(10)));
+        assert_eq!(config.max_idle, None);
+
+        // 4. Invalid Env without Flag
+        let config = config_from_sources(None, None, Some("invalid"), None);
+        assert_eq!(config.max_runtime, None);
+        assert_eq!(config.max_idle, None);
+
+        // Max Idle Precedence
+        // 1. Flag wins over Env
+        let config = config_from_sources(None, Some(10), None, Some("20"));
+        assert_eq!(config.max_idle, Some(Duration::from_secs(10)));
+        assert_eq!(config.max_runtime, None);
+
+        // 2. Env wins if Flag is unset
+        let config = config_from_sources(None, None, None, Some("20"));
+        assert_eq!(config.max_idle, Some(Duration::from_secs(20)));
+        assert_eq!(config.max_runtime, None);
+
+        // 3. Flag wins if Env is invalid/unset
+        let config = config_from_sources(None, Some(10), None, Some("invalid"));
+        assert_eq!(config.max_idle, Some(Duration::from_secs(10)));
+        assert_eq!(config.max_runtime, None);
+
+        // 4. Invalid Env without Flag
+        let config = config_from_sources(None, None, None, Some("invalid"));
+        assert_eq!(config.max_idle, None);
+        assert_eq!(config.max_runtime, None);
+    }
+
     #[tokio::test]
     #[allow(clippy::await_holding_lock)]
     async fn activity_never_cancels_a_disabled_watchdog() {
