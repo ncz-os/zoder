@@ -7439,8 +7439,9 @@ unbound, or missing imports:\n{context}"
         let failure = crate::failure::ClassifiedFailure::new(
             crate::failure::FailureCode::ConfigError,
             format!(
-                "review refused: exclusions left a partial {label} diff \
-                 ({} byte(s) raw; aggregate verdict `{}`); {report}",
+                "review refused: {} {label} diff \
+                 ({} byte(s) raw; aggregate verdict `{}); {report}",
+                if prepared.emptied_by_exclusion { "nothing to review in the" } else { "exclusions left a partial" },
                 diff.len(),
                 aggregate_verdict(&aggregate)
             ),

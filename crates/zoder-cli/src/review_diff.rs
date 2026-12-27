@@ -1130,13 +1130,12 @@ fn parse_hunk_header(header: &str) -> (usize, usize, usize, usize) {
 pub struct PreparedDiff {
     pub filtered: String,
     pub excluded: ExclusionReport,
+    /// True if any exclusions were requested via CLI or config, 
+    /// as opposed to only via `.zoderignore`.
+    pub explicit_excluded: bool,
     /// `None` when the diff fits in a single chunk (no cross-chunk blindness).
     pub diff_map: Option<String>,
     pub chunks: Vec<String>,
-    /// True when the raw diff was non-empty but exclusions removed every
-    /// section, leaving nothing to review. Callers MUST fail closed (non-approve
-    /// and a nonzero exit) rather than send an empty chunk to a reviewer.
-    pub emptied_by_exclusion: bool,
     /// Effective caps: max_diff_bytes, max_hunk_bytes, max_chunks.
     #[allow(dead_code)]
     pub max_diff_bytes: usize,
@@ -1190,11 +1189,17 @@ pub fn prepare_review_diff_with_chunks(
     max_chunks: usize,
     split_hunks: bool,
 ) -> anyhow::Result<PreparedDiff> {
-    let mut patterns = zoderignore.to_vec();
-    patterns.extend(config_excludes.iter().cloned());
-    patterns.extend(cli_excludes.iter().cloned());
+    let (filtered_z, mut excluded) = filter_diff(raw_diff, zoderignore);
+    
+    let mut explicit_patterns = config_excludes.to_vec();
+    explicit_patterns.extend(cli_excludes.iter().cloned());
+    let (filtered, excluded_explicit) = filter_diff(&filtered_z, &explicit_patterns);
+    
+    // Merge explicit exclusions into the report.
+    excluded.bytes += excluded_explicit.bytes;
+    excluded.files.extend(excluded_explicit.files);
+    let explicit_excluded = !excluded_explicit.files.is_empty();
 
-    let (filtered, excluded) = filter_diff(raw_diff, &patterns);
     for section in sections(&filtered) {
         if section.lines().any(|line| {
             (line.starts_with("Binary files ") && line.ends_with(" differ"))
@@ -1229,6 +1234,7 @@ pub fn prepare_review_diff_with_chunks(
     Ok(PreparedDiff {
         filtered,
         excluded,
+        explicit_excluded,
         diff_map,
         chunks,
         emptied_by_exclusion,

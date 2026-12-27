@@ -649,6 +649,7 @@ async fn a_missing_response_model_does_not_approve() {
     );
     let doc = single_json_document(&output);
     assert_ne!(doc["verdict"], "approve", "{doc}");
+    assert_eq!(json_code(&output).as_deref(), Some("no_reviewer_model"), "{doc}");
 }
 
 /// A successful review must NOT carry a `failure` field: the field is
