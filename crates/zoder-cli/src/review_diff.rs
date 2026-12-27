@@ -257,22 +257,21 @@ fn sections(diff: &str) -> Vec<&str> {
     out
 }
 
-/// Repo-relative paths of every file the diff touches, in diff order.
-///
-/// Used by the confirmation layer's grounding check: a finding's quoted
-/// code must occur in the code under review, and the code under review is
-/// the changed files at their post-image.
+/// Repo-relative paths of every file the diff touches, deduplicated and
+/// sorted lexicographically so downstream display is stable regardless of
+/// section order in the diff. Rename pairs (a pre-image `---` header with a
+/// different post-image `+++` header) map to the post-image path.
 pub fn touched_paths(diff: &str) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
+    let mut out: BTreeSet<String> = BTreeSet::new();
     for section in sections(diff) {
-        let Some(path) = section_path(section) else {
-            continue;
-        };
-        if !out.iter().any(|p| p == &path) {
-            out.push(path);
+        // Prefer the post-image path (`+++`), including when a rename changes
+        // the file path. Fall back to the pre-image only when the post-image is
+        // absent (`/dev/null` in a deletion).
+        if let Some(path) = section_path(section) {
+            out.insert(path);
         }
     }
-    out
+    out.into_iter().collect()
 }
 
 /// Repo-relative path for one diff section, taken from the `+++`/`---` header
@@ -1310,6 +1309,33 @@ mod tests {
             "{map}"
         );
         assert!(map.contains("new_name"), "{map}");
+    }
+
+    #[test]
+    fn touched_paths_are_sorted_deduplicated_and_map_renames() {
+        let diff = format!(
+            "{}{}{}",
+            diff_file(
+                "src/beta.rs",
+                "@@ -1,2 +1,2 @@\n-old\n+use std::collections::BTreeSet;\n",
+            ),
+            diff_file(
+                "src/beta.rs",
+                "@@ -10,2 +10,2 @@\n-old1\n+new1\n-old2\n+new2\n",
+            ),
+            diff_file(
+                "src/alpha.rs",
+                "@@ -1 +1 @@\n-old\n+new\n",
+            ),
+            format!(
+                "diff --git a/src/old_name.rs b/src/new_name.rs\nsimilarity index 90%\nrename from src/old_name.rs\nrename to src/new_name.rs\n--- a/src/old_name.rs\n+++ b/src/new_name.rs\n@@ -1 +1 @@\n-x\n+y\n"
+            )
+        );
+        let paths = touched_paths(&diff);
+        assert_eq!(
+            paths,
+            vec!["src/alpha.rs", "src/beta.rs", "src/new_name.rs"]
+        );
     }
 
     #[test]
