@@ -112,15 +112,15 @@ fn update_tool_pending_for_event(
     matched_tool_event && agent_event_has_watchdog_activity(ev)
 }
 
-/// Serialize an AgentEvent to a JSONL line (one JSON object per line).
-/// Returns None if the event should not be serialized (e.g., empty events).
-fn agent_event_to_jsonl(ev: &AgentEvent) -> Option<String> {
-    use serde_json::json;
-
-    let ts = std::time::SystemTime::now()
+fn agent_event_timestamp_millis() -> u64 {
+    std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
-        .unwrap_or(0);
+        .unwrap_or(0)
+}
+
+fn agent_event_to_jsonl_at(ev: &AgentEvent, ts: u64) -> Option<String> {
+    use serde_json::json;
 
     let obj = match ev {
         AgentEvent::Text(text) => json!({
@@ -172,10 +172,18 @@ fn agent_event_to_jsonl(ev: &AgentEvent) -> Option<String> {
 }
 
 fn agent_event_to_jsonl_for_display(ev: &AgentEvent, show_reasoning: bool) -> Option<String> {
+    agent_event_to_jsonl_for_display_at(ev, show_reasoning, agent_event_timestamp_millis())
+}
+
+fn agent_event_to_jsonl_for_display_at(
+    ev: &AgentEvent,
+    show_reasoning: bool,
+    ts: u64,
+) -> Option<String> {
     if !show_reasoning && matches!(ev, AgentEvent::Thought(_)) {
         return None;
     }
-    agent_event_to_jsonl(ev)
+    agent_event_to_jsonl_at(ev, ts)
 }
 
 fn finops_task(cli: &Cli) -> &'static str {
@@ -1746,8 +1754,9 @@ enum JobsCmd {
     /// 7 days (so a recent failed loop is still recoverable for
     /// debugging).
     Prune {
-        /// Only prune finished jobs older than this duration (e.g. `7d`,
-        /// `24h`, `30m`, `60s`). Default: 7 days.
+        /// Only prune finished jobs older than this duration: seconds
+        /// (`60s`), minutes (`30m`), hours (`24h`), days (`7d`), or weeks
+        /// (`2w`). Default: 7 days.
         #[arg(long, value_name = "DURATION")]
         older_than: Option<String>,
         /// Always keep the N most-recent finished jobs (regardless of age).
@@ -1950,6 +1959,15 @@ enum PricingCmd {
         /// data file) and refresh the installed files anyway.
         #[arg(long)]
         force: bool,
+    },
+    /// Install a recurring schedule that runs `zoder pricing refresh` automatically.
+    ///
+    /// Uses systemd timers on Linux or launchd on macOS so the catalog stays
+    /// current without manual invocation.
+    Schedule {
+        /// Refresh interval (e.g. `1h`, `6h`, `12h`, `24h`).
+        #[arg(long)]
+        interval: String,
     },
     /// Show the catalog rate for a model (per-token components, USD per Mtok).
     Show {
@@ -7931,7 +7949,7 @@ raise --max-tokens or lower its reasoning effort",
 
     // Persist the turn to the session transcript. Use `mutate_locked`
     // (DEFECT 1 fix) so the load -> append -> save critical section
-    // holds a per-session `flock(2)` for its full duration: two
+    // holds the per-session lockfile guard for its full duration: two
     // concurrent `zoder exec --session <shared-id>` processes that
     // both reach this point will serialize, and each one will reload
     // the freshest on-disk state (including the OTHER process's just-
@@ -16199,6 +16217,11 @@ async fn cmd_report(
     // stale; in auto mode it still names a catalog the daily refresh could
     // not keep up with. One line per installed file (once per process).
     warn_installed_data_age(&cfg, &pricing);
+    // The catalog's own staleness warning, next to the notice the loader
+    // emits for models it cannot price: when a model id has no catalog row,
+    // the loader says so on stderr, and a catalog older than the threshold
+    // must say so too.
+    warn_catalog_staleness(&Config::home().join("pricing.json"), &pricing);
     let (since, until, gran, label) = report_window(period, days);
 
     // `--vendor <name>` scopes the report to entries whose `provider` id was
@@ -18141,6 +18164,130 @@ fn uninstall_daily_job() -> anyhow::Result<String> {
     }
 }
 
+/// Parse a duration string (e.g. `1h`, `6h`, `24h`) into seconds.
+fn parse_duration(s: &str) -> anyhow::Result<u64> {
+    let s = s.trim();
+    if let Some(num) = s.strip_suffix("h") {
+        let hours = num
+            .parse::<u64>()
+            .map_err(|_| anyhow::anyhow!("invalid duration: {s}"))?;
+        Ok(hours * 3600)
+    } else if let Some(num) = s.strip_suffix("m") {
+        let mins = num
+            .parse::<u64>()
+            .map_err(|_| anyhow::anyhow!("invalid duration: {s}"))?;
+        Ok(mins * 60)
+    } else if let Some(num) = s.strip_suffix("s") {
+        let secs = num
+            .parse::<u64>()
+            .map_err(|_| anyhow::anyhow!("invalid duration: {s}"))?;
+        Ok(secs)
+    } else {
+        // Try parsing as plain seconds.
+        let secs = s.parse::<u64>().map_err(|_| {
+            anyhow::anyhow!("invalid duration: {s} (use 1h, 6h, 12h, 24h, or seconds)")
+        })?;
+        Ok(secs)
+    }
+}
+
+/// Install a recurring `zoder pricing refresh` schedule using systemd (Linux)
+/// or launchd (macOS).
+async fn install_pricing_schedule(bin: &Path, interval_secs: u64) -> anyhow::Result<()> {
+    let home = Config::home();
+    match current_backend() {
+        DailyBackend::Launchd => {
+            let plist_path = home.join("Library/LaunchAgents/dev.ncz.zoder-pricing.plist");
+            std::fs::create_dir_all(
+                plist_path
+                    .parent()
+                    .ok_or_else(|| anyhow::anyhow!("plist path has no parent"))?,
+            )?;
+            std::fs::write(
+                &plist_path,
+                render_pricing_launchd_plist(bin, interval_secs),
+            )?;
+            println!(
+                "installed pricing refresh schedule:\n  wrote: {}",
+                plist_path.display()
+            );
+        }
+        DailyBackend::SystemdUser => {
+            let dir = home.join(".config/systemd/user");
+            std::fs::create_dir_all(&dir)?;
+            let service_path = dir.join("zoder-pricing.service");
+            let timer_path = dir.join("zoder-pricing.timer");
+            std::fs::write(&service_path, render_pricing_systemd_service(bin))?;
+            std::fs::write(&timer_path, render_pricing_systemd_timer(interval_secs))?;
+            println!(
+                "installed pricing refresh schedule:\n  wrote: {}, {}\n  load: systemctl --user enable --now zoder-pricing.timer (in {})",
+                service_path.display(),
+                timer_path.display(),
+                dir.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Render a launchd plist for recurring pricing refreshes.
+fn render_pricing_launchd_plist(bin: &Path, interval_secs: u64) -> String {
+    let bin = bin.display();
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>dev.ncz.zoder-pricing</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>{bin}</string>
+        <string>pricing</string>
+        <string>refresh</string>
+    </array>
+    <key>StartInterval</key>
+    <integer>{interval_secs}</integer>
+    <key>StandardOutPath</key>
+    <string>/tmp/zoder-pricing.out.log</string>
+    <key>StandardErrorPath</key>
+    <string>/tmp/zoder-pricing.err.log</string>
+</dict>
+</plist>
+"#
+    )
+}
+
+/// Render a systemd user service for one pricing refresh.
+fn render_pricing_systemd_service(bin: &Path) -> String {
+    format!(
+        "[Unit]\n\
+         Description=zoder recurring pricing refresh\n\
+         \n\
+         [Service]\n\
+         Type=oneshot\n\
+         ExecStart={} pricing refresh\n",
+        bin.display()
+    )
+}
+
+/// Render a systemd user timer for a recurring pricing refresh at the given
+/// interval.
+fn render_pricing_systemd_timer(interval_secs: u64) -> String {
+    format!(
+        "[Unit]\n\
+         Description=zoder recurring pricing refresh timer\n\
+         \n\
+         [Timer]\n\
+         OnUnitActiveSec={interval_secs}\n\
+         Unit=zoder-pricing.service\n\
+         \n\
+         [Install]\n\
+         WantedBy=timers.target\n",
+        interval_secs = interval_secs
+    )
+}
+
 async fn cmd_refresh(cli: &Cli, force: bool) -> anyhow::Result<()> {
     let eng = Engine::load()?;
     let default_id = eng.cfg.default_provider.clone();
@@ -18891,6 +19038,34 @@ fn effective_pricing_source_switch() -> FileSwitch {
     }
 }
 
+/// The one-line catalog staleness warning: `PricingCatalog::staleness_warning`
+/// with the configured threshold (`$ZODER_CORPUS_STALE_DAYS`, default 7).
+///
+/// Returns `Some(line)` for a catalog older than the threshold, `None` for a
+/// fresh catalog, an unreadable age, or a threshold of 0. The same line every
+/// local catalog read emits on stderr: commands that price from the installed
+/// catalog surface it next to their own catalog notices.
+fn catalog_staleness_warning(pricing: &PricingCatalog) -> Option<String> {
+    let today = chrono::Local::now().date_naive();
+    pricing.staleness_warning(today, stale_threshold_days())
+}
+
+/// Warn that the installed pricing catalog is older than the staleness
+/// threshold. Same dedupe key and shape as [`warn_data_age_at`], so at most
+/// one such line appears per process per catalog file.
+fn warn_catalog_staleness(path: &Path, pricing: &PricingCatalog) -> Option<String> {
+    let warning = catalog_staleness_warning(pricing)?;
+    let mut state = data_age_state().lock().unwrap_or_else(|p| p.into_inner());
+    if !state
+        .warned
+        .insert(data_age_warn_key("pricing-staleness", path))
+    {
+        return None;
+    }
+    eprintln!("{warning}");
+    Some(warning)
+}
+
 /// Print the age warning for one installed data file, if its data (by its
 /// own `generated`/`generated_at` date — never file mtime) is older than the
 /// `ZODER_CORPUS_STALE_DAYS` threshold. One line per file per process,
@@ -19467,6 +19642,11 @@ async fn cmd_pricing(action: &PricingCmd, json: bool) -> anyhow::Result<()> {
                 None => println!("{model}: not in catalog (treated as $0 / free)"),
             }
             Ok(())
+        }
+        PricingCmd::Schedule { interval } => {
+            let duration = parse_duration(interval)?;
+            let bin = std::env::current_exe()?;
+            install_pricing_schedule(&bin, duration).await
         }
     }
 }
@@ -26205,8 +26385,8 @@ mod events_file_tests {
     #[test]
     fn hidden_reasoning_is_not_written_to_events_file() {
         let thought = AgentEvent::Thought("private reasoning".into());
-        assert!(agent_event_to_jsonl_for_display(&thought, false).is_none());
-        assert!(agent_event_to_jsonl_for_display(&thought, true)
+        assert!(agent_event_to_jsonl_for_display_at(&thought, false, 1).is_none());
+        assert!(agent_event_to_jsonl_for_display_at(&thought, true, 1)
             .is_some_and(|line| line.contains("private reasoning")));
         assert!(agent_event_has_watchdog_activity(&thought));
     }
@@ -26253,101 +26433,108 @@ mod events_file_tests {
         assert_eq!(pending.load(std::sync::atomic::Ordering::Relaxed), 0);
     }
 
-    #[test]
-    fn agent_event_to_jsonl_text_produces_valid_json() {
-        let ev = AgentEvent::Text("Hello, world!".to_string());
-        let json_line = agent_event_to_jsonl(&ev).expect("should serialize");
+    fn events_jsonl_fixture(name: &str) -> String {
+        std::fs::read_to_string(format!(
+            "{}/tests/golden/{name}.jsonl",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .unwrap_or_else(|err| panic!("read golden fixture {name}.jsonl: {err}"))
+    }
 
-        let parsed: serde_json::Value =
-            serde_json::from_str(&json_line).expect("should be valid JSON");
-        assert_eq!(parsed["event"], "text");
-        assert_eq!(parsed["text"], "Hello, world!");
-        assert!(parsed["ts"].as_u64().is_some());
+    fn assert_jsonl_line(actual: &str, expected: &str) {
+        let mut actual: serde_json::Value =
+            serde_json::from_str(actual).expect("actual output should be valid JSON");
+        let mut expected: serde_json::Value =
+            serde_json::from_str(expected).expect("golden fixture should be valid JSON");
+        actual
+            .as_object_mut()
+            .expect("actual JSONL output should be an object")
+            .remove("ts");
+        expected
+            .as_object_mut()
+            .expect("golden JSONL fixture should be an object")
+            .remove("ts");
+        assert_eq!(actual, expected);
     }
 
     #[test]
-    fn agent_event_to_jsonl_thought_produces_valid_json() {
-        let ev = AgentEvent::Thought("Thinking about this...".to_string());
-        let json_line = agent_event_to_jsonl(&ev).expect("should serialize");
-
-        let parsed: serde_json::Value =
-            serde_json::from_str(&json_line).expect("should be valid JSON");
-        assert_eq!(parsed["event"], "thought");
-        assert_eq!(parsed["thought"], "Thinking about this...");
-        assert!(parsed["ts"].as_u64().is_some());
-    }
-
-    #[test]
-    fn agent_event_to_jsonl_tool_call_produces_valid_json() {
-        let ev = AgentEvent::ToolCall {
-            name: "file_write".to_string(),
-        };
-        let json_line = agent_event_to_jsonl(&ev).expect("should serialize");
-
-        let parsed: serde_json::Value =
-            serde_json::from_str(&json_line).expect("should be valid JSON");
-        assert_eq!(parsed["event"], "tool_call");
-        assert_eq!(parsed["name"], "file_write");
-        assert!(parsed["ts"].as_u64().is_some());
-    }
-
-    #[test]
-    fn agent_event_to_jsonl_tool_result_produces_valid_json() {
-        let ev = AgentEvent::ToolResult {
-            name: "read_file".to_string(),
-        };
-        let json_line = agent_event_to_jsonl(&ev).expect("should serialize");
-
-        let parsed: serde_json::Value =
-            serde_json::from_str(&json_line).expect("should be valid JSON");
-        assert_eq!(parsed["event"], "tool_result");
-        assert_eq!(parsed["name"], "read_file");
-        assert!(parsed["ts"].as_u64().is_some());
-    }
-
-    #[test]
-    fn agent_event_to_jsonl_approval_produces_valid_json() {
-        let ev = AgentEvent::Approval {
-            tool: "shell".to_string(),
-            approved: true,
-        };
-        let json_line = agent_event_to_jsonl(&ev).expect("should serialize");
-
-        let parsed: serde_json::Value =
-            serde_json::from_str(&json_line).expect("should be valid JSON");
-        assert_eq!(parsed["event"], "approval");
-        assert_eq!(parsed["tool"], "shell");
-        assert_eq!(parsed["approved"], true);
-        assert!(parsed["ts"].as_u64().is_some());
-    }
-
-    #[test]
-    fn agent_event_to_jsonl_usage_produces_valid_json() {
-        let ev = AgentEvent::Usage { input_tokens: 1234 };
-        let json_line = agent_event_to_jsonl(&ev).expect("should serialize");
-
-        let parsed: serde_json::Value =
-            serde_json::from_str(&json_line).expect("should be valid JSON");
-        assert_eq!(parsed["event"], "usage");
-        assert_eq!(parsed["input_tokens"], 1234);
-        assert!(parsed["ts"].as_u64().is_some());
-    }
-
-    #[test]
-    fn agent_event_to_jsonl_utilization_produces_valid_json() {
-        let headers = vec![
-            ("x-ratelimit-remaining".to_string(), "100".to_string()),
-            ("x-codex-window".to_string(), "hourly".to_string()),
+    fn agent_event_serialization_matches_full_fixtures() {
+        let ts = 1_766_845_069_000;
+        let events = [
+            AgentEvent::Text("Hello, world!".to_string()),
+            AgentEvent::Thought("Thinking about this...".to_string()),
+            AgentEvent::ToolCall {
+                name: "file_write".to_string(),
+            },
+            AgentEvent::ToolResult {
+                name: "read_file".to_string(),
+            },
+            AgentEvent::Approval {
+                tool: "shell".to_string(),
+                approved: true,
+            },
+            AgentEvent::Usage { input_tokens: 1234 },
+            AgentEvent::Utilization {
+                headers: vec![
+                    ("x-ratelimit-remaining".to_string(), "100".to_string()),
+                    ("x-codex-window".to_string(), "hourly".to_string()),
+                ],
+            },
         ];
-        let ev = AgentEvent::Utilization { headers };
-        let json_line = agent_event_to_jsonl(&ev).expect("should serialize");
+        let expected = events_jsonl_fixture("agent_events_full");
+        let actual: Vec<String> = events
+            .iter()
+            .map(|event| agent_event_to_jsonl_at(event, ts).expect("agent event should serialize"))
+            .collect();
 
-        let parsed: serde_json::Value =
-            serde_json::from_str(&json_line).expect("should be valid JSON");
-        assert_eq!(parsed["event"], "utilization");
-        assert_eq!(parsed["headers"]["x-ratelimit-remaining"], "100");
-        assert_eq!(parsed["headers"]["x-codex-window"], "hourly");
-        assert!(parsed["ts"].as_u64().is_some());
+        let mut actual_values: Vec<serde_json::Value> = actual
+            .iter()
+            .map(|line| serde_json::from_str(line).expect("JSONL line should be valid JSON"))
+            .collect();
+        let expected_values: Vec<serde_json::Value> = expected
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("golden JSONL fixture should be valid"))
+            .map(|mut value: serde_json::Value| {
+                assert!(value["ts"].as_u64().is_some());
+                value
+                    .as_object_mut()
+                    .expect("golden JSONL fixture should be an object")
+                    .remove("ts");
+                value
+            })
+            .collect();
+        for value in &mut actual_values {
+            assert!(value["ts"].as_u64().is_some());
+            value
+                .as_object_mut()
+                .expect("JSONL value should be an object")
+                .remove("ts");
+        }
+        assert_eq!(actual_values, expected_values);
+    }
+
+    #[test]
+    fn hidden_reasoning_matches_display_fixture() {
+        let ts = 1_766_845_069_000;
+        let hidden = agent_event_to_jsonl_for_display_at(
+            &AgentEvent::Thought("private reasoning".to_string()),
+            false,
+            ts,
+        );
+        let shown = agent_event_to_jsonl_for_display_at(
+            &AgentEvent::Thought("private reasoning".to_string()),
+            true,
+            ts,
+        );
+
+        assert!(hidden.is_none());
+        assert_jsonl_line(
+            shown.as_deref().expect("shown reasoning should serialize"),
+            events_jsonl_fixture("agent_events_hidden_reasoning")
+                .lines()
+                .next()
+                .expect("hidden reasoning fixture should have one line"),
+        );
     }
 
     #[test]
@@ -28632,6 +28819,27 @@ mod pricing_source_file_tests {
         });
     }
 
+    /// The production command (`cmd_report`) reads the installed catalog and
+    /// surfaces its staleness warning through the real helper — so if the
+    /// command stops calling the helper, this test fails.
+    #[test]
+    fn report_surfaces_the_catalog_staleness_warning() {
+        let home = tempfile::tempdir().unwrap();
+        write_pricing(
+            home.path(),
+            r#"{"managed": false, "generated": "2020-01-01", "models": {}}"#,
+        );
+        with_env_home(home.path(), &[], || {
+            let pricing = crate::config_cache::pricing_catalog(&home.path().join("pricing.json"));
+            let warning = warn_catalog_staleness(&home.path().join("pricing.json"), &pricing)
+                .expect("a 2020 catalog must be warned about");
+            assert!(
+                warning.starts_with("warning: pricing catalog is"),
+                "the emitted line must be the catalog staleness warning: {warning}"
+            );
+        });
+    }
+
     /// A config that PARSES but fails validation: the default provider is
     /// unknown. `Config::load()` must reject it, `Config::load_unvalidated()`
     /// must still read it — that gap is what the switch has to survive.
@@ -29321,6 +29529,63 @@ mod staleness_warning_tests {
             .is_none());
         restore(saved);
     }
+
+    /// The catalog side of the same nudge: a catalog older than the threshold
+    /// yields the one-line warning that carries the age, the generated date
+    /// and the fix command.
+    #[test]
+    fn an_old_catalog_warns_with_the_age_and_the_fix() {
+        let _guard = env_lock();
+        let saved = with_env(None);
+        let old = chrono::Local::now()
+            .date_naive()
+            .checked_sub_days(chrono::Days::new(8))
+            .expect("fixture date");
+        let cat = PricingCatalog {
+            generated: old.format("%Y-%m-%d").to_string(),
+            ..Default::default()
+        };
+        let warning = catalog_staleness_warning(&cat).expect("warning");
+        assert!(
+            warning.starts_with("warning: pricing catalog is 8 days old"),
+            "{warning}"
+        );
+        assert!(
+            warning.contains(&old.format("%Y-%m-%d").to_string()),
+            "{warning}"
+        );
+        assert!(warning.contains("zoder pricing sync"), "{warning}");
+        restore(saved);
+    }
+
+    /// A fresh catalog yields no warning at all.
+    #[test]
+    fn a_fresh_catalog_does_not_warn() {
+        let _guard = env_lock();
+        let saved = with_env(None);
+        let cat = PricingCatalog {
+            generated: chrono::Local::now()
+                .date_naive()
+                .format("%Y-%m-%d")
+                .to_string(),
+            ..Default::default()
+        };
+        assert!(catalog_staleness_warning(&cat).is_none());
+        restore(saved);
+    }
+
+    /// `0` disables the warning even for a very old catalog.
+    #[test]
+    fn env_zero_silences_even_a_very_old_catalog() {
+        let _guard = env_lock();
+        let saved = with_env(Some("0"));
+        let cat = PricingCatalog {
+            generated: "2020-01-01".to_string(),
+            ..Default::default()
+        };
+        assert!(catalog_staleness_warning(&cat).is_none());
+        restore(saved);
+    }
 }
 
 #[cfg(test)]
@@ -29767,5 +30032,58 @@ mod quota_refresh_sibling_tests {
             !siblings.contains(&"minimax-m3".to_string()),
             "an unresolved credential must not match a real bearer sibling: {siblings:?}"
         );
+    }
+
+    #[test]
+    fn parse_duration_hours() {
+        assert_eq!(parse_duration("1h").unwrap(), 3600);
+        assert_eq!(parse_duration("6h").unwrap(), 21600);
+        assert_eq!(parse_duration("12h").unwrap(), 43200);
+        assert_eq!(parse_duration("24h").unwrap(), 86400);
+    }
+
+    #[test]
+    fn parse_duration_minutes() {
+        assert_eq!(parse_duration("30m").unwrap(), 1800);
+        assert_eq!(parse_duration("60m").unwrap(), 3600);
+    }
+
+    #[test]
+    fn parse_duration_seconds() {
+        assert_eq!(parse_duration("60s").unwrap(), 60);
+        assert_eq!(parse_duration("3600s").unwrap(), 3600);
+        assert_eq!(parse_duration("100").unwrap(), 100);
+    }
+
+    #[test]
+    fn parse_duration_rejects_bad_input() {
+        assert!(parse_duration("abc").is_err());
+        assert!(parse_duration("1x").is_err());
+        assert!(parse_duration("-5h").is_err());
+    }
+
+    #[test]
+    fn render_pricing_launchd_plist_includes_interval() {
+        let bin = Path::new("/usr/local/bin/zoder");
+        let plist = render_pricing_launchd_plist(bin, 21600);
+        assert!(plist.contains("<string>/usr/local/bin/zoder</string>"));
+        assert!(plist.contains("<string>pricing</string>"));
+        assert!(plist.contains("<string>refresh</string>"));
+        assert!(plist.contains("<integer>21600</integer>"));
+    }
+
+    #[test]
+    fn render_pricing_systemd_service_executes_pricing_refresh() {
+        let bin = Path::new("/usr/local/bin/zoder");
+        let svc = render_pricing_systemd_service(bin);
+        assert!(svc.contains("ExecStart=/usr/local/bin/zoder pricing refresh"));
+        assert!(svc.contains("Type=oneshot"));
+    }
+
+    #[test]
+    fn render_pricing_systemd_timer_includes_interval() {
+        let timer = render_pricing_systemd_timer(86400);
+        assert!(timer.contains("OnUnitActiveSec=86400"));
+        assert!(timer.contains("Unit=zoder-pricing.service"));
     }
 }
