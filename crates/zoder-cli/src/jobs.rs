@@ -720,17 +720,18 @@ fn remove_recursive(path: &Path) -> std::io::Result<RemovalResult> {
     Ok(RemovalResult::Directory)
 }
 
-/// Y-20 defense in depth: job readers canonicalize `id` to the on-disk
-/// directory name before prune sees it. Still accept only a direct,
-/// separator-free child of `dir`: exactly one `Normal` path component — which
-/// excludes `..`, `.`, absolute roots, and prefixes — whose join stays a
-/// direct child of `dir`.
+/// Accept only a single, separator-free `Normal` component whose join stays a
+/// direct child of `dir`: rejects empty ids, repeated separators, relative
+/// traversal, dot components, absolute roots and prefixes, and backslashes.
+/// `collect_jobs` derives `JobMeta::id` from the containing directory name,
+/// so a crafted metadata field cannot select an out-of-tree target.
 pub(crate) fn job_id_is_contained_child(dir: &Path, id: &str) -> bool {
     use std::path::Component;
+    let separator_free = !id.contains('/') && !id.contains('\\');
     let mut comps = Path::new(id).components();
     let single_normal =
         matches!(comps.next(), Some(Component::Normal(_))) && comps.next().is_none();
-    single_normal && dir.join(id).parent() == Some(dir)
+    separator_free && single_normal && dir.join(id).parent() == Some(dir)
 }
 
 pub(crate) struct JobsPruneArgs {
@@ -1338,18 +1339,59 @@ mod tests {
     // ---- Y-20 / Y-21: prune path-safety ----------------------------------
 
     #[test]
-    fn job_id_is_contained_child_rejects_traversal_and_absolute() {
+    fn job_id_is_contained_child_rejects_empty_and_dot_forms() {
         let dir = Path::new("/home/u/.zoder/jobs");
-        // Safe: a single normal component.
         assert!(job_id_is_contained_child(dir, "20260709-000000-1a2b"));
-        // Unsafe: parent traversal, absolute, nested, dot forms, empty.
+        assert!(!job_id_is_contained_child(dir, ""));
+        assert!(!job_id_is_contained_child(dir, "."));
+        assert!(!job_id_is_contained_child(dir, ".."));
+    }
+
+    #[test]
+    fn job_id_is_contained_child_rejects_traversal_absolute_and_nested() {
+        let dir = Path::new("/home/u/.zoder/jobs");
         assert!(!job_id_is_contained_child(dir, "../evil"));
         assert!(!job_id_is_contained_child(dir, "../../.ssh"));
         assert!(!job_id_is_contained_child(dir, "/etc/passwd"));
+        assert!(!job_id_is_contained_child(dir, "/tmp/zoder_abs"));
         assert!(!job_id_is_contained_child(dir, "a/b"));
-        assert!(!job_id_is_contained_child(dir, ".."));
-        assert!(!job_id_is_contained_child(dir, "."));
-        assert!(!job_id_is_contained_child(dir, ""));
+    }
+
+    /// Rust treats `/` as a path separator on every supported OS. Reject
+    /// slash-containing forms even though `Path::components()` collapses
+    /// trailing and repeated separators (`a/`, `a//`, `a/b/`) into a single
+    /// `Normal` component.
+    #[test]
+    fn job_id_is_contained_child_rejects_separators_and_backslashes() {
+        let dir = Path::new("/home/u/.zoder/jobs");
+        assert!(!job_id_is_contained_child(dir, "a/"));
+        assert!(!job_id_is_contained_child(dir, "/a"));
+        assert!(!job_id_is_contained_child(dir, "./a"));
+        assert!(!job_id_is_contained_child(dir, "../a"));
+        assert!(!job_id_is_contained_child(dir, "a//"));
+        assert!(!job_id_is_contained_child(dir, "a/b/"));
+        assert!(!job_id_is_contained_child(dir, "a\\b"));
+    }
+
+    /// A mismatched `meta.json` id must never reach the containment guard:
+    /// `collect_jobs` canonicalizes every id to the containing directory name.
+    #[test]
+    fn collect_jobs_ids_pass_containment_guard() {
+        let root = fresh_temp_jobs_dir();
+        make_crafted_meta_job(&root, "20260709-000000-1a2b", "../escape");
+        make_crafted_meta_job(&root, "plain-id", "/etc/passwd");
+
+        let jobs = collect_jobs(&root);
+
+        assert_eq!(jobs.len(), 2);
+        for job in &jobs {
+            assert!(
+                job_id_is_contained_child(&root, &job.id),
+                "collected id must pass containment guard: {}",
+                job.id
+            );
+        }
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -1383,17 +1425,56 @@ mod tests {
 
         assert!(
             sentinel_file.exists(),
-            "Y-20: an out-of-tree traversal id must NOT delete the sentinel"
+            "a crafted ../ meta id must not delete an out-of-tree sentinel"
         );
-        assert!(
-            sentinel_dir.exists(),
-            "Y-20: traversal target dir must survive"
-        );
-
-        match prev {
-            Some(v) => std::env::set_var("ZODER_HOME", v),
-            None => std::env::remove_var("ZODER_HOME"),
+        // The crafted jobs' on-disk directories were also NOT removed.
+        assert!(jobs_dir.join("../sentinel_outside").exists());
+        // A normal job in the same run IS still pruned (guard did not over-block).
+        make_crafted_meta_job(&jobs_dir, "pruned-normal", "pruned-normal");
+        let _ = cmd_jobs_prune(&cli, prune_args(None, None, false, false));
+        assert!(!jobs_dir.join("pruned-normal").exists());
+        if let Some(pv) = prev {
+            std::env::set_var("ZODER_HOME", pv);
+        } else {
+            std::env::remove_var("ZODER_HOME");
         }
+    }
+
+    #[test]
+    fn prune_keeps_unreadable_and_non_meta_layouts() {
+        let _lock = crate::test_env::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let prev = std::env::var("ZODER_HOME").ok();
+        let root = fresh_temp_jobs_dir();
+        let plain = root.join("plain-no-meta");
+        fs::create_dir_all(&plain).unwrap();
+        fs::write(plain.join("notes.txt"), b"keep").unwrap();
+
+        // An unreadable meta.json is skipped, never deleted.
+        let unreadable = root.join("unreadable-meta");
+        fs::create_dir_all(&unreadable).unwrap();
+        fs::write(unreadable.join("meta.json"), b"{\"id\": \"x\"}").unwrap();
+
+        // `cmd_jobs_prune` resolves the jobs dir from ZODER_HOME, so
+        // redirect it at this test's root (ENV_LOCK guards the process
+        // environment; prev is restored after the prune).
+        std::env::set_var("ZODER_HOME", &root);
+        let cli = Cli::try_parse_from(["zoder", "jobs", "prune"]).unwrap();
+        let _ = cmd_jobs_prune(&cli, prune_args(None, None, false, false));
+
+        assert!(plain.exists(), "no-meta dir must survive prune");
+        assert!(
+            unreadable.exists(),
+            "unreadable-meta dir must survive prune"
+        );
+        assert!(plain.join("notes.txt").exists());
+        if let Some(pv) = prev {
+            std::env::set_var("ZODER_HOME", pv);
+        } else {
+            std::env::remove_var("ZODER_HOME");
+        }
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -1407,6 +1488,10 @@ mod tests {
         assert_eq!(
             got[0].id, "decoy",
             "read_dir_jobs must use the containing directory name as the effective job id"
+        );
+        assert!(
+            job_id_is_contained_child(&root, &got[0].id),
+            "the effective directory-derived id must remain a direct child"
         );
         let _ = fs::remove_dir_all(&root);
     }
