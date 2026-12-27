@@ -224,7 +224,10 @@ Automatic scratch directory management prevents leaked work directories from com
 ```toml
 [scratch]
 # Root directory for scratch spaces (default: ~/.zoder/scratch)
-# Must not be on tmpfs or inside a git work tree
+# Must be an absolute path (or start with ~), resolve on disk, and
+# canonicalize: symlinked ancestors are resolved before the root is
+# recorded. Relative paths, '.', '..', '/', and missing paths are refused.
+# Must not be on tmpfs or inside a git work tree.
 root = "~/.zoder/scratch"
 
 # Maximum bytes per run before abort (0 = unlimited, default: 0)
@@ -246,7 +249,8 @@ sweep_budget_s = 30
 
 ### Environment Variables
 
-- `ZODER_SCRATCH_ROOT`: Override scratch root directory
+- `ZODER_SCRATCH_ROOT`: Override scratch root directory (same absolute-path
+  and canonicalization rules as `[scratch] root`)
 - `HIVE_JOB_ID` or `ZODER_JOB_ID`: Job identifier for lease tracking
 
 ### CLI Commands
