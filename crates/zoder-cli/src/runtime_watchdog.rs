@@ -415,15 +415,14 @@ impl Shared {
     /// already-empty directory, never agent output. Called from
     /// [`finish_ok_path`], so a command that errored or exited via a signal
     /// leaves the scratch alone.
-    pub fn cleanup_reap_scratch_on_normal_exit(&self) {
+    pub fn cleanup_reap_scratch_on_normal_exit(&self) -> usize {
         let mut guard = self
             .reap_plan
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        if let Some(plan) = guard.as_mut() {
-            plan.cleanup_owned_roots();
-        }
+        let left_roots = guard.as_mut().map_or(0, |plan| plan.cleanup_owned_roots());
         *guard = None;
+        left_roots
     }
 
     /// Record provider I/O, a tool call, or a file write. This resets only the
@@ -973,7 +972,8 @@ async fn finish_ok_path<T>(
     // already-empty directory, never agent output. Without this the scratch
     // directory leaks on EVERY successful run — the loop/review bodies never
     // reach `ReapGuard::finish` because the watchdog opened the plan directly.
-    watchdog.cleanup_reap_scratch_on_normal_exit();
+    let cleanup_left_roots = watchdog.cleanup_reap_scratch_on_normal_exit();
+    crate::reaper::report_cleanup_left_roots(cleanup_left_roots);
     restore_current(previous);
     // The command finished normally, so no diagnostic is owed any more: a
     // SIGTERM that lands after this must not wait for a dump that never comes.
