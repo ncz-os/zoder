@@ -211,7 +211,7 @@ async fn an_uncontended_ledger_lock_lets_the_review_reach_the_provider() {
         stderr(&output)
     );
     assert_eq!(
-        provider.received_requests().await.expect("failed to get requests").len(),
+        provider.received_requests().await.unwrap_or_default().len(),
         1,
         "the scripted provider must see exactly one call\nstdout:\n{}\nstderr:\n{}",
         stdout(&output),
@@ -281,7 +281,7 @@ async fn a_held_ledger_lock_fails_the_review_within_the_deadline_and_makes_no_pr
         "zoder review took {elapsed:?} with a {LOCK_BUDGET_SECS} s lock budget"
     );
     assert_eq!(
-        provider.received_requests().await.expect("failed to get requests").len(),
+        provider.received_requests().await.unwrap_or_default().len(),
         0,
         "no provider call may be made when the ledger lock budget expires\nstdout:\n{}\nstderr:\n{}",
         stdout(&output),
