@@ -1,6 +1,6 @@
 use std::fs;
 use std::path::Path;
-use zoder_core::config::{Config, PLACEHOLDER_PROVIDER_HOST};
+use zoder_core::config::Config;
 use zoder_test_support::IsolatedHome;
 
 fn write_config_json(home: &Path, body: &serde_json::Value) {
@@ -128,7 +128,6 @@ fn test_placeholder_host_filtering_in_real_provider() -> anyhow::Result<()> {
     if !errors.is_empty() {
         anyhow::bail!(errors.join("; "))
     }
-    let cfg = cfg;
 
     assert_eq!(
         cfg.real_provider_for_model("real-model").unwrap().id,
