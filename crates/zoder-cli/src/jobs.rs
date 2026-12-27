@@ -1086,7 +1086,10 @@ mod tests {
 
     #[test]
     fn prune_keeps_unreadable_and_non_meta_layouts() {
-        // A plain directory with no meta.json is skipped, never deleted.
+        let _lock = crate::test_env::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let prev = std::env::var("ZODER_HOME").ok();
         let root = fresh_temp_jobs_dir();
         let plain = root.join("plain-no-meta");
         fs::create_dir_all(&plain).unwrap();
@@ -1097,6 +1100,10 @@ mod tests {
         fs::create_dir_all(&unreadable).unwrap();
         fs::write(unreadable.join("meta.json"), b"{\"id\": \"x\"}").unwrap();
 
+        // `cmd_jobs_prune` resolves the jobs dir from ZODER_HOME, so
+        // redirect it at this test's root (ENV_LOCK guards the process
+        // environment; prev is restored after the prune).
+        std::env::set_var("ZODER_HOME", &root);
         let cli = Cli::try_parse_from(["zoder", "jobs", "prune"]).unwrap();
         let _ = cmd_jobs_prune(&cli, prune_args(None, None, false, false));
 
@@ -1106,6 +1113,11 @@ mod tests {
             "unreadable-meta dir must survive prune"
         );
         assert!(plain.join("notes.txt").exists());
+        if let Some(pv) = prev {
+            std::env::set_var("ZODER_HOME", pv);
+        } else {
+            std::env::remove_var("ZODER_HOME");
+        }
         let _ = fs::remove_dir_all(&root);
     }
 
