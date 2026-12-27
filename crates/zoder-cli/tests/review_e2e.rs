@@ -127,9 +127,9 @@ fn zoder(home: &Path) -> Command {
 
 /// A wiremock provider that answers every POST with an APPROVE verdict, plus
 /// a scoped mock whose `received_requests` counts the calls it served.
-async fn scripted_provider() -> (MockServer, wiremock::MockGuard) {
+async fn scripted_provider() -> MockServer {
     let provider = MockServer::start().await;
-    let guard = Mock::given(method("POST"))
+    Mock::given(method("POST"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
             "id": "mock",
             "object": "chat.completion",
@@ -145,9 +145,9 @@ async fn scripted_provider() -> (MockServer, wiremock::MockGuard) {
             }],
             "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
         })))
-        .mount_as_scoped(&provider)
+        .mount(&provider)
         .await;
-    (provider, guard)
+    provider
 }
 
 fn stdout(output: &Output) -> String {
@@ -194,7 +194,7 @@ fn hold_lock(path: &Path) -> (std::thread::JoinHandle<()>, std::sync::mpsc::Send
 async fn an_uncontended_ledger_lock_lets_the_review_reach_the_provider() {
     let dir = tempfile::tempdir().expect("tempdir");
     let repo = seed_repo(dir.path());
-    let (provider, mock) = scripted_provider().await;
+    let provider = scripted_provider().await;
     seed_home(dir.path(), &provider.uri());
 
     let output = zoder(dir.path())
@@ -211,7 +211,7 @@ async fn an_uncontended_ledger_lock_lets_the_review_reach_the_provider() {
         stderr(&output)
     );
     assert_eq!(
-        mock.received_requests().await.len(),
+        provider.received_requests().await.expect("failed to get requests").len(),
         1,
         "the scripted provider must see exactly one call\nstdout:\n{}\nstderr:\n{}",
         stdout(&output),
@@ -227,7 +227,7 @@ async fn an_uncontended_ledger_lock_lets_the_review_reach_the_provider() {
 async fn a_held_ledger_lock_fails_the_review_within_the_deadline_and_makes_no_provider_call() {
     let dir = tempfile::tempdir().expect("tempdir");
     let repo = seed_repo(dir.path());
-    let (provider, mock) = scripted_provider().await;
+    let provider = scripted_provider().await;
     seed_home(dir.path(), &provider.uri());
 
     let (holder, release) = hold_lock(&ledger_lock_path(dir.path()));
@@ -281,7 +281,7 @@ async fn a_held_ledger_lock_fails_the_review_within_the_deadline_and_makes_no_pr
         "zoder review took {elapsed:?} with a {LOCK_BUDGET_SECS} s lock budget"
     );
     assert_eq!(
-        mock.received_requests().await.len(),
+        provider.received_requests().await.expect("failed to get requests").len(),
         0,
         "no provider call may be made when the ledger lock budget expires\nstdout:\n{}\nstderr:\n{}",
         stdout(&output),
