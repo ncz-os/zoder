@@ -6,6 +6,8 @@
 //!    `[review].exclude` config list, and a repo-root `.zoderignore` file all
 //!    drop matching paths from the diff *and* from the size check, while
 //!    reporting how many files/bytes were dropped and which pattern matched.
+//!    A pattern with no `/` matches at any depth; a leading `/` anchors it to
+//!    the repository root (see [`glob_match`]).
 //! 2. **Chunk-aware context.** When a diff is split across several reviewer
 //!    requests, [`build_diff_map`] emits a compact, deterministic map of every
 //!    file's +/- counts and its added/removed definitions (plus rename pairs).
@@ -157,7 +159,15 @@ pub fn derived_max_chunks(max_diff_bytes: usize, max_hunk_bytes: usize) -> usize
 /// * `**` matches any number of whole segments.
 /// * A pattern with no `/` matches the path's basename at any depth
 ///   (`*.min.js` excludes `dist/app.min.js`).
-/// * A trailing `/` is treated as "this directory and everything beneath".
+/// * A leading `/` anchors the pattern to the repository root, so
+///   `/docs/*.md` matches `docs/index.md` but never `src/docs/index.md`.
+///   Without the leading `/` the same pattern matches at any depth.
+/// * A trailing `/` means "this directory and everything beneath"
+///   (`generated/` excludes `generated/a/b.json`).
+/// * A pattern containing another `/` starts at the first path segment:
+///   `generated/` matches `generated/a/b.json` but not
+///   `src/generated/a/b.json`, and `src/*.rs` matches `src/lib.rs` but not
+///   `nested/src/lib.rs`.
 pub fn glob_match(pattern: &str, path: &str) -> bool {
     let mut pat = pattern.trim().to_string();
     if pat.is_empty() {
@@ -437,9 +447,14 @@ impl ExclusionReport {
     }
 }
 
-/// Remove every diff section whose path matches one of `patterns`. Returns the
+/// Drop every diff section whose path matches one of `patterns`. Returns the
 /// filtered diff (byte-for-byte identical to the input minus the dropped
 /// sections) and a report naming the matched pattern for each dropped file.
+///
+/// Pattern semantics come from [`glob_match`]: a pattern with no `/` matches at
+/// any depth, a leading `/` anchors to the repository root, and a trailing `/`
+/// selects a directory and everything beneath it. Unanchored patterns that
+/// contain another `/` start at the first path segment.
 pub fn filter_diff(diff: &str, patterns: &[String]) -> (String, ExclusionReport) {
     let mut report = ExclusionReport::default();
     if patterns.is_empty() {
@@ -1249,6 +1264,65 @@ mod tests {
         assert!(glob_match("src/*.rs", "src/lib.rs"));
         assert!(!glob_match("src/*.rs", "src/nested/lib.rs"));
         assert!(glob_match("generated/", "generated/a/b.json"));
+    }
+
+    /// A leading `/` pins the pattern to the repository root instead of
+    /// letting it match the basename (or a trailing segment) at any depth.
+    #[test]
+    fn glob_leading_slash_anchors_to_the_repo_root() {
+        assert!(glob_match("/src/*.rs", "src/lib.rs"));
+        assert!(!glob_match("/src/*.rs", "nested/src/lib.rs"));
+        assert!(glob_match("/src/*.rs", "/src/lib.rs"));
+        assert!(glob_match("/docs/*.md", "docs/index.md"));
+        assert!(!glob_match("/docs/*.md", "src/docs/index.md"));
+        assert!(glob_match("/generated/", "generated/a/b.json"));
+        assert!(!glob_match("/generated/", "src/generated/a/b.json"));
+        // An unanchored pattern containing `/` still starts at the first path
+        // segment; the leading `/` makes that rooted match explicit.
+        assert!(!glob_match("src/*.rs", "nested/src/lib.rs"));
+        assert!(glob_match("src/*.rs", "src/lib.rs"));
+    }
+
+    /// A trailing `/` selects that directory and everything beneath it.
+    #[test]
+    fn glob_trailing_slash_selects_a_directory_and_everything_beneath() {
+        assert!(glob_match("generated/", "generated/a/b.json"));
+        assert!(glob_match("generated/", "generated/x.json"));
+        assert!(!glob_match("generated/", "generator/x.json"));
+        // Explicitly anchored directory form: root `build/` only.
+        assert!(glob_match("/build/", "build/out/app.js"));
+        assert!(!glob_match("/build/", "src/build/out/app.js"));
+    }
+
+    #[test]
+    fn filter_diff_honors_anchored_unanchored_and_directory_patterns() {
+        let d = format!(
+            "{}{}{}{}",
+            new_file("docs/index.md", "+root doc\n"),
+            new_file("src/docs/nested.md", "+nested doc\n"),
+            new_file("src/generated/x.json", "+x\n"),
+            diff_file("src/real.c", "@@ -1 +1 @@\n-old\n+new\n")
+        );
+
+        let (out, rep) = filter_diff(&d, &["/docs/*.md".to_string()]);
+        assert!(!out.contains("docs/index.md"));
+        assert!(
+            out.contains("src/docs/nested.md"),
+            "an anchored pattern must not reach a nested segment: {out}"
+        );
+        assert_eq!(rep.files.len(), 1);
+        assert_eq!(rep.files[0].pattern, "/docs/*.md");
+
+        let (out, rep) = filter_diff(&d, &["*.md".to_string()]);
+        assert!(!out.contains("docs/index.md"));
+        assert!(!out.contains("src/docs/nested.md"));
+        assert_eq!(rep.files.len(), 2);
+
+        let (out, rep) = filter_diff(&d, &["src/generated/".to_string()]);
+        assert!(!out.contains("src/generated/x.json"));
+        assert!(out.contains("src/real.c"));
+        assert_eq!(rep.files.len(), 1);
+        assert_eq!(rep.files[0].pattern, "src/generated/");
     }
 
     #[test]
