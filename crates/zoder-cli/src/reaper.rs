@@ -818,11 +818,18 @@ impl ReapPlan {
     /// caller. Called on the normal exit path
     /// ([`RuntimeWatchdog::finish_ok_path`]) and after every watchdog/signal
     /// reap; a `ReapPlan` has no `Drop`, so this is the only cleanup point.
-    /// Returns the number of owned roots left in place.
+    /// Returns the number of owned roots left in place, counting only roots
+    /// that still exist at teardown: a root already removed earlier in the
+    /// same teardown (`std::io::ErrorKind::NotFound`) is gone, not left over,
+    /// and a second pass must not report it as one.
     pub(crate) fn cleanup_owned_roots(&self) -> usize {
         self.owned_roots
             .iter()
-            .filter(|dir| std::fs::remove_dir(dir).is_err())
+            .filter(|dir| !match std::fs::remove_dir(dir) {
+                Ok(()) => true,
+                Err(ref err) if err.kind() == std::io::ErrorKind::NotFound => true,
+                Err(_) => false,
+            })
             .count()
     }
 }
@@ -2355,7 +2362,9 @@ struct TeardownReport {
     /// What the exit-path CANCEL came to. Read by the log and the tests; it is
     /// not an exit code and nothing maps it to one.
     exit_cleanup: ExitCleanup,
-    /// Owned scratch roots that could not be removed at reap time.
+    /// Owned scratch roots that could not be removed at reap time. Updated
+    /// after every round so the value is always the latest pass, not a stale
+    /// first round.
     cleanup_left_roots: usize,
 }
 
@@ -2421,6 +2430,11 @@ fn teardown_rounds(plan: &ReapPlan, grace: Duration, socket: &Path) -> TeardownR
         // session stopped: its daemon may still run on a socket inode nothing
         // can name. So it also blocks early convergence, and the loop keeps
         // reaping for every remaining round instead of declaring the run quiet.
+        // The cleanup pass runs once per round, before the convergence check,
+        // so a root the engine recreates during a later round is still seen.
+        // It is idempotent (see [`ReapPlan::cleanup_owned_roots`]): a root
+        // removed in an earlier round is gone (NotFound) and never counted
+        // again, so repeating the pass cannot inflate the count.
         let cleanup_left_roots = plan.cleanup_owned_roots();
         report.cleanup_left_roots = cleanup_left_roots;
         report_cleanup_left_roots(cleanup_left_roots);
@@ -4106,6 +4120,38 @@ mod tests {
             "a root that cannot be removed is reported"
         );
         assert!(scratch.is_file(), "the scratch root remains");
+
+        guard.finished = true;
+    }
+
+    /// A second cleanup pass after a successful removal reports zero: a root
+    /// that is already gone is not left over.
+    #[test]
+    fn a_second_cleanup_pass_after_a_removal_reports_zero() {
+        let _lock = reap_test_lock();
+        let ws = Workspace::new();
+        let mut guard = ws.begin();
+        let plan = guard.plan.clone().expect("armed guard has a plan");
+        let scratch = plan
+            .owned_roots
+            .first()
+            .cloned()
+            .expect("an owned scratch dir");
+
+        assert_eq!(
+            plan.cleanup_owned_roots(),
+            0,
+            "an empty owned scratch root is removed by the first pass"
+        );
+        assert!(
+            !scratch.exists(),
+            "the scratch root is gone after the first pass"
+        );
+        assert_eq!(
+            plan.cleanup_owned_roots(),
+            0,
+            "the second pass must not count the already-removed root as left over"
+        );
 
         guard.finished = true;
     }
