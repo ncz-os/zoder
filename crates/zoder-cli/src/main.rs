@@ -5773,13 +5773,13 @@ fn resolve_chain(cli: &Cli, eng: &Engine, health: &HealthStore) -> anyhow::Resul
                 eng.route_corpus.get(m).map(|e| e.free).unwrap_or(false) || backed.contains(m)
             };
             if is_free(&primary[0]) {
-                primary
+                primary.clone()
             } else {
                 // Same contract as the multi-link chain: if the only
                 // candidate is paid, leave the chain intact so the
                 // downstream free guard surfaces "no free model" with
                 // a real list (here, a one-item list of the paid head).
-                primary
+                primary.clone()
             }
         } else {
             primary
@@ -5820,14 +5820,22 @@ fn resolve_chain(cli: &Cli, eng: &Engine, health: &HealthStore) -> anyhow::Resul
 
     // Fix #2: --require-free filtering applies regardless of whether
     // the head came from `primary_model` (a paid preferred head) or
-    // from the scenario layer. Drop non-free links so `chain.first()`
-    // is guaranteed free; only if NOTHING free survives do we leave the
-    // chain intact, so the caller's free guard can still report the
-    // real "no free model available" condition. NOTE: scoped to
-    // `--require-free` (explicit opt-in), NOT `cfg.strict_free` — the
-    // preferred head stays the default so `strict_free`'s free-only
-    // semantics vs. a paid `primary_model` can be reconciled
-    // deliberately.
+    // from the scenario layer.
+    //
+    // If a free model exists in the candidate chain, we filter the chain
+    // to include only free models (aligned with `corpus::free_chat`
+    // semantics). This guarantees `chain.first()` is free per the backed-free set.
+    //
+    // If NO free models survive the filter (the filtered chain is empty)
+    // or if the chain contains only free models (making filtering redundant),
+    // we leave the original chain intact. This allows the downstream
+    // free guard to surface a meaningful "no free model available"
+    // error with the actual list of attempted models (the original chain),
+    // rather than an empty list.
+    //
+    // NOTE: scoped to `--require-free` (explicit opt-in), NOT `cfg.strict_free`
+    // — the preferred head stays the default so `strict_free`'s free-only
+    // semantics vs. a paid `primary_model` can be reconciled deliberately.
     let primary = if cli.require_free {
         let backed = backed_free_model_ids(eng);
         let is_free = |m: &String| {
@@ -25577,24 +25585,96 @@ model_provider = "custom.minimax"
         );
     }
 
-    /// REGRESSION TEST (Finding #19 + the ResolvedRoutes split):
-    /// `ResolvedRoutes` returns BOTH the primary chain AND the reviewer
-    /// chain so the reviewer caller can consume the scenario-derived
-    /// pool directly without the process-global cache the old code
-    /// path depended on. The cache functions
-    /// (`LAST_REVIEWER_CHAIN` / `set_last_reviewer_chain` /
-    /// `take_last_reviewer_chain`) MUST NOT exist anymore — verifying
-    /// by name lookup fails is brittle, so we check by their absence
-    /// in the public symbol surface: `ResolvedRoutes.reviewer` is the
-    /// ONLY way to get the reviewer pool now, and it's always Some.
-    ///
-    /// The strongest end-to-end assertion: even with a global
-    /// `primary_model` set, `ResolvedRoutes.reviewer` is independently
-    /// computed and NOT empty (the scenario layer has Sub/Paid candidates
-    /// to choose from, OR an empty chain when no Sub/Paid class exists
-    /// for the role). This pins the contract that the reviewer is no
-    /// longer derived from the (already-resolved) primary identity —
-    /// it's its own routing decision.
+    #[test]
+    fn require_free_chain_filtering_semantics_tests() {
+        let health = HealthStore::default();
+        let mk_model = |id: &str, free: bool| ModelEntry {
+            id: id.to_string(),
+            free,
+            route_candidate: true,
+            kind: "chat".to_string(),
+            ..Default::default()
+        };
+        // Case 1: multi-element chain, some free -> returns free_chain (filtered in place)
+        {
+            let mut corpus = Corpus::default();
+            corpus.models.push(mk_model("minimax/paid1", false));
+            corpus.models.push(mk_model("nvidia/free1", true));
+            corpus.models.push(mk_model("deepseek-ai/free2", true));
+            let cfg = fixture_cfg(Some("minimax/paid1"), None);
+            let eng = Engine::from_parts(cfg, corpus.clone());
+            let cli = Cli::try_parse_from(["zoder", "exec", "--require-free"]).unwrap();
+            let ResolvedRoutes { primary, .. } =
+                resolve_chain(&cli, &eng, &health).expect("resolve_chain failed");
+            // scn_primary will contain the fallbacks from the router.
+            // Since nvidia/ and deepseek-ai/ are in enterprise-gateway, they will be included.
+            assert_eq!(
+                primary,
+                vec!["nvidia/free1".to_string(), "deepseek-ai/free2".to_string()]
+            );
+        }
+        // Case 2: multi-element chain, none free -> returns original chain
+        {
+            let mut corpus = Corpus::default();
+            corpus.models.push(mk_model("minimax/paid1", false));
+            corpus.models.push(mk_model("minimax/paid2", false));
+            let cfg = fixture_cfg(Some("minimax/paid1"), None);
+            let eng = Engine::from_parts(cfg, corpus.clone());
+            let cli = Cli::try_parse_from(["zoder", "exec", "--require-free"]).unwrap();
+            let ResolvedRoutes { primary, .. } =
+                resolve_chain(&cli, &eng, &health).expect("resolve_chain failed");
+            assert_eq!(
+                primary,
+                vec!["minimax/paid1".to_string(), "minimax/paid2".to_string()]
+            );
+        }
+        // Case 3: multi-element chain, all free -> returns original chain
+        // (Note: this branch is functionally identical to 'filtered in place'
+        // when all elements are free, but we pin that it returns the original chain).
+        {
+            let mut corpus = Corpus::default();
+            corpus.models.push(mk_model("nvidia/free1", true));
+            corpus.models.push(mk_model("nvidia/free2", true));
+            corpus.models.push(mk_model("nvidia/free3", true));
+            let cfg = fixture_cfg(Some("nvidia/free1"), None);
+            let eng = Engine::from_parts(cfg, corpus.clone());
+            let cli = Cli::try_parse_from(["zoder", "exec", "--require-free"]).unwrap();
+            let ResolvedRoutes { primary, .. } =
+                resolve_chain(&cli, &eng, &health).expect("resolve_chain failed");
+            assert_eq!(
+                primary,
+                vec![
+                    "nvidia/free1".to_string(),
+                    "nvidia/free2".to_string(),
+                    "nvidia/free3".to_string()
+                ]
+            );
+        }
+        // Case 4: single-element chain (no-fallback), paid head -> returns paid head
+        {
+            let mut corpus = Corpus::default();
+            corpus.models.push(mk_model("paid1", false));
+            let cfg = fixture_cfg(Some("paid1"), None);
+            let eng = Engine::from_parts(cfg, corpus.clone());
+            let cli =
+                Cli::try_parse_from(["zoder", "exec", "--require-free", "--no-fallback"]).unwrap();
+            let ResolvedRoutes { primary, .. } =
+                resolve_chain(&cli, &eng, &health).expect("resolve_chain failed");
+            assert_eq!(primary, vec!["paid1".to_string()]);
+        }
+        // Case 5: single-element chain (no-fallback), free head -> returns free head
+        {
+            let mut corpus = Corpus::default();
+            corpus.models.push(mk_model("free1", true));
+            let cfg = fixture_cfg(Some("free1"), None);
+            let eng = Engine::from_parts(cfg, corpus.clone());
+            let cli =
+                Cli::try_parse_from(["zoder", "exec", "--require-free", "--no-fallback"]).unwrap();
+            let ResolvedRoutes { primary, .. } =
+                resolve_chain(&cli, &eng, &health).expect("resolve_chain failed");
+            assert_eq!(primary, vec!["free1".to_string()]);
+        }
+    }
     #[test]
     fn resolved_routes_carries_independent_reviewer_chain() {
         use zoder_core::ProviderClass;
