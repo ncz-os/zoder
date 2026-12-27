@@ -400,6 +400,7 @@ mod tests {
             estimated_cost_usd: None,
             served_model_claimed: None,
             provider_identity_verified: false,
+            fallback_chain: None,
         };
         let mut headers = reqwest::header::HeaderMap::new();
         headers.insert(
@@ -513,6 +514,7 @@ mod tests {
             estimated_cost_usd: None,
             served_model_claimed: None,
             provider_identity_verified: false,
+            fallback_chain: None,
         };
         let mut headers = reqwest::header::HeaderMap::new();
         if let Some(served) = res.telemetry.served_model.as_deref() {

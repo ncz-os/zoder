@@ -57,6 +57,9 @@ tokio = { workspace = true, features = ["rt", "macros"] }
 # `cargo test -p zoder-core`, so the gate's required assertions are
 # exercised; the integration suite is gated behind a feature so it can
 # be opted into explicitly when needed.
+#
+# To run the new overlay error tests:
+#     cargo test -p zoder-core --features integration-tests --test config_overlay_errors
 [features]
 default = []
 integration-tests = []
@@ -104,4 +107,8 @@ required-features = ["integration-tests"]
 [[test]]
 name = "hanzo_quota"
 path = "tests/hanzo_quota.rs"
+required-features = ["integration-tests"]
+[[test]]
+name = "config_overlay_errors"
+path = "tests/config_overlay_errors.rs"
 required-features = ["integration-tests"]

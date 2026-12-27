@@ -36,25 +36,106 @@ fn resolved_jobs_dir() -> PathBuf {
     agentic::jobs_dir()
 }
 
+/// Shared sentinel emitted by `jobs list`, `jobs prune`, and `perf` when the
+/// resolved jobs directory does not exist: one JSON shape (the fields below)
+/// plus one human-readable line (`human`) printed verbatim in plain mode, so
+/// scripting and log parsers have a single contract across all three commands.
+///
+/// `jobs prune` keeps its historical zero-valued `PruneReport` inside the
+/// `{report, jobs_dir, outcomes}` envelope; the shared sentinel rides
+/// alongside inside that envelope so existing prune consumers still find
+/// `report.removed` and friends.
+#[derive(Serialize)]
+struct MissingJobsDirReport {
+    command: &'static str,
+    status: &'static str,
+    jobs_dir: String,
+    human: String,
+}
+
+fn missing_jobs_dir_report(dir: &Path, command: &'static str) -> MissingJobsDirReport {
+    MissingJobsDirReport {
+        command,
+        status: "no_jobs_dir",
+        jobs_dir: dir.display().to_string(),
+        human: format!("no jobs dir at {d}; no records", d = dir.display()),
+    }
+}
+
+/// Plain-mode rendering: prints exactly `report.human`.
+fn print_missing_jobs_dir_human(report: &MissingJobsDirReport) {
+    println!("{}", report.human);
+}
+
+/// JSON-mode rendering for `jobs list` and `perf`: the sentinel object alone.
+fn print_missing_jobs_dir_json(report: &MissingJobsDirReport) -> anyhow::Result<()> {
+    println!("{}", serde_json::to_string_pretty(report)?);
+    Ok(())
+}
+
+/// JSON-mode rendering for `jobs prune`: the shared sentinel nested inside
+/// the historical `{report, jobs_dir, outcomes}` envelope, with the real
+/// zero-valued `PruneReport` (dry-run aware) so existing automation keeps
+/// parsing that schema.
+fn missing_jobs_dir_prune_payload(
+    report: &MissingJobsDirReport,
+    dry_run: bool,
+) -> serde_json::Value {
+    serde_json::json!({
+        "report": PruneReport {
+            removed: 0,
+            bytes_reclaimed: 0,
+            skipped_running: 0,
+            kept_by_keep: 0,
+            dry_run,
+        },
+        "jobs_dir": report.jobs_dir,
+        "outcomes": [],
+        "sentinel": report,
+    })
+}
+
+fn print_missing_jobs_dir_prune_json(
+    report: &MissingJobsDirReport,
+    dry_run: bool,
+) -> anyhow::Result<()> {
+    let payload = missing_jobs_dir_prune_payload(report, dry_run);
+    println!("{}", serde_json::to_string_pretty(&payload)?);
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Duration parsing — keep it small. Accepted shapes:
-//   30s, 5m, 24h, 7d
+//   30s, 5m, 24h, 7d, 2w
 // Returns the parsed chrono::Duration (positive) or a friendly error so
 // the caller (`cmd_jobs_prune`) can surface a clap-like usage hint.
 // ---------------------------------------------------------------------------
 
+/// Suffix -> constructor, largest unit first (`w`/`d`/`h`/`m`/`s`).
+type DurationCtor = fn(i64) -> Duration;
+
+/// Unit suffix accepted by `parse_duration`, largest first. Kept in one
+/// place so the accept list and the error hint stay in sync.
+const DURATION_UNITS: [(&str, DurationCtor); 5] = [
+    ("w", Duration::weeks),
+    ("d", Duration::days),
+    ("h", Duration::hours),
+    ("m", Duration::minutes),
+    ("s", Duration::seconds),
+];
+
 /// Parse a short duration token (`<n><unit>`) into a positive `Duration`.
-/// Whitespace is trimmed. Unit is required and case-sensitive (`d`/`h`/
-/// `m`/`s`); everything else is rejected so a typo never silently means
-/// "prune nothing" (which is the dangerous failure mode of an over-
-/// permissive parser).
+/// Whitespace is trimmed. Unit is required and case-sensitive
+/// (`w`/`d`/`h`/`m`/`s`, see `DURATION_UNITS`); everything else is rejected
+/// so a typo never silently means "prune nothing" (which is the dangerous
+/// failure mode of an over-permissive parser).
 pub(crate) fn parse_duration(s: &str) -> anyhow::Result<Duration> {
     let s = s.trim();
     if s.is_empty() {
         return Err(anyhow!("duration must not be empty"));
     }
     let (num, unit) = s.split_at(s.find(|c: char| !c.is_ascii_digit()).ok_or_else(|| {
-        anyhow!("missing unit in duration {s:?}; expected e.g. `7d`, `24h`, `30m`, `60s`")
+        anyhow!("missing unit in duration {s:?}; expected e.g. `2w`, `7d`, `24h`, `30m`, `60s`")
     })?);
     let n: i64 = num.parse().with_context(|| {
         format!("invalid duration {s:?}: numeric part {num:?} is not an integer")
@@ -62,25 +143,27 @@ pub(crate) fn parse_duration(s: &str) -> anyhow::Result<Duration> {
     if n <= 0 {
         return Err(anyhow!("duration must be positive: {s:?}"));
     }
-    let d = match unit {
-        "s" => Duration::seconds(n),
-        "m" => Duration::minutes(n),
-        "h" => Duration::hours(n),
-        "d" => Duration::days(n),
-        other => {
-            return Err(anyhow!(
-                "unknown duration unit {other:?} in {s:?}; expected one of `s`/`m`/`h`/`d`"
-            ));
-        }
-    };
+    let d = DURATION_UNITS
+        .iter()
+        .find(|(u, _)| *u == unit)
+        .map(|(_, to_duration)| to_duration(n))
+        .ok_or_else(|| {
+            let accepted = DURATION_UNITS
+                .iter()
+                .map(|(u, _)| format!("`{u}`"))
+                .collect::<Vec<_>>()
+                .join("/");
+            anyhow!("unknown duration unit {unit:?} in {s:?}; expected one of {accepted}")
+        })?;
     Ok(d)
 }
 
-/// Render a positive `Duration` in the most-natural unit we have. Used
-/// for both the "age" column on `jobs list` and the default-retention
-/// banner on `jobs prune`. Negative values are normalized to `0s` so a
-/// clock skew on `started` (or our own test fixtures that backdate
-/// timestamps) still prints something readable.
+/// Render a positive `Duration` in the most-natural unit we have: seconds
+/// under a minute, minutes under an hour, hours under a day, days under a
+/// week, weeks above that. Used for both the "age" column on `jobs list`
+/// and the default-retention banner on `jobs prune`. Negative values are
+/// normalized to `0s` so a clock skew on `started` (or our own test fixtures
+/// that backdate timestamps) still prints something readable.
 fn human_age(d: Duration) -> String {
     let secs = d.num_seconds().max(0);
     if secs < 60 {
@@ -104,12 +187,24 @@ fn human_age(d: Duration) -> String {
             format!("{h}h{r}m")
         };
     }
-    let days = secs / 86_400;
-    let r = (secs % 86_400) / 3600;
+    if secs < 604_800 {
+        let days = secs / 86_400;
+        let r = (secs % 86_400) / 3600;
+        return if r == 0 {
+            format!("{days}d")
+        } else {
+            format!("{days}d{r}h")
+        };
+    }
+    // >= 1 week: render the whole span in weeks rather than collapsing into
+    // something like `21d3h`, so a 3-week-old job prints `3w` and a 10-day
+    // job prints `1w3d`.
+    let weeks = secs / 604_800;
+    let r = (secs % 604_800) / 86_400;
     if r == 0 {
-        format!("{days}d")
+        format!("{weeks}w")
     } else {
-        format!("{days}d{r}h")
+        format!("{weeks}w{r}d")
     }
 }
 
@@ -117,76 +212,217 @@ fn human_age(d: Duration) -> String {
 // Liveness — used as a SECOND line of defense alongside `status ==
 // "running"`. A crashed worker may leave a `running` meta behind; we
 // refuse to prune such a dir regardless until either the meta is
-// updated to a terminal state OR the pid is confirmed gone. (`kill(pid,
-// 0)` returns 0 only if the process exists; on most platforms it also
-// requires the same uid — close enough for our threat model since the
-// jobs dir is owned by the invoking user.)
+// updated to a terminal state OR the pid is confirmed gone.
+//
+// Unix: `kill(pid, 0)` errno classification.
+// Windows: `OpenProcess` + `GetExitCodeProcess` with `STILL_ACTIVE` check.
+//
+// Both return `PidAliveOutcome` so callers see the same facts regardless
+// of platform:
+//   * OutOfRange  — pid does not fit into a native signed pid (treat as stale)
+//   * NonPositive — pid is 0 or negative (probe-target ambiguity)
+//   * NotAlive    — probe conclusively said dead
+//   * Alive       — confirmed alive
+//   * Denied      — process exists but permission denied (conservatively alive)
+//   * ProbeFailure— transient error; conservatively treated as alive so an
+//                   interrupted probe never prunes a live worker
+//
+// Conservative rule: when a probe fails (Denied, ProbeFailure, or platform
+// unknown), we conservatively treat the pid as alive so that an interrupted
+// or uncertain probe can never prune an active worker.
 // ---------------------------------------------------------------------------
 
+/// Outcome of a pid liveness probe, normalized across Unix and Windows.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub(crate) enum PidAliveOutcome {
+    /// Pid does not fit into a native signed pid type; treat as stale.
+    OutOfRange,
+    /// Pid is 0 or negative; ambiguous probe target; treat as stale.
+    NonPositive,
+    /// Pid confirmed dead (ESRCH on Unix; non-STILL_ACTIVE or invalid handle on Windows).
+    NotAlive,
+    /// Pid confirmed alive.
+    Alive,
+    /// Process exists but permission denied (EPERM on Unix; ERROR_ACCESS_DENIED on
+    /// Windows); conservatively treated as alive.
+    Denied,
+    /// Transient probe failure; conservatively treated as alive so an
+    /// interrupted probe never prunes a live worker.
+    ProbeFailure,
+}
+
+impl PidAliveOutcome {
+    /// Returns true unless the probe conclusively said not-alive.
+    /// Conservative default: `Denied` and `ProbeFailure` are treated as alive.
+    pub(crate) fn is_alive_or_uncertain(self) -> bool {
+        !matches!(self, Self::NotAlive | Self::OutOfRange | Self::NonPositive)
+    }
+}
+
+/// Probe pid liveness. Unix uses `kill(pid, 0)` with errno classification;
+/// Windows uses `OpenProcess` + `GetExitCodeProcess`. Both classify into the
+/// same outcome set so platform-specific edge cases remain comparable.
 #[cfg(unix)]
-pub(crate) fn pid_alive(pid: u32) -> bool {
-    // `libc::pid_t` is a SIGNED `i32` on every unix we care about
-    // (Linux + macOS). `kill(pid, 0)` accepts that signed pid, but with
-    // these SPECIAL values that would NOT mean "probe this pid":
-    //
-    //   0  → "every process in my process group"
-    //   -1 → "every process I'm allowed to signal" (returns EPERM, which
-    //        our classification would mistake for "alive")
-    //   any negative → "process group |pid|" (a group, not a single pid)
-    //
-    // When the recorded pid doesn't fit into `i32` we can't probe it at
-    // all. Treat it as "definitely not alive" — it's a stale meta from
-    // before a pid wrap, and we should not refuse to prune on that
-    // account.
+pub(crate) fn probe_pid(pid: u32) -> PidAliveOutcome {
+    // `libc::pid_t` is a signed `i32`. Special values that would not probe
+    // a single process:
+    //   0        — every process in my process group
+    //   -1       — every process I'm allowed to signal (returns EPERM)
+    //   negative — process group |pid|, not a single pid
     let Ok(signed) = i32::try_from(pid) else {
-        return false;
+        return PidAliveOutcome::OutOfRange;
     };
     if signed <= 0 {
-        return false;
+        return PidAliveOutcome::NonPositive;
     }
     // SAFETY: `kill(pid, 0)` is a no-op signal; it only probes existence.
-    // We never block on it.
     let r = unsafe { libc::kill(signed as libc::pid_t, 0) };
     if r == 0 {
-        return true;
+        PidAliveOutcome::Alive
+    } else {
+        let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        if err == libc::EPERM {
+            PidAliveOutcome::Denied
+        } else if err == libc::ESRCH {
+            PidAliveOutcome::NotAlive
+        } else {
+            PidAliveOutcome::ProbeFailure
+        }
     }
-    // ESRCH = no such process; EPERM = exists but not ours — both mean "live
-    // from the kernel's point of view". Anything else (EINTR on a signal,
-    // etc.) we conservatively treat as "alive" so a transient kernel hiccup
-    // can never prune an active worker.
-    let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
-    err == libc::EPERM
 }
 
 #[cfg(windows)]
-pub(crate) fn pid_alive(pid: u32) -> bool {
+pub(crate) fn probe_pid(pid: u32) -> PidAliveOutcome {
     use windows_sys::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
     use windows_sys::Win32::System::Threading::{
         GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
     };
+    // Pid 0 is the idle/System process; OpenProcess(0) does not probe it.
     if pid == 0 {
-        return false;
+        return PidAliveOutcome::NonPositive;
     }
-    // SAFETY: plain handle open, query and close; the handle is never used
-    // after `CloseHandle`.
+    // SAFETY: plain handle open, query, and close; handle is never reused.
     unsafe {
         let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
         if handle.is_null() {
-            // Access denied means the process exists but is not ours: live.
-            // Anything else (no such pid) means it is gone.
-            return std::io::Error::last_os_error().raw_os_error() == Some(5);
+            let err = std::io::Error::last_os_error().raw_os_error();
+            if err == Some(5) {
+                // ERROR_ACCESS_DENIED: process exists but is not ours.
+                PidAliveOutcome::Denied
+            } else {
+                PidAliveOutcome::NotAlive
+            }
+        } else {
+            let mut code: u32 = 0;
+            let ok = GetExitCodeProcess(handle, &mut code);
+            CloseHandle(handle);
+            if ok == 0 {
+                PidAliveOutcome::ProbeFailure
+            } else if code == STILL_ACTIVE as u32 {
+                PidAliveOutcome::Alive
+            } else {
+                PidAliveOutcome::NotAlive
+            }
         }
-        let mut code: u32 = 0;
-        let ok = GetExitCodeProcess(handle, &mut code);
-        CloseHandle(handle);
-        // A failed query is treated as alive, like the Unix probe.
-        ok == 0 || code == STILL_ACTIVE as u32
     }
 }
 
 #[cfg(not(any(unix, windows)))]
-pub(crate) fn pid_alive(_pid: u32) -> bool {
-    true
+pub(crate) fn probe_pid(_pid: u32) -> PidAliveOutcome {
+    // Platform unknown: conservatively treat as alive.
+    PidAliveOutcome::Alive
+}
+
+/// Thin wrapper returning just a boolean for `is_terminal`.
+pub(crate) fn pid_alive(pid: u32) -> bool {
+    probe_pid(pid).is_alive_or_uncertain()
+}
+
+#[cfg(test)]
+mod pid_probe_tests {
+    use super::{is_terminal, pid_alive, probe_pid, PidAliveOutcome};
+    use crate::agentic::JobMeta;
+    use chrono::Utc;
+
+    fn test_meta(pid: u32) -> JobMeta {
+        JobMeta {
+            id: "test".to_string(),
+            kind: "loop".to_string(),
+            status: "done".to_string(),
+            cwd: String::new(),
+            pid,
+            started: Utc::now(),
+            finished: Some(Utc::now()),
+        }
+    }
+
+    /// Pure classification: only NotAlive / OutOfRange / NonPositive are
+    /// conclusive-stale; Denied and ProbeFailure stay conservatively alive.
+    #[test]
+    fn outcome_classification_is_consistent() {
+        assert!(PidAliveOutcome::Alive.is_alive_or_uncertain());
+        assert!(PidAliveOutcome::Denied.is_alive_or_uncertain());
+        assert!(PidAliveOutcome::ProbeFailure.is_alive_or_uncertain());
+        assert!(!PidAliveOutcome::NotAlive.is_alive_or_uncertain());
+        assert!(!PidAliveOutcome::OutOfRange.is_alive_or_uncertain());
+        assert!(!PidAliveOutcome::NonPositive.is_alive_or_uncertain());
+    }
+
+    /// Pid 0 is never a single-process target on either platform.
+    #[test]
+    fn probe_pid_zero_returns_non_positive() {
+        assert_eq!(probe_pid(0), PidAliveOutcome::NonPositive);
+    }
+
+    /// This test process's own pid is always probeable and alive.
+    #[test]
+    fn probe_pid_current_process_returns_alive() {
+        assert_eq!(probe_pid(std::process::id()), PidAliveOutcome::Alive);
+    }
+
+    /// The boolean wrapper preserves the shared outcome contract.
+    #[test]
+    fn pid_alive_wrapper_matches_outcome() {
+        assert!(pid_alive(std::process::id()));
+        assert!(!pid_alive(0));
+        #[cfg(unix)]
+        assert!(!pid_alive(2_147_483_648));
+    }
+
+    /// A pid above i32::MAX cannot be probed on Unix and is treated stale.
+    #[cfg(unix)]
+    #[test]
+    fn probe_pid_out_of_range_returns_out_of_range() {
+        assert_eq!(probe_pid(2_147_483_648), PidAliveOutcome::OutOfRange);
+    }
+
+    /// A pid in the valid signed range but almost certainly unused is
+    /// conclusively not alive (ESRCH) or denied (EPERM) — never conservatively
+    /// alive.
+    #[cfg(unix)]
+    #[test]
+    fn probe_pid_unused_pid_is_not_alive() {
+        let outcome = probe_pid(2_147_483_647);
+        assert!(
+            matches!(outcome, PidAliveOutcome::NotAlive | PidAliveOutcome::Denied),
+            "unused pid should be NotAlive or Denied, got {outcome:?}"
+        );
+    }
+
+    /// `is_terminal` consumes the shared contract: a finished job whose pid
+    /// is live is kept; one whose pid is probeably stale is pruned.
+    #[test]
+    fn is_terminal_respects_pid_probe() {
+        // Live pid with finished status → kept.
+        assert!(!is_terminal(&test_meta(std::process::id())));
+
+        // Pid 0 with finished status → pruned on every platform.
+        assert!(is_terminal(&test_meta(0)));
+
+        // Unix: out-of-range pid → pruned.
+        #[cfg(unix)]
+        assert!(is_terminal(&test_meta(2_147_483_648)));
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -324,8 +560,16 @@ fn build_rows(jobs: &[JobMeta], now: DateTime<Utc>) -> Vec<JobListRow> {
         .collect()
 }
 
-pub(crate) fn cmd_jobs_list(_cli: &crate::Cli, all: bool) -> anyhow::Result<()> {
+pub(crate) fn cmd_jobs_list(cli: &crate::Cli, all: bool) -> anyhow::Result<()> {
     let dir = resolved_jobs_dir();
+    if !dir.exists() {
+        let report = missing_jobs_dir_report(&dir, "jobs list");
+        if cli.json {
+            return print_missing_jobs_dir_json(&report);
+        }
+        print_missing_jobs_dir_human(&report);
+        return Ok(());
+    }
     let now = Utc::now();
     // zoder#19: the cwd filter hid RUNNING jobs whose cwd differed from the
     // caller's, so a fan-out could not discover its own work. The first fix
@@ -358,7 +602,7 @@ pub(crate) fn cmd_jobs_list(_cli: &crate::Cli, all: bool) -> anyhow::Result<()> 
 
     let rows = build_rows(&all_jobs, now);
 
-    if _cli.json {
+    if cli.json {
         println!("{}", serde_json::to_string_pretty(&rows)?);
         return Ok(());
     }
@@ -383,6 +627,9 @@ struct PruneOutcome {
 #[derive(Debug, PartialEq, Eq)]
 enum PruneResult {
     Removed,
+    /// A symlink or plain file at the top-level job path was unlinked rather
+    /// than treated as a directory.
+    RemovedLeaf,
     DryRun,
     /// Failed to remove (permissions, vanished between read & delete, etc.) —
     /// surfacing this in the report lets operators see it without making the
@@ -437,9 +684,18 @@ fn dir_bytes(path: &Path) -> u64 {
     total
 }
 
+/// Result returned by `remove_recursive`: real directories use
+/// `std::fs::remove_dir_all`, while symlinks and plain files at the top level
+/// are unlinked without following their targets.
+#[derive(Debug, PartialEq, Eq)]
+enum RemovalResult {
+    Directory,
+    Leaf,
+}
+
 /// Recursively delete `path`. Used after we already confirmed we're in a
 /// job dir under `resolved_jobs_dir()` and that the meta says terminal.
-fn remove_recursive(path: &Path) -> std::io::Result<()> {
+fn remove_recursive(path: &Path) -> std::io::Result<RemovalResult> {
     // W11: for the directory case use `std::fs::remove_dir_all`, which since
     // Rust 1.58 is implemented with `openat(O_NOFOLLOW)` / `unlinkat` and is
     // TOCTOU-SAFE — a concurrent same-uid process cannot swap an in-tree
@@ -457,9 +713,11 @@ fn remove_recursive(path: &Path) -> std::io::Result<()> {
     // still has only the link removed, not its target's contents.
     let meta = std::fs::symlink_metadata(path)?;
     if meta.file_type().is_symlink() || !meta.is_dir() {
-        return std::fs::remove_file(path);
+        std::fs::remove_file(path)?;
+        return Ok(RemovalResult::Leaf);
     }
-    std::fs::remove_dir_all(path)
+    std::fs::remove_dir_all(path)?;
+    Ok(RemovalResult::Directory)
 }
 
 /// Y-20 defense in depth: job readers canonicalize `id` to the on-disk
@@ -488,18 +746,11 @@ pub(crate) fn cmd_jobs_prune(cli: &crate::Cli, args: JobsPruneArgs) -> anyhow::R
 
     // --- guard: the jobs dir must exist; nothing to prune otherwise. --------
     if !dir.exists() {
-        let report = PruneReport {
-            removed: 0,
-            bytes_reclaimed: 0,
-            skipped_running: 0,
-            kept_by_keep: 0,
-            dry_run: args.dry_run,
-        };
+        let report = missing_jobs_dir_report(&dir, "jobs prune");
         if args.json {
-            println!("{}", serde_json::to_string_pretty(&report)?);
-        } else {
-            println!("no jobs dir at {}; nothing to prune", dir.display());
+            return print_missing_jobs_dir_prune_json(&report, args.dry_run);
         }
+        print_missing_jobs_dir_human(&report);
         return Ok(());
     }
 
@@ -595,7 +846,7 @@ pub(crate) fn cmd_jobs_prune(cli: &crate::Cli, args: JobsPruneArgs) -> anyhow::R
         // otherwise we'd unfairly fail a run that successfully cleaned up
         // most of the set.
         match remove_recursive(&job_path) {
-            Ok(()) => {
+            Ok(RemovalResult::Directory) => {
                 removed_count += 1;
                 bytes_reclaimed += bytes;
                 outcomes.push(PruneOutcome {
@@ -603,6 +854,16 @@ pub(crate) fn cmd_jobs_prune(cli: &crate::Cli, args: JobsPruneArgs) -> anyhow::R
                     dir: job_path,
                     bytes,
                     result: PruneResult::Removed,
+                });
+            }
+            Ok(RemovalResult::Leaf) => {
+                removed_count += 1;
+                bytes_reclaimed += bytes;
+                outcomes.push(PruneOutcome {
+                    id: m.id.clone(),
+                    dir: job_path,
+                    bytes,
+                    result: PruneResult::RemovedLeaf,
                 });
             }
             Err(e) => {
@@ -646,6 +907,9 @@ pub(crate) fn cmd_jobs_prune(cli: &crate::Cli, args: JobsPruneArgs) -> anyhow::R
             "outcomes": outcomes.iter().map(|o| -> serde_json::Value {
                 let result = match &o.result {
                     PruneResult::Removed => serde_json::Value::String("removed".to_string()),
+                    PruneResult::RemovedLeaf => {
+                        serde_json::Value::String("removed-leaf".to_string())
+                    }
                     PruneResult::DryRun => serde_json::Value::String("would-remove".to_string()),
                     PruneResult::KeptByKeep => serde_json::Value::String("kept-by-keep".to_string()),
                     PruneResult::Error(msg) => serde_json::json!({"error": msg}),
@@ -685,14 +949,16 @@ pub(crate) fn cmd_jobs_prune(cli: &crate::Cli, args: JobsPruneArgs) -> anyhow::R
         // dry-run-printed); running-skips + keep-floor are summarized
         // above.
         println!("  targeted:");
-        for o in outcomes
-            .iter()
-            .filter(|o| matches!(o.result, PruneResult::Removed | PruneResult::DryRun))
-        {
-            let tag = if args.dry_run {
-                "would-remove"
-            } else {
-                "removed"
+        for o in outcomes.iter().filter(|o| {
+            matches!(
+                o.result,
+                PruneResult::Removed | PruneResult::RemovedLeaf | PruneResult::DryRun
+            )
+        }) {
+            let tag = match &o.result {
+                PruneResult::DryRun => "would-remove",
+                PruneResult::RemovedLeaf => "removed-leaf",
+                _ => "removed",
             };
             println!("    - {}  ({} bytes)  [{}]", o.id, o.bytes, tag);
         }
@@ -865,6 +1131,14 @@ fn pct(num: u64, den: u64) -> String {
 
 pub(crate) fn cmd_perf(_cli: &crate::Cli, json: bool) -> anyhow::Result<()> {
     let dir = resolved_jobs_dir();
+    if !dir.exists() {
+        let report = missing_jobs_dir_report(&dir, "perf");
+        if json {
+            return print_missing_jobs_dir_json(&report);
+        }
+        print_missing_jobs_dir_human(&report);
+        return Ok(());
+    }
     let (authors, reviewers) = collect_perf(&dir);
 
     if authors.is_empty() && reviewers.is_empty() {
@@ -1201,12 +1475,32 @@ mod tests {
         #[cfg(unix)]
         std::os::unix::fs::symlink(external.path(), job.join("link")).unwrap();
 
-        remove_recursive(&job).unwrap();
+        let result = remove_recursive(&job).unwrap();
+        assert_eq!(result, RemovalResult::Directory);
         assert!(!job.exists(), "the job dir itself is removed");
         assert!(
             external_file.exists(),
             "Y-21/W11: symlink target contents must survive (only the link is              removed) — remove_dir_all unlinks symlink entries as leaves, it              does not follow them"
         );
+    }
+
+    #[test]
+    fn remove_recursive_reports_top_level_leaf_shape() {
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("target");
+        fs::write(&target, b"keep").unwrap();
+
+        let link = root.path().join("job-link");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let file = root.path().join("job-file");
+        fs::write(&file, b"leaf").unwrap();
+
+        assert_eq!(remove_recursive(&link).unwrap(), RemovalResult::Leaf);
+        assert_eq!(remove_recursive(&file).unwrap(), RemovalResult::Leaf);
+        assert!(link.symlink_metadata().is_err(), "symlink leaf was removed");
+        assert!(!file.exists(), "plain-file leaf was removed");
+        assert!(target.exists(), "symlink target was not followed");
     }
 
     // ---- parse_duration --------------------------------------------------
@@ -1217,6 +1511,8 @@ mod tests {
         assert_eq!(parse_duration("5m").unwrap(), Duration::minutes(5));
         assert_eq!(parse_duration("24h").unwrap(), Duration::hours(24));
         assert_eq!(parse_duration("7d").unwrap(), Duration::days(7));
+        // Week form: `--older-than 2w` was previously rejected.
+        assert_eq!(parse_duration("2w").unwrap(), Duration::weeks(2));
         // Whitespace toleration.
         assert_eq!(parse_duration("  9m  ").unwrap(), Duration::minutes(9));
     }
@@ -1228,8 +1524,16 @@ mod tests {
         // Negative / zero.
         assert!(parse_duration("0d").is_err());
         assert!(parse_duration("-3h").is_err());
-        // Unknown unit.
+        assert!(parse_duration("0w").is_err());
+        assert!(parse_duration("-1w").is_err());
+        // Unknown unit (including the year suffix `y`, which stays unhandled
+        // rather than silently widening the accepted set).
         assert!(parse_duration("7y").is_err());
+        assert!(parse_duration("7wk").is_err());
+        // Units are case-sensitive: `W` / `H` / `M` are not accepted aliases.
+        assert!(parse_duration("2W").is_err());
+        assert!(parse_duration("3H").is_err());
+        assert!(parse_duration("5M").is_err());
         // Empty.
         assert!(parse_duration("").is_err());
         // Garbage.
@@ -1254,6 +1558,13 @@ mod tests {
         );
         assert_eq!(human_age(Duration::days(2)), "2d");
         assert_eq!(human_age(Duration::days(2) + Duration::hours(3)), "2d3h");
+        // Week scale: anything >= 1 week renders in weeks, not raw days.
+        assert_eq!(human_age(Duration::days(6) + Duration::hours(23)), "6d23h");
+        assert_eq!(human_age(Duration::days(7)), "1w");
+        assert_eq!(human_age(Duration::days(10) + Duration::hours(3)), "1w3d");
+        assert_eq!(human_age(Duration::weeks(3)), "3w");
+        assert_eq!(human_age(Duration::weeks(3) + Duration::hours(30)), "3w1d");
+        assert_eq!(human_age(Duration::weeks(52)), "52w");
     }
 
     // ---- collect_jobs / build_rows ---------------------------------------
@@ -1327,6 +1638,68 @@ mod tests {
         // the "recent enough" rows because the bounds are tight.
         assert!(by_id("ok").age.contains('m') || by_id("ok").age.contains('h'));
         let _ = fs::remove_dir_all(&root);
+    }
+
+    // ---- missing jobs-dir report shape -----------------------------------
+
+    #[test]
+    fn missing_jobs_dir_report_has_shared_shape() {
+        let dir = Path::new("/tmp/missing-zoder-jobs");
+        let report = missing_jobs_dir_report(dir, "jobs list");
+
+        assert_eq!(report.command, "jobs list");
+        assert_eq!(report.status, "no_jobs_dir");
+        assert_eq!(report.jobs_dir, "/tmp/missing-zoder-jobs");
+        assert_eq!(
+            report.human,
+            "no jobs dir at /tmp/missing-zoder-jobs; no records"
+        );
+
+        let parsed = serde_json::to_value(&report).expect("missing-directory report serializes");
+        assert_eq!(parsed["command"], "jobs list");
+        assert_eq!(parsed["status"], "no_jobs_dir");
+        assert_eq!(parsed["jobs_dir"], "/tmp/missing-zoder-jobs");
+        assert_eq!(parsed["human"], report.human);
+    }
+
+    #[test]
+    fn jobs_list_prune_and_perf_missing_dir_share_same_shape() {
+        let dir = Path::new("/tmp/missing-zoder-jobs");
+        for (cmd, shared_status) in [
+            ("jobs list", "no_jobs_dir"),
+            ("jobs prune", "no_jobs_dir"),
+            ("perf", "no_jobs_dir"),
+        ] {
+            let report = missing_jobs_dir_report(dir, cmd);
+            let v = serde_json::to_value(&report).expect("sentinel serializes");
+            assert_eq!(v["command"], cmd);
+            assert_eq!(v["status"], shared_status);
+            assert_eq!(v["jobs_dir"], "/tmp/missing-zoder-jobs");
+            assert_eq!(
+                v["human"],
+                "no jobs dir at /tmp/missing-zoder-jobs; no records"
+            );
+        }
+    }
+
+    #[test]
+    fn prune_missing_dir_json_preserves_prune_report_fields() {
+        let dir = Path::new("/tmp/missing-zoder-jobs");
+        let report = missing_jobs_dir_report(dir, "jobs prune");
+        for dry_run in [false, true] {
+            let payload = missing_jobs_dir_prune_payload(&report, dry_run);
+
+            // Historical prune consumers keep finding their zero-valued report.
+            assert_eq!(payload["report"]["removed"], 0);
+            assert_eq!(payload["report"]["bytes_reclaimed"], 0);
+            assert_eq!(payload["report"]["skipped_running"], 0);
+            assert_eq!(payload["report"]["kept_by_keep"], 0);
+            assert_eq!(payload["report"]["dry_run"], dry_run);
+            // The shared sentinel rides alongside.
+            assert_eq!(payload["sentinel"]["command"], "jobs prune");
+            assert_eq!(payload["sentinel"]["status"], "no_jobs_dir");
+            assert_eq!(payload["outcomes"], serde_json::json!([]));
+        }
     }
 
     // ---- render_table: shape ---------------------------------------------
@@ -1890,7 +2263,40 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn prune_report_marks_removed_symlink_and_plain_file_leaves() {
+        let _lock = crate::test_env::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let prev = std::env::var("ZODER_HOME").ok();
+        let home = tempfile::tempdir().unwrap();
+        std::env::set_var("ZODER_HOME", home.path());
+        let jobs_dir = home.path().join("jobs");
+        fs::create_dir_all(&jobs_dir).unwrap();
+
+        let target = jobs_dir.join("prune-target");
+        fs::write(&target, b"keep").unwrap();
+        let link = jobs_dir.join("prune-link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let file = jobs_dir.join("prune-file");
+        fs::write(&file, b"leaf").unwrap();
+
+        assert_eq!(remove_recursive(&link).unwrap(), RemovalResult::Leaf);
+        assert_eq!(remove_recursive(&file).unwrap(), RemovalResult::Leaf);
+        assert!(link.symlink_metadata().is_err());
+        assert!(!file.exists());
+        assert!(target.exists());
+
+        match prev {
+            Some(v) => std::env::set_var("ZODER_HOME", v),
+            None => std::env::remove_var("ZODER_HOME"),
+        }
+    }
+
     /// `--older-than 24h` keeps a 2h finished job and prunes a 30d job.
+    /// The same boundary applies to the week form: `2w` must parse and filter
+    /// by age rather than aborting the command with an unknown-unit error.
     #[test]
     fn prune_older_than_filters_by_age() {
         let _lock = crate::test_env::ENV_LOCK
@@ -1920,6 +2326,92 @@ mod tests {
         assert!(
             !after.contains("old"),
             "30d-old finished job must be pruned under --older-than 24h; after={after:?}"
+        );
+
+        match prev {
+            Some(v) => std::env::set_var("ZODER_HOME", v),
+            None => std::env::remove_var("ZODER_HOME"),
+        }
+    }
+
+    /// Week-scale end-to-end: `--older-than 2w` parses, prunes a 30d job,
+    /// keeps a 10d job, and still never touches the running set.
+    #[test]
+    fn prune_older_than_accepts_weeks() {
+        let _lock = crate::test_env::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let prev = std::env::var("ZODER_HOME").ok();
+        let home = tempfile::tempdir().unwrap();
+        let home_path = home.path().to_path_buf();
+        std::env::set_var("ZODER_HOME", &home_path);
+        let jobs_dir = home_path.join("jobs");
+        fs::create_dir_all(&jobs_dir).unwrap();
+        let _recent = make_job(&jobs_dir, "w-young", "done", 999_310, Duration::days(10), 8);
+        let _ancient = make_job(&jobs_dir, "w-old", "done", 999_311, Duration::days(30), 8);
+        let _live = make_job(
+            &jobs_dir,
+            "w-running",
+            "running",
+            std::process::id(),
+            Duration::days(30),
+            8,
+        );
+
+        let cli = Cli::try_parse_from(["zoder", "jobs", "prune", "--older-than", "2w"]).unwrap();
+        cmd_jobs_prune(&cli, prune_args(None, Some("2w"), false, false)).expect("prune ok");
+
+        let after: std::collections::HashSet<String> = fs::read_dir(&jobs_dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        assert!(
+            after.contains("w-young"),
+            "10d-old finished job must survive --older-than 2w; after={after:?}"
+        );
+        assert!(
+            !after.contains("w-old"),
+            "30d-old finished job must be pruned under --older-than 2w; after={after:?}"
+        );
+        assert!(
+            after.contains("w-running"),
+            "running job must survive --older-than 2w regardless of age; after={after:?}"
+        );
+
+        match prev {
+            Some(v) => std::env::set_var("ZODER_HOME", v),
+            None => std::env::remove_var("ZODER_HOME"),
+        }
+    }
+
+    /// An unsupported unit still fails before anything is removed — the
+    /// unknown-unit guard predates the `w` addition and must not regress.
+    #[test]
+    fn prune_older_than_rejects_unknown_unit() {
+        let _lock = crate::test_env::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let prev = std::env::var("ZODER_HOME").ok();
+        let home = tempfile::tempdir().unwrap();
+        let home_path = home.path().to_path_buf();
+        std::env::set_var("ZODER_HOME", &home_path);
+        let jobs_dir = home_path.join("jobs");
+        fs::create_dir_all(&jobs_dir).unwrap();
+        let _old = make_job(&jobs_dir, "u-old", "done", 999_320, Duration::days(30), 8);
+
+        let err = cmd_jobs_prune(
+            &Cli::try_parse_from(["zoder", "jobs", "prune", "--older-than", "2wk"]).unwrap(),
+            prune_args(None, Some("2wk"), false, false),
+        )
+        .expect_err("unknown unit must fail");
+        assert!(
+            err.to_string().contains("unknown duration unit"),
+            "error names the rejected unit; got {err}"
+        );
+        assert!(
+            jobs_dir.join("u-old").exists(),
+            "nothing is removed when the duration fails to parse"
         );
 
         match prev {
