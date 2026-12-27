@@ -72,6 +72,11 @@ pub const DEFAULT_EXHAUSTED_GRACE_SECS: u64 = 15 * 60;
 /// Extract the trailing numeric code from a MiniMax rate-limit message:
 /// `"Token Plan usage limit reached: … (2056)"` -> `Some(2056)`.
 /// Returns `None` when the message does not end in `( <number> )`.
+///
+/// Callers retry a bounded number of times (`MAX_ATTEMPTS`, defined in
+/// [`crate::hanzo`]) before falling back; this parser must recognize the
+/// exact code so retry logic can distinguish transient 429s from permanent
+/// Token Plan walls.
 pub fn parse_limit_code(message: &str) -> Option<u32> {
     let m = message.trim();
     let open = m.rfind('(')?;
@@ -920,6 +925,32 @@ mod tests {
         assert_eq!(code, Some(TOKEN_PLAN_LIMIT_CODE));
     }
 
+    /// parse_limit_code tolerates leading/trailing whitespace, inner
+    /// parentheses from wrapped messages, and spaces around the numeric code.
+    #[test]
+    fn parse_limit_code_tolerates_whitespace_and_wrapped_parens() {
+        assert_eq!(parse_limit_code("  (2056)  "), Some(TOKEN_PLAN_LIMIT_CODE));
+        assert_eq!(
+            parse_limit_code("Error (2056)"),
+            Some(TOKEN_PLAN_LIMIT_CODE)
+        );
+        assert_eq!(parse_limit_code("( 2056 )"), Some(TOKEN_PLAN_LIMIT_CODE));
+        assert_eq!(parse_limit_code("(\t2056\t)"), Some(TOKEN_PLAN_LIMIT_CODE));
+        // Nested parentheses: extracts the trailing (2056).
+        assert_eq!(
+            parse_limit_code("Usage limit reached (window 5h): (2056)"),
+            Some(TOKEN_PLAN_LIMIT_CODE)
+        );
+        assert_eq!(parse_limit_code("  (2056)  "), Some(TOKEN_PLAN_LIMIT_CODE));
+        assert_eq!(parse_limit_code("(2056)"), Some(TOKEN_PLAN_LIMIT_CODE));
+        // No trailing parenthesis -> None.
+        assert_eq!(parse_limit_code("2056"), None);
+        assert_eq!(parse_limit_code("(2056"), None);
+        assert_eq!(parse_limit_code("2056)"), None);
+        // Non-numeric -> None.
+        assert_eq!(parse_limit_code("(abc)"), None);
+    }
+
     #[test]
     fn generic_rate_limits_are_not_plan_walls() {
         // A plain throttling 429 (no 2056 code) must NOT be treated as a
@@ -934,6 +965,8 @@ mod tests {
         assert!(!is_token_plan_limit_error(wrong_type));
     }
 
+    /// is_token_plan_limit_error accepts both the raw shape and the OpenAI-compat
+    /// envelope wrapper `{ "error": { ... } }`.
     #[test]
     fn parses_the_openai_compat_error_wrapper() {
         let wrapped = format!("{{\"error\":{}}}", RECORDS_429_BODY);
@@ -941,6 +974,9 @@ mod tests {
             is_token_plan_limit_error(&wrapped),
             "the OpenAI-compat `error` envelope must also be recognized"
         );
+        // Same test with extra whitespace around the message.
+        let spaced = r#"{"type":"rate_limit_error","message":"  Token Plan usage limit reached: Upgrade your Token Plan or purchase Credits for more usage. (2056)  "}"#;
+        assert!(is_token_plan_limit_error(spaced));
     }
 
     #[test]

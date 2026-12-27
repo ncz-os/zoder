@@ -1,0 +1,7 @@
+{"ts":1766845069000,"event":"text","text":"Hello, world!"}
+{"ts":1766845069000,"event":"thought","thought":"Thinking about this..."}
+{"ts":1766845069000,"event":"tool_call","name":"file_write"}
+{"ts":1766845069000,"event":"tool_result","name":"read_file"}
+{"ts":1766845069000,"event":"approval","tool":"shell","approved":true}
+{"ts":1766845069000,"event":"usage","input_tokens":1234}
+{"ts":1766845069000,"event":"utilization","headers":{"x-ratelimit-remaining":"100","x-codex-window":"hourly"}}

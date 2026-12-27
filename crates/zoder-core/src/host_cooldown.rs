@@ -735,6 +735,7 @@ mod tests {
             let decline = BudgetDecline {
                 message: "over a cap".into(),
                 tripped: Some(tripped),
+                tripped_caps: vec![tripped],
                 limit_usd: Some(10.0),
                 spent_usd: Some(12.0),
             };
@@ -748,6 +749,7 @@ mod tests {
         let per_call = BudgetDecline {
             message: "over the per-call cap".into(),
             tripped: Some(TrippedCap::PerCall),
+            tripped_caps: vec![TrippedCap::PerCall],
             limit_usd: Some(0.10),
             spent_usd: None,
         };
