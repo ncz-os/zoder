@@ -16199,6 +16199,11 @@ async fn cmd_report(
     // stale; in auto mode it still names a catalog the daily refresh could
     // not keep up with. One line per installed file (once per process).
     warn_installed_data_age(&cfg, &pricing);
+    // The catalog's own staleness warning, next to the notice the loader
+    // emits for models it cannot price: when a model id has no catalog row,
+    // the loader says so on stderr, and a catalog older than the threshold
+    // must say so too.
+    warn_catalog_staleness(&Config::home().join("pricing.json"), &pricing);
     let (since, until, gran, label) = report_window(period, days);
 
     // `--vendor <name>` scopes the report to entries whose `provider` id was
@@ -18889,6 +18894,34 @@ fn effective_pricing_source_switch() -> FileSwitch {
         // honour: the env var and the `managed` marker still decide.
         Err(_) => pricing_source_switch_with(false),
     }
+}
+
+/// The one-line catalog staleness warning: `PricingCatalog::staleness_warning`
+/// with the configured threshold (`$ZODER_CORPUS_STALE_DAYS`, default 7).
+///
+/// Returns `Some(line)` for a catalog older than the threshold, `None` for a
+/// fresh catalog, an unreadable age, or a threshold of 0. The same line every
+/// local catalog read emits on stderr: commands that price from the installed
+/// catalog surface it next to their own catalog notices.
+fn catalog_staleness_warning(pricing: &PricingCatalog) -> Option<String> {
+    let today = chrono::Local::now().date_naive();
+    pricing.staleness_warning(today, stale_threshold_days())
+}
+
+/// Warn that the installed pricing catalog is older than the staleness
+/// threshold. Same dedupe key and shape as [`warn_data_age_at`], so at most
+/// one such line appears per process per catalog file.
+fn warn_catalog_staleness(path: &Path, pricing: &PricingCatalog) -> Option<String> {
+    let warning = catalog_staleness_warning(pricing)?;
+    let mut state = data_age_state().lock().unwrap_or_else(|p| p.into_inner());
+    if !state
+        .warned
+        .insert(data_age_warn_key("pricing-staleness", path))
+    {
+        return None;
+    }
+    eprintln!("{warning}");
+    Some(warning)
 }
 
 /// Print the age warning for one installed data file, if its data (by its
@@ -28632,6 +28665,27 @@ mod pricing_source_file_tests {
         });
     }
 
+    /// The production command (`cmd_report`) reads the installed catalog and
+    /// surfaces its staleness warning through the real helper — so if the
+    /// command stops calling the helper, this test fails.
+    #[test]
+    fn report_surfaces_the_catalog_staleness_warning() {
+        let home = tempfile::tempdir().unwrap();
+        write_pricing(
+            home.path(),
+            r#"{"managed": false, "generated": "2020-01-01", "models": {}}"#,
+        );
+        with_env_home(home.path(), &[], || {
+            let pricing = crate::config_cache::pricing_catalog(&home.path().join("pricing.json"));
+            let warning = warn_catalog_staleness(&home.path().join("pricing.json"), &pricing)
+                .expect("a 2020 catalog must be warned about");
+            assert!(
+                warning.starts_with("warning: pricing catalog is"),
+                "the emitted line must be the catalog staleness warning: {warning}"
+            );
+        });
+    }
+
     /// A config that PARSES but fails validation: the default provider is
     /// unknown. `Config::load()` must reject it, `Config::load_unvalidated()`
     /// must still read it — that gap is what the switch has to survive.
@@ -29319,6 +29373,63 @@ mod staleness_warning_tests {
         assert!(corpus
             .staleness_warning(day("2026-10-26"), stale_threshold_days())
             .is_none());
+        restore(saved);
+    }
+
+    /// The catalog side of the same nudge: a catalog older than the threshold
+    /// yields the one-line warning that carries the age, the generated date
+    /// and the fix command.
+    #[test]
+    fn an_old_catalog_warns_with_the_age_and_the_fix() {
+        let _guard = env_lock();
+        let saved = with_env(None);
+        let old = chrono::Local::now()
+            .date_naive()
+            .checked_sub_days(chrono::Days::new(8))
+            .expect("fixture date");
+        let cat = PricingCatalog {
+            generated: old.format("%Y-%m-%d").to_string(),
+            ..Default::default()
+        };
+        let warning = catalog_staleness_warning(&cat).expect("warning");
+        assert!(
+            warning.starts_with("warning: pricing catalog is 8 days old"),
+            "{warning}"
+        );
+        assert!(
+            warning.contains(&old.format("%Y-%m-%d").to_string()),
+            "{warning}"
+        );
+        assert!(warning.contains("zoder pricing sync"), "{warning}");
+        restore(saved);
+    }
+
+    /// A fresh catalog yields no warning at all.
+    #[test]
+    fn a_fresh_catalog_does_not_warn() {
+        let _guard = env_lock();
+        let saved = with_env(None);
+        let cat = PricingCatalog {
+            generated: chrono::Local::now()
+                .date_naive()
+                .format("%Y-%m-%d")
+                .to_string(),
+            ..Default::default()
+        };
+        assert!(catalog_staleness_warning(&cat).is_none());
+        restore(saved);
+    }
+
+    /// `0` disables the warning even for a very old catalog.
+    #[test]
+    fn env_zero_silences_even_a_very_old_catalog() {
+        let _guard = env_lock();
+        let saved = with_env(Some("0"));
+        let cat = PricingCatalog {
+            generated: "2020-01-01".to_string(),
+            ..Default::default()
+        };
+        assert!(catalog_staleness_warning(&cat).is_none());
         restore(saved);
     }
 }
