@@ -210,6 +210,36 @@ pub struct Entry {
     /// actually verified. `#[serde(default)]` keeps legacy rows parsing.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub provider_identity_verified: bool,
+    /// The ordered fallback chain actually walked for this call: the
+    /// configured head model first, then every fallback model in attempt
+    /// order, ending with the model that served it. `None` for rows written
+    /// before this field existed and for call sites that record a single
+    /// resolved call without a fallback walk (`#[serde(default)]` keeps
+    /// those rows deserializable).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_chain: Option<Vec<String>>,
+}
+
+impl Entry {
+    /// Record the ordered fallback chain that served this entry, when the
+    /// call site knows it.
+    pub fn with_fallback_chain(mut self, chain: Vec<String>) -> Self {
+        self.fallback_chain = Some(chain);
+        self
+    }
+
+    /// The ordered fallback chain recorded for this entry, defaulting to an
+    /// empty slice when the row predates the field or the call site did not
+    /// record one.
+    pub fn fallback_chain(&self) -> &[String] {
+        self.fallback_chain.as_deref().unwrap_or(&[])
+    }
+
+    /// True when this row records an actual fallback: the chain reached a
+    /// link after the configured head before serving the call.
+    pub fn served_via_fallback(&self) -> bool {
+        self.fallback_chain().len() > 1
+    }
 }
 
 fn one_call() -> u64 {
@@ -961,6 +991,7 @@ impl BillableReservation {
             estimated_cost_usd: None,
             served_model_claimed: None,
             provider_identity_verified: false,
+            fallback_chain: None,
         }
     }
 
@@ -1598,6 +1629,7 @@ impl Ledger {
             estimated_cost_usd: None,
             served_model_claimed: None,
             provider_identity_verified: false,
+            fallback_chain: None,
         };
         let json = serde_json::to_vec(&pending)?;
         debug_assert!(json.len() < BILLABLE_RESERVATION_BYTES);
@@ -1811,6 +1843,7 @@ impl Ledger {
                 estimated_cost_usd: None,
                 served_model_claimed: None,
                 provider_identity_verified: false,
+                fallback_chain: None,
             };
             let json = fit_entry_json(&entry, bytes)?;
             if json.len() + 1 > bytes {
@@ -2652,6 +2685,7 @@ mod tests {
             estimated_cost_usd: None,
             served_model_claimed: None,
             provider_identity_verified: false,
+            fallback_chain: None,
         }
     }
 
@@ -2876,6 +2910,7 @@ mod tests {
             estimated_cost_usd: None,
             served_model_claimed: None,
             provider_identity_verified: false,
+            fallback_chain: None,
         };
         led.record(&unknown).unwrap();
         assert!(led.month_to_date_usd_at(now).is_err());
@@ -3313,6 +3348,7 @@ mod tests {
                 estimated_cost_usd: None,
                 served_model_claimed: None,
                 provider_identity_verified: false,
+                fallback_chain: None,
             };
             let json = serde_json::to_vec(&row).unwrap();
             let mut line = vec![b' '; LEGACY_RESERVATION_BYTES];
@@ -3387,6 +3423,7 @@ mod tests {
                 estimated_cost_usd: None,
                 served_model_claimed: None,
                 provider_identity_verified: false,
+                fallback_chain: None,
             };
             let json = serde_json::to_vec(&row).unwrap();
             let mut line = vec![b' '; slot];
@@ -3477,6 +3514,7 @@ mod tests {
             estimated_cost_usd: None,
             served_model_claimed: None,
             provider_identity_verified: false,
+            fallback_chain: None,
         };
         let json = serde_json::to_vec(&pending).unwrap();
         let mut line = vec![b' '; LEGACY_RESERVATION_BYTES];
@@ -3559,6 +3597,7 @@ mod tests {
             estimated_cost_usd: None,
             served_model_claimed: None,
             provider_identity_verified: false,
+            fallback_chain: None,
         }
     }
 
@@ -4303,6 +4342,103 @@ mod tests {
         drop(live);
         assert_eq!(ledger.month_to_date_usd().unwrap(), 1.0);
     }
+
+    /// An armed reservation whose owner exited after arming stays unknown-cost
+    /// spend: `fold_ledger` counts it until it goes stale, and the checkpoint
+    /// never advances past the unsettled slot.
+    #[test]
+    fn armed_row_with_missing_owner_is_folded_and_not_checkpointed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ledger.jsonl");
+        let ledger = Ledger::new(&path);
+        let mut reservation = ledger.reserve_billable().unwrap();
+        reservation.arm_for("provider-a", "model-a").unwrap();
+        let owner_path = reservation.owner_lock_path.clone();
+        drop(reservation.owner_lock.take());
+        std::mem::forget(reservation);
+        assert!(!owner_path.exists());
+
+        let settled_len = path.metadata().unwrap().len();
+        let err = ledger.month_to_date_usd().unwrap_err().to_string();
+        assert!(err.contains("1 call(s) with unknown cost"), "{err}");
+        assert_eq!(path.metadata().unwrap().len(), settled_len);
+
+        let (base, fold) = fold_from_checkpoint(&ledger);
+        assert!(fold.next.offset < settled_len);
+        assert!(base.is_none_or(|cp| cp.offset <= fold.next.offset));
+
+        // Recovery leaves a fresh armed row alone (its owner may still write
+        // its final entry) and only settles it once it is stale.
+        ledger.record(&entry(&now_ts(), "m", 1.0, 1, 1, 1)).unwrap();
+        let rows = ledger.entries_strict().unwrap();
+        let armed = rows
+            .iter()
+            .find(|row| row.provider == RESERVATION_PROVIDER)
+            .expect("the armed row is still in the ledger");
+        assert_eq!(armed.model, ARMED_RESERVATION_MODEL);
+        assert!(armed.cost_unknown);
+        assert_eq!(
+            rows.iter().filter(|row| row.cost_unknown).count(),
+            1,
+            "the fresh armed row was settled by recovery: {rows:?}"
+        );
+    }
+
+    /// the prepared slot on disk without an owner: the next writer recovers
+    /// it (blanking the slot and its owner sidecar), and totals keep the
+    /// rows around it.
+    #[test]
+    fn process_killed_between_reserve_and_arm_is_recovered() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ledger.jsonl");
+        let ledger = Ledger::new(&path);
+        ledger.record(&entry(&now_ts(), "m", 1.0, 1, 1, 1)).unwrap();
+
+        let mut orphan = ledger.reserve_billable().unwrap();
+        let owner_path = orphan.owner_lock_path.clone();
+        drop(orphan.owner_lock.take());
+        std::mem::forget(orphan);
+        assert!(owner_path.exists(), "the owner sidecar outlived its holder");
+
+        let rows = ledger.entries_strict().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].cost_usd, 1.0);
+        assert!(!owner_path.exists(), "recovery removed the owner sidecar");
+
+        ledger.record(&entry(&now_ts(), "m", 2.0, 1, 1, 1)).unwrap();
+        assert_eq!(ledger.month_to_date_usd().unwrap(), 3.0);
+    }
+
+    /// When a shared reader sees a prepared row whose owner is gone it skips
+    /// the row like recovery would, but never advances its settled prefix
+    /// past it, and never blanks it: only a writer under the exclusive lock
+    /// may rewrite the slot.
+    #[test]
+    fn shared_read_skips_abandoned_prepared_row_without_checkpointing_past_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ledger.jsonl");
+        let ledger = Ledger::new(&path);
+        ledger.record(&entry(&now_ts(), "m", 1.0, 1, 1, 1)).unwrap();
+
+        let mut orphan = ledger.reserve_billable().unwrap();
+        drop(orphan.owner_lock.take());
+        std::mem::forget(orphan);
+
+        let settled_len = path.metadata().unwrap().len();
+        assert_eq!(ledger.month_to_date_usd().unwrap(), 1.0);
+        assert_eq!(
+            path.metadata().unwrap().len(),
+            settled_len,
+            "a shared read wrote to the ledger"
+        );
+        let (base, fold) = fold_from_checkpoint(&ledger);
+        assert!(
+            fold.next.offset < settled_len,
+            "the unsettled row was folded into the settled prefix"
+        );
+        assert!(base.is_none_or(|cp| cp.offset <= fold.next.offset));
+    }
+
     /// FB80: month roll-over between fixture setup and the scan must not
     /// re-bucket a row. A row at 23:59:59 on the last day counts there and a
     /// row at 00:00:01 counts in the new month, and the scan instant decides
@@ -4722,7 +4858,51 @@ mod lock_deadline_tests {
             estimated_cost_usd: None,
             served_model_claimed: None,
             provider_identity_verified: false,
+            fallback_chain: None,
         }
+    }
+
+    /// A recorded fallback chain round-trips through a real ledger row in
+    /// attempt order, ending with the link that served the call.
+    #[test]
+    fn a_recorded_fallback_chain_round_trips_in_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ledger.jsonl");
+        let ledger = Ledger::new(&path);
+        ledger
+            .record(&row().with_fallback_chain(vec![
+                "head".to_string(),
+                "second".to_string(),
+                "served".to_string(),
+            ]))
+            .unwrap();
+        let rows = ledger.entries_strict().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0].fallback_chain(),
+            ["head", "second", "served"],
+            "the ordered chain must survive the round-trip"
+        );
+        assert!(rows[0].served_via_fallback());
+    }
+
+    /// Rows written before `fallback_chain` existed — or recorded by a call
+    /// site without one — still deserialize, and read back as an empty chain
+    /// with no fallback claim.
+    #[test]
+    fn a_legacy_row_without_fallback_chain_reads_as_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ledger.jsonl");
+        std::fs::write(
+            &path,
+            "{\"ts_utc\":\"2026-12-27T00:00:00Z\",\"provider\":\"p\",\"model\":\"m\",\"host\":\"\",\"tokens_in\":1,\"tokens_out\":1,\"cost_usd\":0.0,\"calls\":1}\n",
+        )
+        .unwrap();
+        let rows = Ledger::new(&path).entries_strict().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].fallback_chain.is_none());
+        assert!(rows[0].fallback_chain().is_empty());
+        assert!(!rows[0].served_via_fallback());
     }
 
     fn ledger_lock(ledger: &Ledger) -> File {

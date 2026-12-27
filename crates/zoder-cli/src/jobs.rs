@@ -36,6 +36,74 @@ fn resolved_jobs_dir() -> PathBuf {
     agentic::jobs_dir()
 }
 
+/// Shared sentinel emitted by `jobs list`, `jobs prune`, and `perf` when the
+/// resolved jobs directory does not exist: one JSON shape (the fields below)
+/// plus one human-readable line (`human`) printed verbatim in plain mode, so
+/// scripting and log parsers have a single contract across all three commands.
+///
+/// `jobs prune` keeps its historical zero-valued `PruneReport` inside the
+/// `{report, jobs_dir, outcomes}` envelope; the shared sentinel rides
+/// alongside inside that envelope so existing prune consumers still find
+/// `report.removed` and friends.
+#[derive(Serialize)]
+struct MissingJobsDirReport {
+    command: &'static str,
+    status: &'static str,
+    jobs_dir: String,
+    human: String,
+}
+
+fn missing_jobs_dir_report(dir: &Path, command: &'static str) -> MissingJobsDirReport {
+    MissingJobsDirReport {
+        command,
+        status: "no_jobs_dir",
+        jobs_dir: dir.display().to_string(),
+        human: format!("no jobs dir at {d}; no records", d = dir.display()),
+    }
+}
+
+/// Plain-mode rendering: prints exactly `report.human`.
+fn print_missing_jobs_dir_human(report: &MissingJobsDirReport) {
+    println!("{}", report.human);
+}
+
+/// JSON-mode rendering for `jobs list` and `perf`: the sentinel object alone.
+fn print_missing_jobs_dir_json(report: &MissingJobsDirReport) -> anyhow::Result<()> {
+    println!("{}", serde_json::to_string_pretty(report)?);
+    Ok(())
+}
+
+/// JSON-mode rendering for `jobs prune`: the shared sentinel nested inside
+/// the historical `{report, jobs_dir, outcomes}` envelope, with the real
+/// zero-valued `PruneReport` (dry-run aware) so existing automation keeps
+/// parsing that schema.
+fn missing_jobs_dir_prune_payload(
+    report: &MissingJobsDirReport,
+    dry_run: bool,
+) -> serde_json::Value {
+    serde_json::json!({
+        "report": PruneReport {
+            removed: 0,
+            bytes_reclaimed: 0,
+            skipped_running: 0,
+            kept_by_keep: 0,
+            dry_run,
+        },
+        "jobs_dir": report.jobs_dir,
+        "outcomes": [],
+        "sentinel": report,
+    })
+}
+
+fn print_missing_jobs_dir_prune_json(
+    report: &MissingJobsDirReport,
+    dry_run: bool,
+) -> anyhow::Result<()> {
+    let payload = missing_jobs_dir_prune_payload(report, dry_run);
+    println!("{}", serde_json::to_string_pretty(&payload)?);
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Duration parsing — keep it small. Accepted shapes:
 //   30s, 5m, 24h, 7d, 2w
@@ -397,8 +465,8 @@ impl JobStatus {
     }
 
     /// True iff this is an explicit terminal status (`Finished` or `Cancelled`).
-    /// `Running` is not terminal; `Unknown` is treated conservatively as not
-    /// terminal so a typo can never classify as prune-eligible.
+    /// `Running` is not terminal; `Unknown` is treated conservatively as
+    /// not terminal so a typo can never classify as prune-eligible.
     pub(crate) fn is_terminal_status(self) -> bool {
         matches!(self, Self::Finished | Self::Cancelled)
     }
@@ -411,7 +479,8 @@ impl JobStatus {
 /// of truth for liveness; the pid probe is the belt-and-suspenders check the
 /// spec requires.
 fn is_terminal(meta: &JobMeta) -> bool {
-    if !JobStatus::from_str(&meta.status).is_terminal_status() {
+    let status = JobStatus::from_str(&meta.status);
+    if !status.is_terminal_status() {
         return false;
     }
     // Belt-and-suspenders: if a process is somehow still around (zombie reaped
@@ -492,8 +561,16 @@ fn build_rows(jobs: &[JobMeta], now: DateTime<Utc>) -> Vec<JobListRow> {
         .collect()
 }
 
-pub(crate) fn cmd_jobs_list(_cli: &crate::Cli, all: bool) -> anyhow::Result<()> {
+pub(crate) fn cmd_jobs_list(cli: &crate::Cli, all: bool) -> anyhow::Result<()> {
     let dir = resolved_jobs_dir();
+    if !dir.exists() {
+        let report = missing_jobs_dir_report(&dir, "jobs list");
+        if cli.json {
+            return print_missing_jobs_dir_json(&report);
+        }
+        print_missing_jobs_dir_human(&report);
+        return Ok(());
+    }
     let now = Utc::now();
     // zoder#19: the cwd filter hid RUNNING jobs whose cwd differed from the
     // caller's, so a fan-out could not discover its own work. The first fix
@@ -526,7 +603,7 @@ pub(crate) fn cmd_jobs_list(_cli: &crate::Cli, all: bool) -> anyhow::Result<()> 
 
     let rows = build_rows(&all_jobs, now);
 
-    if _cli.json {
+    if cli.json {
         println!("{}", serde_json::to_string_pretty(&rows)?);
         return Ok(());
     }
@@ -644,17 +721,18 @@ fn remove_recursive(path: &Path) -> std::io::Result<RemovalResult> {
     Ok(RemovalResult::Directory)
 }
 
-/// Y-20 defense in depth: job readers canonicalize `id` to the on-disk
-/// directory name before prune sees it. Still accept only a direct,
-/// separator-free child of `dir`: exactly one `Normal` path component — which
-/// excludes `..`, `.`, absolute roots, and prefixes — whose join stays a
-/// direct child of `dir`.
+/// Accept only a single, separator-free `Normal` component whose join stays a
+/// direct child of `dir`: rejects empty ids, repeated separators, relative
+/// traversal, dot components, absolute roots and prefixes, and backslashes.
+/// `collect_jobs` derives `JobMeta::id` from the containing directory name,
+/// so a crafted metadata field cannot select an out-of-tree target.
 pub(crate) fn job_id_is_contained_child(dir: &Path, id: &str) -> bool {
     use std::path::Component;
+    let separator_free = !id.contains('/') && !id.contains('\\');
     let mut comps = Path::new(id).components();
     let single_normal =
         matches!(comps.next(), Some(Component::Normal(_))) && comps.next().is_none();
-    single_normal && dir.join(id).parent() == Some(dir)
+    separator_free && single_normal && dir.join(id).parent() == Some(dir)
 }
 
 pub(crate) struct JobsPruneArgs {
@@ -670,18 +748,11 @@ pub(crate) fn cmd_jobs_prune(cli: &crate::Cli, args: JobsPruneArgs) -> anyhow::R
 
     // --- guard: the jobs dir must exist; nothing to prune otherwise. --------
     if !dir.exists() {
-        let report = PruneReport {
-            removed: 0,
-            bytes_reclaimed: 0,
-            skipped_running: 0,
-            kept_by_keep: 0,
-            dry_run: args.dry_run,
-        };
+        let report = missing_jobs_dir_report(&dir, "jobs prune");
         if args.json {
-            println!("{}", serde_json::to_string_pretty(&report)?);
-        } else {
-            println!("no jobs dir at {}; nothing to prune", dir.display());
+            return print_missing_jobs_dir_prune_json(&report, args.dry_run);
         }
+        print_missing_jobs_dir_human(&report);
         return Ok(());
     }
 
@@ -1062,6 +1133,14 @@ fn pct(num: u64, den: u64) -> String {
 
 pub(crate) fn cmd_perf(_cli: &crate::Cli, json: bool) -> anyhow::Result<()> {
     let dir = resolved_jobs_dir();
+    if !dir.exists() {
+        let report = missing_jobs_dir_report(&dir, "perf");
+        if json {
+            return print_missing_jobs_dir_json(&report);
+        }
+        print_missing_jobs_dir_human(&report);
+        return Ok(());
+    }
     let (authors, reviewers) = collect_perf(&dir);
 
     if authors.is_empty() && reviewers.is_empty() {
@@ -1261,18 +1340,59 @@ mod tests {
     // ---- Y-20 / Y-21: prune path-safety ----------------------------------
 
     #[test]
-    fn job_id_is_contained_child_rejects_traversal_and_absolute() {
+    fn job_id_is_contained_child_rejects_empty_and_dot_forms() {
         let dir = Path::new("/home/u/.zoder/jobs");
-        // Safe: a single normal component.
         assert!(job_id_is_contained_child(dir, "20260709-000000-1a2b"));
-        // Unsafe: parent traversal, absolute, nested, dot forms, empty.
+        assert!(!job_id_is_contained_child(dir, ""));
+        assert!(!job_id_is_contained_child(dir, "."));
+        assert!(!job_id_is_contained_child(dir, ".."));
+    }
+
+    #[test]
+    fn job_id_is_contained_child_rejects_traversal_absolute_and_nested() {
+        let dir = Path::new("/home/u/.zoder/jobs");
         assert!(!job_id_is_contained_child(dir, "../evil"));
         assert!(!job_id_is_contained_child(dir, "../../.ssh"));
         assert!(!job_id_is_contained_child(dir, "/etc/passwd"));
+        assert!(!job_id_is_contained_child(dir, "/tmp/zoder_abs"));
         assert!(!job_id_is_contained_child(dir, "a/b"));
-        assert!(!job_id_is_contained_child(dir, ".."));
-        assert!(!job_id_is_contained_child(dir, "."));
-        assert!(!job_id_is_contained_child(dir, ""));
+    }
+
+    /// Rust treats `/` as a path separator on every supported OS. Reject
+    /// slash-containing forms even though `Path::components()` collapses
+    /// trailing and repeated separators (`a/`, `a//`, `a/b/`) into a single
+    /// `Normal` component.
+    #[test]
+    fn job_id_is_contained_child_rejects_separators_and_backslashes() {
+        let dir = Path::new("/home/u/.zoder/jobs");
+        assert!(!job_id_is_contained_child(dir, "a/"));
+        assert!(!job_id_is_contained_child(dir, "/a"));
+        assert!(!job_id_is_contained_child(dir, "./a"));
+        assert!(!job_id_is_contained_child(dir, "../a"));
+        assert!(!job_id_is_contained_child(dir, "a//"));
+        assert!(!job_id_is_contained_child(dir, "a/b/"));
+        assert!(!job_id_is_contained_child(dir, "a\\b"));
+    }
+
+    /// A mismatched `meta.json` id must never reach the containment guard:
+    /// `collect_jobs` canonicalizes every id to the containing directory name.
+    #[test]
+    fn collect_jobs_ids_pass_containment_guard() {
+        let root = fresh_temp_jobs_dir();
+        make_crafted_meta_job(&root, "20260709-000000-1a2b", "../escape");
+        make_crafted_meta_job(&root, "plain-id", "/etc/passwd");
+
+        let jobs = collect_jobs(&root);
+
+        assert_eq!(jobs.len(), 2);
+        for job in &jobs {
+            assert!(
+                job_id_is_contained_child(&root, &job.id),
+                "collected id must pass containment guard: {}",
+                job.id
+            );
+        }
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -1306,17 +1426,56 @@ mod tests {
 
         assert!(
             sentinel_file.exists(),
-            "Y-20: an out-of-tree traversal id must NOT delete the sentinel"
+            "a crafted ../ meta id must not delete an out-of-tree sentinel"
         );
-        assert!(
-            sentinel_dir.exists(),
-            "Y-20: traversal target dir must survive"
-        );
-
-        match prev {
-            Some(v) => std::env::set_var("ZODER_HOME", v),
-            None => std::env::remove_var("ZODER_HOME"),
+        // The crafted jobs' on-disk directories were also NOT removed.
+        assert!(jobs_dir.join("../sentinel_outside").exists());
+        // A normal job in the same run IS still pruned (guard did not over-block).
+        make_crafted_meta_job(&jobs_dir, "pruned-normal", "pruned-normal");
+        let _ = cmd_jobs_prune(&cli, prune_args(None, None, false, false));
+        assert!(!jobs_dir.join("pruned-normal").exists());
+        if let Some(pv) = prev {
+            std::env::set_var("ZODER_HOME", pv);
+        } else {
+            std::env::remove_var("ZODER_HOME");
         }
+    }
+
+    #[test]
+    fn prune_keeps_unreadable_and_non_meta_layouts() {
+        let _lock = crate::test_env::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let prev = std::env::var("ZODER_HOME").ok();
+        let root = fresh_temp_jobs_dir();
+        let plain = root.join("plain-no-meta");
+        fs::create_dir_all(&plain).unwrap();
+        fs::write(plain.join("notes.txt"), b"keep").unwrap();
+
+        // An unreadable meta.json is skipped, never deleted.
+        let unreadable = root.join("unreadable-meta");
+        fs::create_dir_all(&unreadable).unwrap();
+        fs::write(unreadable.join("meta.json"), b"{\"id\": \"x\"}").unwrap();
+
+        // `cmd_jobs_prune` resolves the jobs dir from ZODER_HOME, so
+        // redirect it at this test's root (ENV_LOCK guards the process
+        // environment; prev is restored after the prune).
+        std::env::set_var("ZODER_HOME", &root);
+        let cli = Cli::try_parse_from(["zoder", "jobs", "prune"]).unwrap();
+        let _ = cmd_jobs_prune(&cli, prune_args(None, None, false, false));
+
+        assert!(plain.exists(), "no-meta dir must survive prune");
+        assert!(
+            unreadable.exists(),
+            "unreadable-meta dir must survive prune"
+        );
+        assert!(plain.join("notes.txt").exists());
+        if let Some(pv) = prev {
+            std::env::set_var("ZODER_HOME", pv);
+        } else {
+            std::env::remove_var("ZODER_HOME");
+        }
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -1330,6 +1489,10 @@ mod tests {
         assert_eq!(
             got[0].id, "decoy",
             "read_dir_jobs must use the containing directory name as the effective job id"
+        );
+        assert!(
+            job_id_is_contained_child(&root, &got[0].id),
+            "the effective directory-derived id must remain a direct child"
         );
         let _ = fs::remove_dir_all(&root);
     }
@@ -1561,6 +1724,68 @@ mod tests {
         // the "recent enough" rows because the bounds are tight.
         assert!(by_id("ok").age.contains('m') || by_id("ok").age.contains('h'));
         let _ = fs::remove_dir_all(&root);
+    }
+
+    // ---- missing jobs-dir report shape -----------------------------------
+
+    #[test]
+    fn missing_jobs_dir_report_has_shared_shape() {
+        let dir = Path::new("/tmp/missing-zoder-jobs");
+        let report = missing_jobs_dir_report(dir, "jobs list");
+
+        assert_eq!(report.command, "jobs list");
+        assert_eq!(report.status, "no_jobs_dir");
+        assert_eq!(report.jobs_dir, "/tmp/missing-zoder-jobs");
+        assert_eq!(
+            report.human,
+            "no jobs dir at /tmp/missing-zoder-jobs; no records"
+        );
+
+        let parsed = serde_json::to_value(&report).expect("missing-directory report serializes");
+        assert_eq!(parsed["command"], "jobs list");
+        assert_eq!(parsed["status"], "no_jobs_dir");
+        assert_eq!(parsed["jobs_dir"], "/tmp/missing-zoder-jobs");
+        assert_eq!(parsed["human"], report.human);
+    }
+
+    #[test]
+    fn jobs_list_prune_and_perf_missing_dir_share_same_shape() {
+        let dir = Path::new("/tmp/missing-zoder-jobs");
+        for (cmd, shared_status) in [
+            ("jobs list", "no_jobs_dir"),
+            ("jobs prune", "no_jobs_dir"),
+            ("perf", "no_jobs_dir"),
+        ] {
+            let report = missing_jobs_dir_report(dir, cmd);
+            let v = serde_json::to_value(&report).expect("sentinel serializes");
+            assert_eq!(v["command"], cmd);
+            assert_eq!(v["status"], shared_status);
+            assert_eq!(v["jobs_dir"], "/tmp/missing-zoder-jobs");
+            assert_eq!(
+                v["human"],
+                "no jobs dir at /tmp/missing-zoder-jobs; no records"
+            );
+        }
+    }
+
+    #[test]
+    fn prune_missing_dir_json_preserves_prune_report_fields() {
+        let dir = Path::new("/tmp/missing-zoder-jobs");
+        let report = missing_jobs_dir_report(dir, "jobs prune");
+        for dry_run in [false, true] {
+            let payload = missing_jobs_dir_prune_payload(&report, dry_run);
+
+            // Historical prune consumers keep finding their zero-valued report.
+            assert_eq!(payload["report"]["removed"], 0);
+            assert_eq!(payload["report"]["bytes_reclaimed"], 0);
+            assert_eq!(payload["report"]["skipped_running"], 0);
+            assert_eq!(payload["report"]["kept_by_keep"], 0);
+            assert_eq!(payload["report"]["dry_run"], dry_run);
+            // The shared sentinel rides alongside.
+            assert_eq!(payload["sentinel"]["command"], "jobs prune");
+            assert_eq!(payload["sentinel"]["status"], "no_jobs_dir");
+            assert_eq!(payload["outcomes"], serde_json::json!([]));
+        }
     }
 
     // ---- render_table: shape ---------------------------------------------

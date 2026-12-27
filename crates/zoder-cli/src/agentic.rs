@@ -1468,11 +1468,12 @@ fn plan_loop_review(
         caps.max_chunks,
         true,
     )?;
-    // An exclusion rule that removes every changed file must not turn into an
-    // empty prompt the reviewer approves.
+    // Any exclusion removes part of the requested whole-diff review. Refuse
+    // before dispatch instead of reviewing the remaining files.
     anyhow::ensure!(
-        !prepared.emptied_by_exclusion,
-        "review diff is non-empty but exclusions removed every file; refusing to approve an unreviewed diff"
+        prepared.excluded.is_empty(),
+        "review incomplete: exclusions removed changed files; refusing a partial diff: {}",
+        prepared.excluded.render()
     );
     // The preamble goes INSIDE the baton, after the cache-stable head. It used
     // to be prepended to every chunk prompt, which put the task text and the
@@ -1663,10 +1664,11 @@ unbound, or missing imports:\n{context}"
     // aliases. The report additionally requires every chunk to match the
     // pinned identities and carry a first-attempt structured verdict.
     let chunk_complete = reviewer_chunk_report_complete(&reviewer_report);
+    review.review_complete = chunk_complete;
     let reviewer_verdicts = vec![json!({
         "model": reviewer_report.served_model.clone().unwrap_or_default(),
         "verdict": review.verdict,
-        "complete": chunk_complete,
+        "review_complete": chunk_complete,
         "escalation_reason": reviewer_report.escalation_reason,
         "forced_family_conflict": reviewer_report.forced_family_conflict,
         "skipped_candidates": reviewer_report.skipped,
@@ -2920,6 +2922,7 @@ async fn dispatch_reviewer_for_model(
                         estimated_cost_usd: None,
                         served_model_claimed: None,
                         provider_identity_verified: false,
+                        fallback_chain: None,
                     };
                     let mut health = HealthStore::load(&eng.cfg.health_path);
                     let reconciled = tokio::task::spawn_blocking(move || {
@@ -3174,19 +3177,24 @@ async fn dispatch_reviewer_for_model(
         (None, None) => None,
     };
     // The body model is a literal served model, unlike a proxy deployment
-    // hash in x-litellm-model-id. Reject a reported substitution even when
-    // both providers are free: an exact reviewer pin is an identity promise.
-    // A provider that reports no response model is tolerated, as before:
-    // there is nothing to compare, and not every server echoes one.
-    if let Some(served) = res.telemetry.response_model.as_deref() {
-        if !reviewer_provenance_matches(provider_cfg, model, served) {
-            let mismatch =
-                format!("reviewer provenance mismatch: requested {model}, response model {served}");
-            policy_failure = Some(match policy_failure {
-                Some(prior) => format!("{prior}; {mismatch}"),
-                None => mismatch,
-            });
+    // hash in x-litellm-model-id. Reject a missing or mismatched identity
+    // even when both providers are free: an exact reviewer pin is an identity
+    // promise.
+    let identity_error = match res.telemetry.response_model.as_deref() {
+        Some(served) if !served.trim().is_empty() => {
+            (!reviewer_provenance_matches(provider_cfg, model, served)).then(|| {
+                format!("reviewer provenance mismatch: requested {model}, response model {served}")
+            })
         }
+        _ => Some(format!(
+            "reviewer provenance missing: requested {model}, response model unknown"
+        )),
+    };
+    if let Some(error) = identity_error {
+        policy_failure = Some(match policy_failure {
+            Some(prior) => format!("{prior}; {error}"),
+            None => error,
+        });
     }
     let mut violation = policy_failure.clone();
     // Only add cost-unknown as a violation when the call is genuinely
@@ -3217,6 +3225,8 @@ async fn dispatch_reviewer_for_model(
         estimated_cost_usd: None,
         served_model_claimed: None,
         provider_identity_verified: false,
+        // A single resolved dispatch: no fallback walk happened here.
+        fallback_chain: None,
     };
     if zoder_core::hanzo::is_hanzo_provider(&provider_cfg.id, &provider_cfg.base_url) {
         // Hanzo may serve a different model than the one requested. Record
@@ -3330,11 +3340,13 @@ fn reviewer_provenance_matches(
     requested: &str,
     served: &str,
 ) -> bool {
-    requested == served
-        || same_model_or_dated_snapshot(requested, served)
-        || provider.model_aliases.iter().any(|group| {
-            group.iter().any(|id| id == requested) && group.iter().any(|id| id == served)
-        })
+    !requested.trim().is_empty()
+        && !served.trim().is_empty()
+        && (requested == served
+            || same_model_or_dated_snapshot(requested, served)
+            || provider.model_aliases.iter().any(|group| {
+                group.iter().any(|id| id == requested) && group.iter().any(|id| id == served)
+            }))
 }
 
 /// True when `served` names the same model as `requested`, allowing a
@@ -3412,6 +3424,7 @@ mod reviewer_policy_tests {
             estimated_cost_usd: None,
             served_model_claimed: None,
             provider_identity_verified: false,
+            fallback_chain: None,
         };
         let reservation = Ledger::new(&ledger_path).reserve_billable().unwrap();
         let mut health = HealthStore::load(&health_path);
@@ -3522,6 +3535,35 @@ mod reviewer_policy_tests {
         assert!(!same_model_or_dated_snapshot("", ""));
         assert!(!same_model_or_dated_snapshot("reviewer", ""));
         assert!(same_model_or_dated_snapshot("reviewer", "reviewer"));
+
+        let provider = zoder_core::config::Provider {
+            id: "test".into(),
+            engine_provider_ref: None,
+            base_url: String::new(),
+            kind: String::new(),
+            auth: zoder_core::config::Auth::None,
+            model_aliases: vec![vec!["reviewer".into(), "reviewer-alias".into()]],
+            paid: false,
+            billing: zoder_core::config::BillingMode::Free,
+            subscription: None,
+            serves: Vec::new(),
+            azure_api_version: None,
+            max_context_tokens: None,
+            overload_backoff_min_s: None,
+            first_token_timeout_s: None,
+            stream: None,
+            rate_limit_group: None,
+            max_concurrent: None,
+            max_requests_per_minute: None,
+        };
+        assert!(!reviewer_provenance_matches(&provider, "", ""));
+        assert!(!reviewer_provenance_matches(&provider, "reviewer", ""));
+        assert!(!reviewer_provenance_matches(&provider, "", "reviewer"));
+        assert!(reviewer_provenance_matches(
+            &provider,
+            "reviewer",
+            "reviewer-alias"
+        ));
     }
 
     #[test]
@@ -3624,6 +3666,8 @@ pub(crate) struct ReviewOutput {
     findings: Vec<Finding>,
     #[serde(default)]
     next_steps: Vec<String>,
+    #[serde(default)]
+    review_complete: bool,
     /// Why the reviewer chain escalated away from its first candidate.
     /// `None` when the first candidate answered. One of `unavailable`,
     /// `timeout`, `invalid_verdict`, `family_excluded`, `high_risk`,
@@ -7375,17 +7419,15 @@ unbound, or missing imports:\n{context}"
         return Ok(());
     }
 
-    // Fail closed: a raw diff that exclusions reduce to nothing must NOT be
-    // sent to a reviewer as an empty chunk (which typically draws an APPROVE).
-    // Emit a structured non-approve payload that carries the exclusion report
-    // (counts + paths) to stdout / result.json, then exit nonzero so a CI gate
-    // cannot read this as a clean review.
-    if prepared.emptied_by_exclusion {
+    // Any excluded changed file makes the whole-diff review incomplete.
+    // Report it and refuse before dispatching a reviewer, so a filtered
+    // subset can never be mistaken for a complete review.
+    if !prepared.excluded.is_empty() {
         let report = prepared.excluded.render();
         let failed = ReviewerSlot::Failed {
             model: "(exclusions)".into(),
             err: format!(
-                "exclusions removed every changed file from a non-empty {label} diff; refusing to review an empty diff. {report}"
+                "exclusions removed changed files from the {label} diff; refusing to approve a partial review. {report}"
             ),
         };
         let aggregate = ReviewAggregate {
@@ -7399,15 +7441,13 @@ unbound, or missing imports:\n{context}"
             chunking: None,
             confirm: &[],
         };
-        // The exclusions removed every changed file. The diff was fine; the
-        // EXCLUSION SET emptied it, and the same invocation would empty it
-        // again. That is a configuration problem the operator must fix (or a
-        // diff that is entirely excluded), not a transient one.
+        // The same exclusion set would leave the review incomplete again;
+        // this is a configuration problem, not a transient provider error.
         let failure = crate::failure::ClassifiedFailure::new(
             crate::failure::FailureCode::ConfigError,
             format!(
-                "review refused: exclusions left nothing to review while the raw {label} diff was non-empty \
-                 ({} byte(s) raw -> 0; aggregate verdict `{}`); {report}",
+                "review refused: exclusions left a partial {label} diff \
+                 ({} byte(s) raw; aggregate verdict `{}`); {report}",
                 diff.len(),
                 aggregate_verdict(&aggregate)
             ),
@@ -8215,7 +8255,7 @@ fn aggregate_review_verdicts(
 
     let mut payload = json!({
         "verdict": agg,
-        "complete": !all_failed && failed_models == 0 && ok_models == requested,
+        "review_complete": !all_failed && failed_models == 0 && ok_models == requested,
         "requested": requested,
         "ok_models": ok_models,
         "failed_models": failed_models,
@@ -10174,15 +10214,22 @@ fn is_line_spec(tail: &str) -> bool {
                 .all(|c| c.is_ascii_digit() || c == '-' || c == ','))
 }
 
-/// The iteration-level `review_complete` the loop record stores: true only
-/// when there is reviewer evidence and every reviewer verdict is complete.
-/// Empty evidence (review errored or never ran) is absent data, and absent
-/// data stays incomplete.
-fn iteration_review_complete(reviewer_verdicts: &[serde_json::Value]) -> bool {
+/// The iteration-level predicate the loop record stores as
+/// `review_complete`: absent evidence is incomplete, and every reviewer
+/// verdict must say `review_complete: true`.
+pub(crate) fn iteration_review_complete(reviewer_verdicts: &[serde_json::Value]) -> bool {
     !reviewer_verdicts.is_empty()
-        && reviewer_verdicts
-            .iter()
-            .all(|v| v.get("complete").and_then(serde_json::Value::as_bool) == Some(true))
+        && reviewer_verdicts.iter().all(|v| {
+            v.get("review_complete")
+                .and_then(serde_json::Value::as_bool)
+                == Some(true)
+        })
+}
+
+/// The iteration-level completeness gate used for the loop record.
+/// True only if all reviewers are complete AND the review itself is complete.
+fn iteration_is_complete(reviewer_verdicts: &[serde_json::Value], review: &ReviewOutput) -> bool {
+    iteration_review_complete(reviewer_verdicts) && review.review_complete
 }
 
 /// Do not expose an approving verdict when the recorded review is incomplete.
@@ -13372,7 +13419,7 @@ or comment together with an explicit statement that no blocking defect exists.\n
             // model approval, which zoder refuses) all surface as `false` —
             // never as complete. Empty `reviewer_verdicts` (review errored or
             // was never run) is absent data, and absent data stays incomplete.
-            "review_complete": iteration_review_complete(&reviewer_verdicts),
+            "review_complete": iteration_is_complete(&reviewer_verdicts, &review),
             // D4.3: name the reviewer that answered. `reviewer_model` above
             // is set only from a completion, so a reviewer fallback can leave
             // it null while the verdict slot still records the serving model;
@@ -14610,7 +14657,7 @@ pub(crate) fn cmd_result(cli: &crate::Cli, job: Option<String>) -> anyhow::Resul
             || !result
                 .as_deref()
                 .and_then(|s| serde_json::from_str::<Value>(s).ok())
-                .is_some_and(|v| v["complete"] == true && v["verdict"] == "approve"));
+                .is_some_and(|v| v["review_complete"] == true && v["verdict"] == "approve"));
     if cli.json {
         let val: Value = result
             .as_deref()
@@ -16470,7 +16517,7 @@ mod tests {
         write_meta(&dir, &meta).unwrap();
         std::fs::write(
             dir.join("result.json"),
-            r#"{"verdict":"request_changes","complete":false}"#,
+            r#"{"verdict":"request_changes","review_complete":false}"#,
         )
         .unwrap();
         let cli = crate::Cli::try_parse_from(["zoder", "result"]).unwrap();
@@ -19189,7 +19236,7 @@ not run to max_iters"
             "total-failure aggregate must NOT be approve (Finding #14 regression)"
         );
         assert_eq!(
-            payload["complete"].as_bool(),
+            payload["review_complete"].as_bool(),
             Some(false),
             "payload must carry complete=false on total failure"
         );
@@ -19214,7 +19261,7 @@ not run to max_iters"
             agg, "comment",
             "an incomplete panel must not advertise aggregate approval"
         );
-        assert_eq!(payload["complete"].as_bool(), Some(false));
+        assert_eq!(payload["review_complete"].as_bool(), Some(false));
         assert_eq!(payload["requested"].as_u64(), Some(2));
         assert_eq!(payload["ok_models"].as_u64(), Some(1));
         assert_eq!(payload["failed_models"].as_u64(), Some(1));
@@ -19293,7 +19340,7 @@ not run to max_iters"
         let reviews = vec![ok_slot("solo", "comment")];
         let (_, all_failed, payload) = aggregate_review(&reviews, 0.0, 1, 1, 0);
         assert!(!all_failed);
-        assert_eq!(payload["complete"].as_bool(), Some(true));
+        assert_eq!(payload["review_complete"].as_bool(), Some(true));
     }
 
     /// Empty reviewer list is treated like a total failure (no real
@@ -19306,7 +19353,7 @@ not run to max_iters"
         let (agg, all_failed, payload) = aggregate_review(&[], 0.0, 0, 0, 0);
         assert!(all_failed);
         assert_ne!(agg, "approve");
-        assert_eq!(payload["complete"].as_bool(), Some(false));
+        assert_eq!(payload["review_complete"].as_bool(), Some(false));
     }
 
     // -----------------------------------------------------------------------
@@ -19942,7 +19989,7 @@ mod loop_resolution_tests {
 
     #[test]
     fn loop_completeness_regression_incomplete_cannot_resolve() {
-        let evidence = vec![json!({"complete": false})];
+        let evidence = vec![json!({"review_complete": false})];
         let mut review = ReviewOutput {
             verdict: "approve".into(),
             ..Default::default()
@@ -19958,7 +20005,7 @@ mod loop_resolution_tests {
         };
         assert!(enforce_loop_review_complete(
             &mut complete,
-            &[json!({"complete": true})]
+            &[json!({"review_complete": true})]
         ));
         assert_eq!(complete.verdict, "approve");
     }
@@ -21708,6 +21755,7 @@ mod review_chunk_fanout_tests {
                     && !text.contains("did not satisfy the review schema")
                 {
                     return ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                        "model": "working-model/glm-5.1",
                         "choices": [{
                             "message": {"role": "assistant", "content": "not a verdict"},
                             "finish_reason": "stop"
@@ -21737,6 +21785,7 @@ mod review_chunk_fanout_tests {
                     .set_delay(Duration::from_millis(this_delay))
                     .set_body_string(
                         serde_json::json!({
+                            "model": "working-model/glm-5.1",
                             "choices": [{
                                 "message": {"role": "assistant", "content": review},
                                 "finish_reason": "stop"
@@ -22267,6 +22316,7 @@ mod review_chunk_fanout_tests {
                         .set_body_string("max_tokens is too large for this request");
                 }
                 ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "model": "broken-model/reviewer",
                     "choices": [{
                         "message": {"role": "assistant", "content": "I could not review this diff."},
                         "finish_reason": "stop"
@@ -22521,6 +22571,7 @@ mod reviewer_chain_dispatch_tests {
         })
         .to_string();
         let body = serde_json::json!({
+            "model": "working-model/reviewer",
             "choices": [{
                 "message": {"role": "assistant", "content": review},
                 "finish_reason": "stop"
@@ -22581,9 +22632,14 @@ mod reviewer_chain_dispatch_tests {
 
     /// Body shape matches the real OpenAI non-streaming response so
     /// the existing parser in `OpenAiProvider::stream_chat` produces
-    /// a real `Completion`.
-    async fn mount_200_openai_chat_completion(server: &MockServer) {
+    /// a real `Completion`. A 200 OpenAI-shaped chat completion reporting
+    /// `served` in the response `model` field so fixtures whose requested
+    /// reviewer id differs from `working-model/reviewer` (e.g. a
+    /// nemotron35 alias) still satisfy the reviewer provenance identity
+    /// check.
+    async fn mount_200_openai_chat_completion_as(server: &MockServer, served: &str) {
         let body = serde_json::json!({
+            "model": served,
             "choices": [
                 {
                     "message": {
@@ -22641,6 +22697,14 @@ mod reviewer_chain_dispatch_tests {
     }
 
     fn openai_review_completion(summary: &str) -> String {
+        openai_review_completion_as(summary, "working-model/reviewer")
+    }
+
+    /// Like [`openai_review_completion`], but reports `served` in the
+    /// response `model` field so fixtures whose requested reviewer id
+    /// differs (e.g. `broken-model/coder-6.7b`) still satisfy the
+    /// reviewer provenance identity check.
+    fn openai_review_completion_as(summary: &str, served: &str) -> String {
         let review = serde_json::json!({
             "verdict": "approve",
             "summary": summary,
@@ -22649,6 +22713,7 @@ mod reviewer_chain_dispatch_tests {
         })
         .to_string();
         serde_json::json!({
+            "model": served,
             "choices": [
                 {
                     "message": {
@@ -22690,9 +22755,13 @@ mod reviewer_chain_dispatch_tests {
 
     /// OpenAI-shaped chat completion wrapping a structured JSON review.
     /// The review is the caller's, so mounts can vary the verdict and
-    /// findings without duplicating the wire shape.
+    /// findings without duplicating the wire shape. `openai_completion` and
+    /// `openai_review_completion` both route their envelope through this
+    /// helper so every fixture carries the reported `model` identity a
+    /// pinned reviewer dispatch requires.
     fn openai_completion(review: serde_json::Value) -> String {
         serde_json::json!({
+            "model": "working-model/reviewer",
             "choices": [{
                 "message": {"role": "assistant", "content": review.to_string()},
                 "finish_reason": "stop"
@@ -22988,7 +23057,7 @@ mod reviewer_chain_dispatch_tests {
             .respond_with(ResponseTemplate::new(503).set_body_string("primary unavailable"))
             .mount(&server)
             .await;
-        mount_200_openai_chat_completion(&server).await;
+        mount_200_openai_chat_completion_as(&server, "working-model/reviewer").await;
         write_corpus(
             home,
             &[
@@ -23135,7 +23204,7 @@ mod reviewer_chain_dispatch_tests {
             )
             .mount(&server)
             .await;
-        mount_200_openai_chat_completion(&server).await;
+        mount_200_openai_chat_completion_as(&server, "working-model/reviewer").await;
         write_corpus(
             home,
             &[
@@ -23389,6 +23458,7 @@ mod reviewer_chain_dispatch_tests {
         Mock::given(method("POST"))
             .and(path("/broken/v1/chat/completions"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "model": "broken-model/reviewer",
                 "choices": [{
                     "message": {"role": "assistant", "content": "I could not review this diff."},
                     "finish_reason": "stop"
@@ -23397,7 +23467,7 @@ mod reviewer_chain_dispatch_tests {
             })))
             .mount(&server)
             .await;
-        mount_200_openai_chat_completion(&server).await;
+        mount_200_openai_chat_completion_as(&server, "working-model/reviewer").await;
         write_corpus(home, &["broken-model/reviewer", "working-model/reviewer"]);
         write_config(
             home,
@@ -23587,7 +23657,7 @@ mod reviewer_chain_dispatch_tests {
         let _guard = HomeGuard::new(home);
         let local = MockServer::start().await;
         let hosted = MockServer::start().await;
-        mount_200_openai_chat_completion(&local).await;
+        mount_200_openai_chat_completion_as(&local, "local-model/reviewer").await;
         // The hosted provider's base URL is an IPv4-mapped IPv6 loopback
         // literal: it reaches the local mock while `Provider::is_local_route`
         // classifies it as HOSTED (the route classification is endpoint
@@ -23596,8 +23666,10 @@ mod reviewer_chain_dispatch_tests {
         Mock::given(method("POST"))
             .and(path("/hosted/v1/chat/completions"))
             .respond_with(
-                ResponseTemplate::new(200)
-                    .set_body_string(openai_review_completion("hosted reviewer ok")),
+                ResponseTemplate::new(200).set_body_string(openai_review_completion_as(
+                    "hosted reviewer ok",
+                    "hosted-model/reviewer",
+                )),
             )
             .mount(&hosted)
             .await;
@@ -23638,8 +23710,10 @@ mod reviewer_chain_dispatch_tests {
         Mock::given(method("POST"))
             .and(path("/local/v1/chat/completions"))
             .respond_with(
-                ResponseTemplate::new(200)
-                    .set_body_string(openai_review_completion("local reviewer ok")),
+                ResponseTemplate::new(200).set_body_string(openai_review_completion_as(
+                    "local reviewer ok",
+                    "local-model/reviewer",
+                )),
             )
             .mount(&local)
             .await;
@@ -24061,7 +24135,7 @@ mod reviewer_chain_dispatch_tests {
             })
             .mount(&server)
             .await;
-        mount_200_openai_chat_completion(&server).await;
+        mount_200_openai_chat_completion_as(&server, "working-model/glm-5.1").await;
 
         write_corpus(&home, &["broken-model/coder-6.7b", "working-model/glm-5.1"]);
         write_config(
@@ -24126,18 +24200,25 @@ mod reviewer_chain_dispatch_tests {
             .and(path("/broken/v1/chat/completions"))
             .respond_with(move |_: &wiremock::Request| {
                 let attempt = broken_hits_for_responder.fetch_add(1, Ordering::SeqCst);
+                let body = openai_review_completion_as(
+                    if attempt == 0 {
+                        "head was too slow"
+                    } else {
+                        "head retry ok"
+                    },
+                    "broken-model/coder-6.7b",
+                );
                 if attempt == 0 {
                     ResponseTemplate::new(200)
                         .set_delay(Duration::from_secs(2))
-                        .set_body_string(openai_review_completion("head was too slow"))
+                        .set_body_string(body)
                 } else {
-                    ResponseTemplate::new(200)
-                        .set_body_string(openai_review_completion("head retry ok"))
+                    ResponseTemplate::new(200).set_body_string(body)
                 }
             })
             .mount(&server)
             .await;
-        mount_200_openai_chat_completion(&server).await;
+        mount_200_openai_chat_completion_as(&server, "working-model/glm-5.1").await;
 
         write_corpus(&home, &["broken-model/coder-6.7b", "working-model/glm-5.1"]);
         write_config(
@@ -24188,7 +24269,7 @@ mod reviewer_chain_dispatch_tests {
             .respond_with(ResponseTemplate::new(503).set_body_string("queue full"))
             .mount(&server)
             .await;
-        mount_200_openai_chat_completion(&server).await;
+        mount_200_openai_chat_completion_as(&server, "working-model/glm-5.1").await;
 
         write_corpus(&home, &["broken-model/coder-6.7b", "working-model/glm-5.1"]);
         write_config(
@@ -24234,7 +24315,7 @@ mod reviewer_chain_dispatch_tests {
             .and(path("/working/v1/chat/completions"))
             .respond_with(move |_: &wiremock::Request| {
                 counter.fetch_add(1, Ordering::SeqCst);
-                ResponseTemplate::new(200).set_body_json(json!({"choices":[{"message":{"content":
+                ResponseTemplate::new(200).set_body_json(json!({"model":"working-model/glm-5.1","choices":[{"message":{"content":
                     r#"{"verdict":"approve","summary":"No defects in the supplied diff.","findings":[],"next_steps":[]}"#
                 },"finish_reason":"stop"}]}))
             })
@@ -24368,7 +24449,15 @@ mod reviewer_chain_dispatch_tests {
     const APPROVE_VERDICT: &str = r#"{"verdict":"approve","summary":"No defects in the supplied diff.","findings":[],"next_steps":[]}"#;
 
     fn approve_response() -> ResponseTemplate {
+        approve_response_as("working-model/reviewer")
+    }
+
+    /// Like [`approve_response`], but reports `served` in the response
+    /// `model` field so fixtures whose requested reviewer id differs
+    /// (e.g. `gated-model/reviewer`) still satisfy the provenance check.
+    fn approve_response_as(served: &str) -> ResponseTemplate {
         ResponseTemplate::new(200).set_body_json(json!({
+            "model": served,
             "choices":[{"message":{"content":APPROVE_VERDICT},"finish_reason":"stop"}]
         }))
     }
@@ -24415,7 +24504,7 @@ mod reviewer_chain_dispatch_tests {
             .and(path("/provider-a/v1/chat/completions"))
             .respond_with(move |_: &wiremock::Request| {
                 if ch.fetch_add(1, Ordering::SeqCst) < 2 {
-                    approve_response()
+                    approve_response_as("gated-model/reviewer")
                 } else {
                     ResponseTemplate::new(429)
                         .insert_header("retry-after", "45")
@@ -24518,7 +24607,7 @@ mod reviewer_chain_dispatch_tests {
             .await;
         Mock::given(method("POST"))
             .and(path("/provider-a/v1/chat/completions"))
-            .respond_with(approve_response())
+            .respond_with(approve_response_as("gated-model/reviewer"))
             .mount(&server)
             .await;
         mount_working(&server).await;
@@ -24614,7 +24703,7 @@ mod reviewer_chain_dispatch_tests {
                     let answer = if repaired && n == 1 {
                         r#"{"verdict":"approve","summary":"No defects in the supplied diff.","findings":[],"next_steps":[]}"#
                     } else { r#"Example schema: {"verdict":"approve"}"# };
-                    ResponseTemplate::new(200).set_body_json(json!({"choices":[{"message":{"content":answer},"finish_reason":"stop"}]}))
+                    ResponseTemplate::new(200).set_body_json(json!({"model":"working-model/glm-5.1","choices":[{"message":{"content":answer},"finish_reason":"stop"}]}))
                 }).mount(&server).await;
             write_corpus(dir.path(), &["working-model/glm-5.1"]);
             write_config(dir.path(), &server.uri(), "working-model/glm-5.1");
@@ -24774,7 +24863,7 @@ mod reviewer_chain_dispatch_tests {
             .respond_with(ResponseTemplate::new(503).set_body_string("backend unavailable"))
             .mount(&server)
             .await;
-        mount_200_openai_chat_completion(&server).await;
+        mount_200_openai_chat_completion_as(&server, "working-model/glm-5.1").await;
 
         write_corpus(&home, &["broken-model/coder-6.7b", "working-model/glm-5.1"]);
         write_config(
@@ -24863,7 +24952,7 @@ model_provider = "custom.reviewer"
         .expect("write engine config.toml");
 
         let server = MockServer::start().await;
-        mount_200_openai_chat_completion(&server).await;
+        mount_200_openai_chat_completion_as(&server, "nemotron35").await;
 
         write_corpus(&home, &["nemotron35"]);
         // Deliberately `serves: ["nemotron35"]` only — no "reviewer" entry
@@ -24986,7 +25075,7 @@ model_provider = "custom.nemotron35"
         .expect("write engine config.toml");
 
         let server = MockServer::start().await;
-        mount_200_openai_chat_completion(&server).await;
+        mount_200_openai_chat_completion_as(&server, "nemotron35").await;
 
         // Also list the alias itself in `serves`, matching this project's
         // real convention (and the exact shape that broke the first
@@ -25066,7 +25155,7 @@ model_provider = "custom.nemotron35"
 
         let server = MockServer::start().await;
         mount_404_function_not_found(&server).await;
-        mount_200_openai_chat_completion(&server).await;
+        mount_200_openai_chat_completion_as(&server, "working-model/glm-5.1").await;
 
         write_corpus(&home, &["broken-model/coder-6.7b", "working-model/glm-5.1"]);
         write_config(
@@ -25380,7 +25469,7 @@ model_provider = "custom.nemotron35"
         // Single working model: a clean chain must produce a real
         // completion without any fallback-worthy errors, so we can
         // verify the SUCCESS path of `dispatch_reviewer_for_model`.
-        mount_200_openai_chat_completion(&server).await;
+        mount_200_openai_chat_completion_as(&server, "working-model/glm-5.1").await;
 
         write_corpus(&home, &["working-model/glm-5.1"]);
         write_config(&home, &server.uri(), "working-model/glm-5.1");
@@ -25592,7 +25681,7 @@ model_provider = "custom.nemotron35"
             8192,
         )
         .expect_err("an exclusion-emptied diff must not become an empty approve");
-        assert!(err.to_string().contains("exclusions removed every file"));
+        assert!(err.to_string().contains("exclusions removed changed files"));
         // An acquisition-truncated diff must be refused even if the configured
         // total cap would accept its (partial) byte length.
         let truncated = format!(
@@ -25670,7 +25759,7 @@ model_provider = "custom.nemotron35"
         let home = home_dir.path();
         let _guard = HomeGuard::new(home);
         let server = MockServer::start().await;
-        mount_200_openai_chat_completion(&server).await;
+        mount_200_openai_chat_completion_as(&server, "working-model/reviewer").await;
         write_corpus(home, &["working-model/reviewer"]);
         write_config(home, &server.uri(), "working-model/reviewer");
         let cli = dummy_cli();
@@ -25769,7 +25858,7 @@ model_provider = "custom.nemotron35"
         assert_eq!(v["model"], "working-model/reviewer");
         assert_eq!(v["verdict"], "approve");
         assert_eq!(
-            v["complete"], true,
+            v["review_complete"], true,
             "every requested reviewer returned a structured verdict for every chunk"
         );
         assert!(
@@ -25865,7 +25954,7 @@ model_provider = "custom.nemotron35"
                     "prose only, no json".to_string()
                 };
                 ResponseTemplate::new(200).set_body_json(
-                    json!({"choices":[{"message":{"content":content},"finish_reason":"stop"}]}),
+                    json!({"model":"working-model/reviewer","choices":[{"message":{"content":content},"finish_reason":"stop"}]}),
                 )
             })
             .mount(&server)
@@ -26025,6 +26114,7 @@ model_provider = "custom.nemotron35"
                 if max_tokens > 2048 {
                     // The repair call (doubled budget): answer with a verdict.
                     ResponseTemplate::new(200).set_body_json(json!({
+                        "model": "working-model/reviewer",
                         "choices": [{
                             "message": {"content": r#"{"verdict":"approve","summary":"ok on repair","findings":[],"next_steps":[]}"#},
                             "finish_reason": "stop"
@@ -26035,6 +26125,7 @@ model_provider = "custom.nemotron35"
                     // First call: the whole 2048 budget burned on reasoning,
                     // no answer.
                     ResponseTemplate::new(200).set_body_json(json!({
+                        "model": "working-model/reviewer",
                         "choices": [{
                             "message": {"role": "assistant", "content": "", "reasoning_content": "long hidden reasoning"},
                             "finish_reason": "length"
@@ -26123,6 +26214,7 @@ model_provider = "custom.nemotron35"
         Mock::given(method("POST"))
             .and(path("/working/v1/chat/completions"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "model": "working-model/reviewer",
                 "choices": [{
                     "message": {"role": "assistant", "content": "", "reasoning_content": "still thinking"},
                     "finish_reason": "length"
@@ -26199,6 +26291,7 @@ model_provider = "custom.nemotron35"
                 let max_tokens = value.get("max_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
                 if max_tokens > 2048 {
                     ResponseTemplate::new(200).set_body_json(json!({
+                        "model": "working-model/reviewer",
                         "choices": [{
                             "message": {"content": r#"{"verdict":"approve","summary":"ok on repair","findings":[],"next_steps":[]}"#},
                             "finish_reason": "stop"
@@ -26207,6 +26300,7 @@ model_provider = "custom.nemotron35"
                     }))
                 } else {
                     ResponseTemplate::new(200).set_body_json(json!({
+                        "model": "working-model/reviewer",
                         "choices": [{
                             "message": {"role": "assistant", "content": null},
                             "finish_reason": "length"
@@ -26266,6 +26360,7 @@ model_provider = "custom.nemotron35"
                 if !wants_stream && max_tokens > 2048 {
                     // The repair call: a normal non-stream verdict.
                     ResponseTemplate::new(200).set_body_json(json!({
+                        "model": "working-model/reviewer",
                         "choices": [{
                             "message": {"content": r#"{"verdict":"approve","summary":"ok on repair","findings":[],"next_steps":[]}"#},
                             "finish_reason": "stop"
@@ -26284,6 +26379,7 @@ data: [DONE]\n\n";
                 } else {
                     // The first call as a non-stream empty-at-length body.
                     ResponseTemplate::new(200).set_body_json(json!({
+                        "model": "working-model/reviewer",
                         "choices": [{
                             "message": {"role": "assistant", "content": "", "reasoning_content": "hmm"},
                             "finish_reason": "length"
@@ -26338,6 +26434,7 @@ data: [DONE]\n\n";
                 let max_tokens = value.get("max_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
                 if max_tokens > 2048 {
                     ResponseTemplate::new(200).set_body_json(json!({
+                        "model": "working-model/reviewer",
                         "choices": [{
                             "message": {"content": r#"{"verdict":"approve","summary":"ok on repair","findings":[],"next_steps":[]}"#},
                             "finish_reason": "stop"
@@ -26346,6 +26443,7 @@ data: [DONE]\n\n";
                     }))
                 } else {
                     ResponseTemplate::new(200).set_body_json(json!({
+                        "model": "working-model/reviewer",
                         "choices": [{
                             "message": {"role": "assistant", "content": ""},
                             "finish_reason": "length"
@@ -26399,6 +26497,7 @@ data: [DONE]\n\n";
                 let max_tokens = value.get("max_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
                 if max_tokens > 2048 {
                     ResponseTemplate::new(200).set_body_json(json!({
+                        "model": "working-model/reviewer",
                         "choices": [{
                             "message": {"content": r#"{"verdict":"approve","summary":"ok on repair","findings":[],"next_steps":[]}"#},
                             "finish_reason": "stop"
@@ -26407,6 +26506,7 @@ data: [DONE]\n\n";
                     }))
                 } else {
                     ResponseTemplate::new(200).set_body_json(json!({
+                        "model": "working-model/reviewer",
                         "choices": [{
                             "message": {"role": "assistant", "content": ""},
                             "finish_reason": "length"
@@ -26640,11 +26740,7 @@ data: [DONE]\n\n";
             review: ReviewOutput {
                 verdict: "comment".into(),
                 summary: marker.into(),
-                findings: Vec::new(),
-                next_steps: Vec::new(),
-                escalation_reason: None,
-                forced_family_conflict: false,
-                filtered_findings: Vec::new(),
+                ..Default::default()
             },
             structured: true,
             skipped: Vec::new(),
@@ -26824,12 +26920,12 @@ data: [DONE]\n\n";
         use serde_json::json;
         assert!(!iteration_review_complete(&[]));
         assert!(iteration_review_complete(&[
-            json!({"model": "a", "complete": true}),
-            json!({"model": "b", "complete": true}),
+            json!({"model": "a", "review_complete": true}),
+            json!({"model": "b", "review_complete": true}),
         ]));
         assert!(!iteration_review_complete(&[
-            json!({"model": "a", "complete": true}),
-            json!({"model": "b", "complete": false}),
+            json!({"model": "a", "review_complete": true}),
+            json!({"model": "b", "review_complete": false}),
         ]));
         assert!(!iteration_review_complete(&[json!({"model": "a"})]));
     }
@@ -27068,7 +27164,7 @@ data: [DONE]\n\n";
             .respond_with(ResponseTemplate::new(503).set_body_string("primary unavailable"))
             .mount(&server)
             .await;
-        mount_200_openai_chat_completion(&server).await;
+        mount_200_openai_chat_completion_as(&server, "working-model/reviewer").await;
         write_corpus(
             home,
             &[
@@ -27140,7 +27236,7 @@ data: [DONE]\n\n";
         let (_, all_failed, payload) = aggregate_review(&slots, 0.0, 2, 1, 1);
         assert!(!all_failed);
         assert_eq!(
-            payload["complete"].as_bool(),
+            payload["review_complete"].as_bool(),
             Some(false),
             "one failed reviewer makes the panel PARTIAL, not complete"
         );
@@ -27161,7 +27257,7 @@ data: [DONE]\n\n";
             .respond_with(ResponseTemplate::new(503).set_body_string("primary unavailable"))
             .mount(&server)
             .await;
-        mount_200_openai_chat_completion(&server).await;
+        mount_200_openai_chat_completion_as(&server, "working-model/reviewer").await;
         write_corpus(
             home,
             &[
@@ -27736,6 +27832,7 @@ uri = "{uri}/m3/v1"
                 estimated_cost_usd: None,
                 served_model_claimed: None,
                 provider_identity_verified: true,
+                fallback_chain: None,
             })
             .unwrap();
 
@@ -27852,7 +27949,10 @@ uri = "{uri}/m3/v1"
             .and(path("/m3/v1/chat/completions"))
             .respond_with(move |_: &wiremock::Request| {
                 m3_counter.fetch_add(1, Ordering::SeqCst);
-                ResponseTemplate::new(200).set_body_string(openai_review_completion("sibling"))
+                ResponseTemplate::new(200).set_body_string(openai_review_completion_as(
+                    "sibling",
+                    "minimax-m3/reviewer",
+                ))
             })
             .mount(&server)
             .await;
@@ -28350,6 +28450,7 @@ mod reviewer_ledger_billing_tests {
             &server,
             "/free",
             serde_json::json!({
+                "model": "free-model/reviewer",
                 "choices": [{
                     "message": {"role": "assistant", "content": review},
                     "finish_reason": "stop"
@@ -28411,6 +28512,7 @@ mod reviewer_ledger_billing_tests {
             &server,
             "/metered",
             serde_json::json!({
+                "model": "metered-model/reviewer",
                 "choices": [{
                     "message": {"role": "assistant", "content": review},
                     "finish_reason": "stop"
@@ -28468,6 +28570,7 @@ mod reviewer_ledger_billing_tests {
             &server,
             "/metered",
             serde_json::json!({
+                "model": "metered-model/reviewer",
                 "choices": [{
                     "message": {"role": "assistant", "content": review},
                     "finish_reason": "stop"
@@ -28541,6 +28644,7 @@ mod reviewer_ledger_billing_tests {
             &server,
             "/metered",
             serde_json::json!({
+                "model": "metered-model/reviewer",
                 "choices": [{
                     "message": {"role": "assistant", "content": review},
                     "finish_reason": "stop"
@@ -31711,5 +31815,99 @@ mod command_telemetry_reset_tests {
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].turn, 1, "{records:?}");
         super::begin_command_telemetry();
+    }
+}
+
+#[cfg(test)]
+mod review_completeness_tests {
+    use super::*;
+
+    #[test]
+    fn test_review_output_completeness_serialization_roundtrip() {
+        let json = r#"{"verdict": "approve", "review_complete": false}"#;
+        let output: ReviewOutput = serde_json::from_str(json).unwrap();
+        assert!(!output.review_complete);
+
+        let json_complete = r#"{"verdict": "approve", "review_complete": true}"#;
+        let output_complete: ReviewOutput = serde_json::from_str(json_complete).unwrap();
+        assert!(output_complete.review_complete);
+
+        let serialized = serde_json::to_value(&output_complete).unwrap();
+        assert!(serialized
+            .get("review_complete")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false));
+
+        // Case: Absent key defaults to false
+        let json_absent = r#"{"verdict": "approve"}"#;
+        let output_absent: ReviewOutput = serde_json::from_str(json_absent).unwrap();
+        assert!(
+            !output_absent.review_complete,
+            "Missing key must default to false"
+        );
+    }
+
+    #[test]
+    fn test_iteration_is_complete_logic() {
+        let review = ReviewOutput {
+            review_complete: true,
+            ..Default::default()
+        };
+        let verdict_false = serde_json::json!({
+            "verdict": "approve",
+            "review_complete": false
+        });
+        let verdict_true = serde_json::json!({
+            "verdict": "approve",
+            "review_complete": true
+        });
+
+        assert!(iteration_is_complete(&[verdict_true], &review));
+        assert!(!iteration_is_complete(&[verdict_false], &review));
+        assert!(!iteration_is_complete(&[], &review));
+    }
+
+    #[test]
+    fn test_emitted_review_complete_is_fail_closed() {
+        // Case 1: Final review claims true, but one verdict is incomplete.
+        // Emitted should be false.
+        let reviewer_verdicts = vec![
+            serde_json::json!({"verdict": "approve", "review_complete": true}),
+            serde_json::json!({"verdict": "comment", "review_complete": false}),
+        ];
+        let review = ReviewOutput {
+            verdict: "approve".into(),
+            review_complete: true,
+            ..Default::default()
+        };
+        // We use the actual production decision function.
+        let emitted = iteration_is_complete(&reviewer_verdicts, &review);
+        assert!(!emitted, "Should be false if any verdict is incomplete");
+
+        // Case 2: Final review claims true, but verdict list is empty.
+        // Emitted should be false.
+        let reviewer_verdicts_empty = vec![];
+        let emitted_empty = iteration_is_complete(&reviewer_verdicts_empty, &review);
+        assert!(!emitted_empty, "Should be false if verdicts list is empty");
+
+        // Case 3: Final review claims false, but all verdicts are complete.
+        // Emitted should be false.
+        let reviewer_verdicts_all_true =
+            vec![serde_json::json!({"verdict": "approve", "review_complete": true})];
+        let review_false = ReviewOutput {
+            verdict: "approve".into(),
+            review_complete: false,
+            ..Default::default()
+        };
+        let emitted_false = iteration_is_complete(&reviewer_verdicts_all_true, &review_false);
+        assert!(
+            !emitted_false,
+            "Should be false if review.review_complete is false"
+        );
+
+        // Case 4: Everything is true.
+        // Emitted should be true.
+        let emitted_true = iteration_is_complete(&reviewer_verdicts_all_true, &review);
+        assert!(emitted_true, "Should be true if both are true");
     }
 }

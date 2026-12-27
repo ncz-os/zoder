@@ -128,7 +128,10 @@ pub fn agent_idle_between_events_s_from_env() -> Option<u64> {
         .ok()
         .and_then(|v| v.parse().ok())
 }
-pub use budget::{estimate_tokens, Budget, BudgetDecline, BudgetVerdict, TrippedCap, WindowSpend};
+pub use budget::{
+    classify_script_family, estimate_tokens, estimate_tokens_family, estimate_tokens_segments,
+    Budget, BudgetDecline, BudgetVerdict, ScriptFamily, TrippedCap, WindowSpend,
+};
 pub use cancel_budget::{
     cancel_ack_budget, cancel_ack_cap_from_env, CANCEL_ACK_CAP_ENV, DEFAULT_CANCEL_ACK_CAP,
 };
