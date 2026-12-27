@@ -710,35 +710,64 @@ pub(crate) struct ReviewerStat {
     pub rejected_green: u64,
 }
 
+/// Per-reason counters for `result.json` records that `collect_perf` skips
+/// instead of folding into the stats. Keeping them visible prevents an operator
+/// from mistaking parser tolerance for data loss.
+#[derive(Debug, Default, Clone, Serialize)]
+pub(crate) struct PerfSkipCounts {
+    /// Job directories with no readable `result.json`.
+    pub missing_file: u64,
+    /// Files present but not valid JSON or UTF-8.
+    pub parse_error: u64,
+    /// Valid JSON records whose `kind` is not `"loop"`.
+    pub kind_mismatch: u64,
+    /// `kind=="loop"` records without a populated `log` array.
+    pub no_log: u64,
+}
+
 /// Walk every `result.json` under the jobs dir and fold it into per-model rows.
 ///
 /// Skips anything that is not a finished `loop` record rather than guessing:
 /// an unreadable or half-written artifact is UNKNOWN, and counting it as a
-/// failure is exactly how apparatus faults get attributed to models.
+/// failure is exactly how apparatus faults get attributed to models. Returned
+/// separately so `zoder jobs perf --json` can report the skip reasons.
 pub(crate) fn collect_perf(
     dir: &Path,
-) -> (BTreeMap<String, AuthorStat>, BTreeMap<String, ReviewerStat>) {
+) -> (
+    BTreeMap<String, AuthorStat>,
+    BTreeMap<String, ReviewerStat>,
+    PerfSkipCounts,
+) {
     let mut authors: BTreeMap<String, AuthorStat> = BTreeMap::new();
     let mut reviewers: BTreeMap<String, ReviewerStat> = BTreeMap::new();
+    let mut skipped = PerfSkipCounts::default();
 
     let Ok(entries) = std::fs::read_dir(dir) else {
-        return (authors, reviewers);
+        return (authors, reviewers, skipped);
     };
     for e in entries.flatten() {
         let f = e.path().join("result.json");
-        let Ok(raw) = std::fs::read_to_string(&f) else {
-            continue;
+        let raw = match std::fs::read_to_string(&f) {
+            Ok(raw) => raw,
+            Err(_) => {
+                skipped.missing_file += 1;
+                continue;
+            }
         };
         let Ok(d) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            skipped.parse_error += 1;
             continue;
         };
         if d.get("kind").and_then(|v| v.as_str()) != Some("loop") {
+            skipped.kind_mismatch += 1;
             continue;
         }
         let Some(log) = d.get("log").and_then(|v| v.as_array()) else {
+            skipped.no_log += 1;
             continue;
         };
         if log.is_empty() {
+            skipped.no_log += 1;
             continue;
         }
 
@@ -803,7 +832,7 @@ pub(crate) fn collect_perf(
             }
         }
     }
-    (authors, reviewers)
+    (authors, reviewers, skipped)
 }
 
 fn pct(num: u64, den: u64) -> String {
@@ -816,10 +845,29 @@ fn pct(num: u64, den: u64) -> String {
 
 pub(crate) fn cmd_perf(_cli: &crate::Cli, json: bool) -> anyhow::Result<()> {
     let dir = resolved_jobs_dir();
-    let (authors, reviewers) = collect_perf(&dir);
+    let (authors, reviewers, skipped) = collect_perf(&dir);
 
+    let total_skipped =
+        skipped.missing_file + skipped.parse_error + skipped.kind_mismatch + skipped.no_log;
     if authors.is_empty() && reviewers.is_empty() {
+        if json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "authors": [],
+                    "reviewers": [],
+                    "skipped": skipped,
+                }))?
+            );
+            return Ok(());
+        }
         println!("no loop records under {}", dir.display());
+        if total_skipped > 0 {
+            println!(
+                "  skipped {} result.json files: {} missing, {} parse errors, {} kind mismatches, {} with no log",
+                total_skipped, skipped.missing_file, skipped.parse_error, skipped.kind_mismatch, skipped.no_log
+            );
+        }
         return Ok(());
     }
 
@@ -849,7 +897,9 @@ pub(crate) fn cmd_perf(_cli: &crate::Cli, json: bool) -> anyhow::Result<()> {
             .collect();
         println!(
             "{}",
-            serde_json::to_string_pretty(&serde_json::json!({"authors": a, "reviewers": r}))?
+            serde_json::to_string_pretty(
+                &serde_json::json!({"authors": a, "reviewers": r, "skipped": skipped})
+            )?
         );
         return Ok(());
     }
@@ -895,6 +945,16 @@ pub(crate) fn cmd_perf(_cli: &crate::Cli, json: bool) -> anyhow::Result<()> {
          rejected-green = rejected while the check PASSED (may be correct: the check can be weaker\n  \
                           than the reviewer, e.g. it passes on an empty diff)"
     );
+    if total_skipped > 0 {
+        println!(
+            "\n  skipped {} result.json files: {} missing, {} parse errors, {} kind mismatches, {} with no log",
+            total_skipped,
+            skipped.missing_file,
+            skipped.parse_error,
+            skipped.kind_mismatch,
+            skipped.no_log
+        );
+    }
     Ok(())
 }
 
@@ -977,6 +1037,66 @@ mod tests {
         )
         .unwrap();
         fs::write(dir.join("output.txt"), b"x").unwrap();
+    }
+
+    /// Exercise each `collect_perf` skip path so `cmd_perf` can report honest
+    /// counters alongside aggregated stats.
+    #[test]
+    fn collect_perf_counts_skipped_records_by_reason() {
+        let dir = fresh_temp_jobs_dir();
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1 valid loop record.
+        let ok = dir.join("ok");
+        fs::create_dir_all(&ok).unwrap();
+        fs::write(
+            ok.join("result.json"),
+            r#"{"kind":"loop","log":[{"author_model":"test","diff_lines":1}]}"#,
+        )
+        .unwrap();
+
+        // 1 valid loop record with an empty log.
+        let empty_log = dir.join("empty-log");
+        fs::create_dir_all(&empty_log).unwrap();
+        fs::write(empty_log.join("result.json"), r#"{"kind":"loop","log":[]}"#).unwrap();
+
+        // 1 valid loop record with no log array.
+        let no_log = dir.join("no-log");
+        fs::create_dir_all(&no_log).unwrap();
+        fs::write(no_log.join("result.json"), r#"{"kind":"loop"}"#).unwrap();
+
+        // 1 record with the wrong kind.
+        let wrong_kind = dir.join("wrong-kind");
+        fs::create_dir_all(&wrong_kind).unwrap();
+        fs::write(
+            wrong_kind.join("result.json"),
+            r#"{"kind":"review","log":[{"reviewer_model":"test"}]}"#,
+        )
+        .unwrap();
+
+        // 1 file that is not valid JSON.
+        let bad_json = dir.join("bad-json");
+        fs::create_dir_all(&bad_json).unwrap();
+        fs::write(bad_json.join("result.json"), "not json").unwrap();
+
+        // 1 job dir with no result.json file.
+        fs::create_dir_all(dir.join("missing")).unwrap();
+
+        let (authors, _reviewers, skipped) = collect_perf(&dir);
+        assert_eq!(authors.len(), 1);
+        assert_eq!(authors["test"].runs, 1);
+        assert_eq!(authors["test"].iters_used, 1);
+
+        assert_eq!(skipped.missing_file, 1);
+        assert_eq!(skipped.parse_error, 1);
+        assert_eq!(skipped.kind_mismatch, 1);
+        assert_eq!(skipped.no_log, 2);
+
+        let v = serde_json::to_value(&skipped).unwrap();
+        assert_eq!(v["missing_file"], 1);
+        assert_eq!(v["parse_error"], 1);
+        assert_eq!(v["kind_mismatch"], 1);
+        assert_eq!(v["no_log"], 2);
     }
 
     // ---- Y-20 / Y-21: prune path-safety ----------------------------------
