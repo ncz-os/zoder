@@ -885,6 +885,7 @@ mod tests {
             estimated_cost_usd: None,
             served_model_claimed: None,
             provider_identity_verified: false,
+            fallback_chain: None,
         })
         .unwrap();
     }
@@ -981,6 +982,7 @@ mod tests {
             estimated_cost_usd: None,
             served_model_claimed: None,
             provider_identity_verified: false,
+            fallback_chain: None,
         };
         entry.tags.caller = Some("ci".into());
         entry.tags.task = Some("review".into());
@@ -1073,6 +1075,7 @@ mod tests {
             estimated_cost_usd: None,
             served_model_claimed: None,
             provider_identity_verified: false,
+            fallback_chain: None,
         };
         led.record(&unknown).unwrap();
         let since = chrono::NaiveDate::from_ymd_opt(2026, 6, 1)
@@ -1243,6 +1246,7 @@ mod tests {
             estimated_cost_usd: None,
             served_model_claimed: None,
             provider_identity_verified: false,
+            fallback_chain: None,
         };
         led.record(&compacted).unwrap();
         compacted.calls = u64::MAX;
