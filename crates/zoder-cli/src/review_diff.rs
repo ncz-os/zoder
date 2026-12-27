@@ -52,6 +52,18 @@ pub fn resolve_limit(flag: Option<usize>, config: Option<usize>, default: usize)
 /// Resolve a size cap with full per-route precedence:
 /// CLI flag > `[review.route_defaults.<model>].*` > `[review].*` > default.
 ///
+/// Precedence matrix:
+///
+/// | Flag | Route | Config | Result |
+/// | :--- | :--- | :--- | :--- |
+/// | Some(F) | - | - | F |
+/// | Some(F) | Some(R) | - | F |
+/// | Some(F) | Some(R) | Some(C) | F |
+/// | None | Some(R) | - | R |
+/// | None | Some(R) | Some(C) | R |
+/// | None | None | Some(C) | C |
+/// | None | None | None | default |
+///
 /// `route` is the reviewer-specific value (already looked up for the resolved
 /// reviewer model), so a caller only has to pass the three `Option`s it holds.
 pub fn resolve_limit_for_route(
@@ -69,6 +81,9 @@ pub fn resolve_limit_for_route(
 /// `[review.route_defaults.nemotron-3-ultra-550b-a55b]` entry matches the
 /// served id `nvidia/nemotron-3-ultra-550b-a55b` without the operator having to
 /// spell the provider prefix. The exact key always wins over a basename match.
+///
+/// This lookup provides the `Route` component in the precedence matrix
+/// used by `resolve_limit_for_route`.
 pub fn route_default_for<'a>(
     route_defaults: &'a BTreeMap<String, RouteReviewDefaults>,
     model: &str,
@@ -103,6 +118,18 @@ pub struct ReviewCaps {
 /// Resolve the sizing for `model` with precedence
 /// CLI flag > `[review.route_defaults.<model>]` > `[review]` > built-in
 /// default (9000 / 120000; chunks derived from the two caps).
+///
+/// Precedence matrix:
+///
+/// | Flag | Route | Config | Result |
+/// | :------ | :--- | :--- | :--- |
+/// | Some(F) | - | - | F |
+/// | Some(F) | Some(R) | - | F |
+/// | Some(F) | Some(R) | Some(C) | F |
+/// | None | Some(R) | - | R |
+/// | None | Some(R) | Some(C) | R |
+/// | None | None | Some(C) | C |
+/// | None | None | None | default |
 pub fn resolve_review_caps(
     flag_hunk: Option<usize>,
     flag_diff: Option<usize>,
@@ -1772,9 +1799,16 @@ mod tests {
     #[test]
     fn resolve_limit_prefers_flag_then_route_then_config_then_default() {
         use super::{resolve_limit_for_route, DEFAULT_MAX_HUNK_BYTES};
+        // Row 1, 2, 3: Flag wins
         assert_eq!(resolve_limit_for_route(Some(1), Some(2), Some(3), 9), 1);
+        assert_eq!(resolve_limit_for_route(Some(1), None, Some(3), 9), 1);
+        assert_eq!(resolve_limit_for_route(Some(1), None, None, 9), 1);
+        // Row 4, 5: Route wins
         assert_eq!(resolve_limit_for_route(None, Some(2), Some(3), 9), 2);
+        assert_eq!(resolve_limit_for_route(None, Some(2), None, 9), 2);
+        // Row 6: Config wins
         assert_eq!(resolve_limit_for_route(None, None, Some(3), 9), 3);
+        // Row 7: Default wins
         assert_eq!(
             resolve_limit_for_route(None, None, None, DEFAULT_MAX_HUNK_BYTES),
             9_000
