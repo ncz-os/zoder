@@ -282,18 +282,32 @@ zoder scratch ls [--json]
 # Show usage statistics
 zoder scratch usage
 
+# Show scratch status (volume tracking, runs, last operations)
+zoder scratch status [--json]
+
 # Reap old scratch directories
-zoder scratch reap [--dry-run] [--older-than DUR] [--root PATH]
+zoder scratch reap [--dry-run] [--older-than DUR] [--root PATH] [--leases-only]
+
+# Reap scratch space at a given intensity level (Hive protocol v1)
+zoder scratch reap-command --level <normal|preemptive|emergency> \
+    [--target-free-pct N] [--older-than DUR] [--command-id ID]
 ```
 
 ### Behavior
 
-> **Scope note (round 2):** the `zoder scratch` CLI (`ls`/`usage`/`reap`), the `[scratch]` config
-> block, and the `ScratchDir`/`ScratchManager` library are implemented and covered by the tests
-> listed below. Wiring creation and disposal into the `loop`/`exec` run entry points, and writing
-> the scratch block into the run ledger, is delivered by a later job. Until then no production run
-> path constructs a `ScratchDir`; only the tests and the `reap` CLI exercise the module. The
-> bullets below describe the implemented library behavior, not yet a live run-completion hook.
+> **Scope note (round 2):** the `zoder scratch` CLI (`ls`/`usage`/`status`/`reap`/`reap-command`)
+> is wired end to end: each subcommand dispatches from
+> `crates/zoder-cli/src/main.rs` (`Some(Cmd::Scratch { cmd })`) to
+> `zoder-cli/src/scratch_cli.rs::run_scratch_command` against the `[scratch]` config block and the
+> `ScratchDir`/`ScratchManager` library, with unit tests in `scratch_cli.rs`.
+>
+> What remains is run-path integration, not CLI behavior: scratch construction/disposal is not
+> hooked into the `loop`/`exec` run entry points, and the scratch block is not written to the run
+> ledger. Follow-up wiring work is (1) construct a `ScratchDir` for each run, (2) dispose it at run
+> end, and (3) record the scratch block in the ledger so `status`/`reap-command` can attribute
+> directories to runs in production. Until then no production run path constructs a `ScratchDir`,
+> so only the CLI subcommands and tests exercise the module. The bullets below describe the
+> implemented library behavior, not yet a live run-completion hook.
 
 1. **Automatic Cleanup (library)**: A `ScratchDir` handle renames its directory into `.trash` when
    `dispose` is called; the removal finishes in the background. The run entry points are not wired
