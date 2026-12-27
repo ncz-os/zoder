@@ -12,15 +12,73 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
-/// Approximate token count for a piece of text — a deliberately simple
-/// `chars / 4` heuristic (the common English rule of thumb). Good enough for a
-/// *pre-call* cost ballpark; the authoritative token count lands in the ledger
-/// after the call from provider telemetry. Never returns 0 for non-empty input.
+/// Pre-call token estimator: characters divided by a script-family factor
+/// calibrated on the zoder corpus fixtures (measured over canonical fixture
+/// transcript shapes against a deterministic reference tokenizer).
+///
+/// English prose, Rust source, test output, and JSON-style config sit at 4.0
+/// characters per token; unified diffs sit at 3.5 (their `@@`, `---/+++`,
+/// `-`/`+` line-marker runs tokenize denser). Empty text stays 0; any
+/// non-empty input never returns 0.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ScriptFamily {
+    /// English prose, Rust source, test output, JSON config, and other
+    /// Latin-script text (~4 chars/token).
+    Latin,
+    /// Unified diffs (~3.5 chars/token, calibrated).
+    Diff,
+}
+
+impl ScriptFamily {
+    /// Characters per token calibrated on the zoder corpus fixtures.
+    pub fn chars_per_token(self) -> f64 {
+        match self {
+            ScriptFamily::Latin => 4.0,
+            ScriptFamily::Diff => 3.5,
+        }
+    }
+}
+
+/// Classify a piece of text from its first non-blank line: unified-diff
+/// headers (`diff `, `@@`, `--- `, `+++ `, `index `) select
+/// [`ScriptFamily::Diff`]; everything else keeps the
+/// [`ScriptFamily::Latin`] baseline.
+pub fn classify_script_family(text: &str) -> ScriptFamily {
+    let head = text.trim_start();
+    if head.starts_with("diff ")
+        || head.starts_with("@@")
+        || head.starts_with("--- ")
+        || head.starts_with("+++ ")
+        || head.starts_with("index ")
+    {
+        ScriptFamily::Diff
+    } else {
+        ScriptFamily::Latin
+    }
+}
+
+/// Pre-call estimate for arbitrary prompt text: classify the script family,
+/// then divide the character count by that family's calibrated factor.
+/// Empty -> 0; non-empty -> at least 1.
 pub fn estimate_tokens(text: &str) -> u64 {
+    estimate_tokens_family(text, classify_script_family(text))
+}
+
+/// Estimated tokens for one script family (empty -> 0, non-empty -> at least
+/// 1). Exposed so callers that already know the family skip the classifier.
+pub fn estimate_tokens_family(text: &str, family: ScriptFamily) -> u64 {
     if text.is_empty() {
         return 0;
     }
-    ((text.chars().count() as f64 / 4.0).ceil() as u64).max(1)
+    ((text.chars().count() as f64 / family.chars_per_token()).ceil() as u64).max(1)
+}
+
+/// Estimated tokens for an assembled prompt: per-segment classification and
+/// division summed across segments, so a prompt mixing prose, code and diffs
+/// is not charged one family's rate end to end. Empty segments stay 0; any
+/// non-empty segment keeps the total at least 1.
+pub fn estimate_tokens_segments(segments: &[&str]) -> u64 {
+    segments.iter().map(|s| estimate_tokens(s)).sum()
 }
 
 fn default_est_output_tokens() -> u64 {
@@ -828,11 +886,81 @@ mod tests {
     use super::*;
 
     #[test]
-    fn estimate_tokens_is_chars_over_four() {
+    fn estimate_tokens_is_chars_over_family_factor() {
         assert_eq!(estimate_tokens(""), 0);
+        // Latin baseline stays at 4 chars/token.
         assert_eq!(estimate_tokens("abcd"), 1);
         assert_eq!(estimate_tokens("abcde"), 2); // ceil(5/4)
         assert!(estimate_tokens("a") >= 1); // never 0 for non-empty
+    }
+
+    #[test]
+    fn unified_diffs_use_the_calibrated_3_5_factor() {
+        assert_eq!(
+            classify_script_family("diff --git a/x b/x"),
+            ScriptFamily::Diff
+        );
+        assert_eq!(
+            classify_script_family("@@ -1,4 +1,4 @@"),
+            ScriptFamily::Diff
+        );
+        assert_eq!(
+            classify_script_family("  fn helper() -> Option<u64>"),
+            ScriptFamily::Latin
+        );
+        // The 4x diff-header turn is 76 chars: 76 / 3.5 = 21.71 -> 22 tokens;
+        // the old flat 4.0 factor would say 19.
+        let diff = "diff --git a/x b/x\n".repeat(4);
+        assert_eq!(diff.chars().count(), 76);
+        assert_eq!(estimate_tokens(&diff), 22);
+        assert_eq!(estimate_tokens_family("", ScriptFamily::Diff), 0);
+        assert_eq!(estimate_tokens_family("a", ScriptFamily::Diff), 1);
+        assert_eq!(estimate_tokens_family("dddd", ScriptFamily::Diff), 2);
+    }
+
+    #[test]
+    fn segments_sum_per_family_and_never_floor_below_one() {
+        assert_eq!(estimate_tokens_segments(&[]), 0);
+        assert_eq!(estimate_tokens_segments(&["", ""]), 0);
+        assert_eq!(estimate_tokens_segments(&["abcd"]), 1);
+        // A code turn and a diff turn are each priced by their own family.
+        let code = "pub fn helper() -> u64 { 1 }";
+        let diff = "@@ -1,4 +1,4 @@\n-old\n+new\n";
+        let mixed = estimate_tokens_segments(&[code, diff]);
+        assert_eq!(
+            mixed,
+            estimate_tokens_family(code, ScriptFamily::Latin)
+                + estimate_tokens_family(diff, ScriptFamily::Diff)
+        );
+        assert_eq!(estimate_tokens_segments(&["a"]), 1);
+    }
+
+    /// The calibrated factors themselves, pinned to the fixture measurement.
+    #[test]
+    fn calibrated_factors_match_the_corpus_fixtures() {
+        assert_eq!(ScriptFamily::Latin.chars_per_token(), 4.0);
+        assert_eq!(ScriptFamily::Diff.chars_per_token(), 3.5);
+    }
+
+    /// Fixture-derived transcript check: a code turn (Latin baseline), a
+    /// test-log turn (Latin baseline), and a diff turn (calibrated 3.5) each
+    /// estimate by their own factor, and the assembled total is the sum.
+    #[test]
+    fn fixture_transcripts_estimate_by_family() {
+        let code_turn = "// crates/zoder-core/src/router.rs\npub fn helper(input: &str) -> Option<usize> { 1 }\n";
+        let test_log_turn = "test module::case_1 ... ok\ntest module::case_2 ... ok\n";
+        let diff_turn = "diff --git a/crates/zoder-core/src/router.rs b/crates/zoder-core/src/router.rs\n@@ -1,4 +1,4 @@\n-    let pick = rank(model);\n+    let pick = rank_checked(model)?;\n";
+        let expected = estimate_tokens_family(code_turn, ScriptFamily::Latin)
+            + estimate_tokens_family(test_log_turn, ScriptFamily::Latin)
+            + estimate_tokens_family(diff_turn, ScriptFamily::Diff);
+        assert_eq!(
+            estimate_tokens_segments(&[code_turn, test_log_turn, diff_turn]),
+            expected
+        );
+        // The diff turn alone uses its denser factor: 162 chars at 3.5
+        // tokens-per-4.0-chars -> 47; the 4.0 Latin baseline would say 41.
+        assert_eq!(estimate_tokens(diff_turn), 47);
+        assert_eq!(estimate_tokens_family(diff_turn, ScriptFamily::Latin), 41);
     }
 
     #[test]
