@@ -1960,6 +1960,15 @@ enum PricingCmd {
         #[arg(long)]
         force: bool,
     },
+    /// Install a recurring schedule that runs `zoder pricing refresh` automatically.
+    ///
+    /// Uses systemd timers on Linux or launchd on macOS so the catalog stays
+    /// current without manual invocation.
+    Schedule {
+        /// Refresh interval (e.g. `1h`, `6h`, `12h`, `24h`).
+        #[arg(long)]
+        interval: String,
+    },
     /// Show the catalog rate for a model (per-token components, USD per Mtok).
     Show {
         /// Model id (tolerant: exact, case-insensitive, or leaf match).
@@ -18155,6 +18164,130 @@ fn uninstall_daily_job() -> anyhow::Result<String> {
     }
 }
 
+/// Parse a duration string (e.g. `1h`, `6h`, `24h`) into seconds.
+fn parse_duration(s: &str) -> anyhow::Result<u64> {
+    let s = s.trim();
+    if let Some(num) = s.strip_suffix("h") {
+        let hours = num
+            .parse::<u64>()
+            .map_err(|_| anyhow::anyhow!("invalid duration: {s}"))?;
+        Ok(hours * 3600)
+    } else if let Some(num) = s.strip_suffix("m") {
+        let mins = num
+            .parse::<u64>()
+            .map_err(|_| anyhow::anyhow!("invalid duration: {s}"))?;
+        Ok(mins * 60)
+    } else if let Some(num) = s.strip_suffix("s") {
+        let secs = num
+            .parse::<u64>()
+            .map_err(|_| anyhow::anyhow!("invalid duration: {s}"))?;
+        Ok(secs)
+    } else {
+        // Try parsing as plain seconds.
+        let secs = s.parse::<u64>().map_err(|_| {
+            anyhow::anyhow!("invalid duration: {s} (use 1h, 6h, 12h, 24h, or seconds)")
+        })?;
+        Ok(secs)
+    }
+}
+
+/// Install a recurring `zoder pricing refresh` schedule using systemd (Linux)
+/// or launchd (macOS).
+async fn install_pricing_schedule(bin: &Path, interval_secs: u64) -> anyhow::Result<()> {
+    let home = Config::home();
+    match current_backend() {
+        DailyBackend::Launchd => {
+            let plist_path = home.join("Library/LaunchAgents/dev.ncz.zoder-pricing.plist");
+            std::fs::create_dir_all(
+                plist_path
+                    .parent()
+                    .ok_or_else(|| anyhow::anyhow!("plist path has no parent"))?,
+            )?;
+            std::fs::write(
+                &plist_path,
+                render_pricing_launchd_plist(bin, interval_secs),
+            )?;
+            println!(
+                "installed pricing refresh schedule:\n  wrote: {}",
+                plist_path.display()
+            );
+        }
+        DailyBackend::SystemdUser => {
+            let dir = home.join(".config/systemd/user");
+            std::fs::create_dir_all(&dir)?;
+            let service_path = dir.join("zoder-pricing.service");
+            let timer_path = dir.join("zoder-pricing.timer");
+            std::fs::write(&service_path, render_pricing_systemd_service(bin))?;
+            std::fs::write(&timer_path, render_pricing_systemd_timer(interval_secs))?;
+            println!(
+                "installed pricing refresh schedule:\n  wrote: {}, {}\n  load: systemctl --user enable --now zoder-pricing.timer (in {})",
+                service_path.display(),
+                timer_path.display(),
+                dir.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Render a launchd plist for recurring pricing refreshes.
+fn render_pricing_launchd_plist(bin: &Path, interval_secs: u64) -> String {
+    let bin = bin.display();
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>dev.ncz.zoder-pricing</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>{bin}</string>
+        <string>pricing</string>
+        <string>refresh</string>
+    </array>
+    <key>StartInterval</key>
+    <integer>{interval_secs}</integer>
+    <key>StandardOutPath</key>
+    <string>/tmp/zoder-pricing.out.log</string>
+    <key>StandardErrorPath</key>
+    <string>/tmp/zoder-pricing.err.log</string>
+</dict>
+</plist>
+"#
+    )
+}
+
+/// Render a systemd user service for one pricing refresh.
+fn render_pricing_systemd_service(bin: &Path) -> String {
+    format!(
+        "[Unit]\n\
+         Description=zoder recurring pricing refresh\n\
+         \n\
+         [Service]\n\
+         Type=oneshot\n\
+         ExecStart={} pricing refresh\n",
+        bin.display()
+    )
+}
+
+/// Render a systemd user timer for a recurring pricing refresh at the given
+/// interval.
+fn render_pricing_systemd_timer(interval_secs: u64) -> String {
+    format!(
+        "[Unit]\n\
+         Description=zoder recurring pricing refresh timer\n\
+         \n\
+         [Timer]\n\
+         OnUnitActiveSec={interval_secs}\n\
+         Unit=zoder-pricing.service\n\
+         \n\
+         [Install]\n\
+         WantedBy=timers.target\n",
+        interval_secs = interval_secs
+    )
+}
+
 async fn cmd_refresh(cli: &Cli, force: bool) -> anyhow::Result<()> {
     let eng = Engine::load()?;
     let default_id = eng.cfg.default_provider.clone();
@@ -19509,6 +19642,11 @@ async fn cmd_pricing(action: &PricingCmd, json: bool) -> anyhow::Result<()> {
                 None => println!("{model}: not in catalog (treated as $0 / free)"),
             }
             Ok(())
+        }
+        PricingCmd::Schedule { interval } => {
+            let duration = parse_duration(interval)?;
+            let bin = std::env::current_exe()?;
+            install_pricing_schedule(&bin, duration).await
         }
     }
 }
@@ -29894,5 +30032,58 @@ mod quota_refresh_sibling_tests {
             !siblings.contains(&"minimax-m3".to_string()),
             "an unresolved credential must not match a real bearer sibling: {siblings:?}"
         );
+    }
+
+    #[test]
+    fn parse_duration_hours() {
+        assert_eq!(parse_duration("1h").unwrap(), 3600);
+        assert_eq!(parse_duration("6h").unwrap(), 21600);
+        assert_eq!(parse_duration("12h").unwrap(), 43200);
+        assert_eq!(parse_duration("24h").unwrap(), 86400);
+    }
+
+    #[test]
+    fn parse_duration_minutes() {
+        assert_eq!(parse_duration("30m").unwrap(), 1800);
+        assert_eq!(parse_duration("60m").unwrap(), 3600);
+    }
+
+    #[test]
+    fn parse_duration_seconds() {
+        assert_eq!(parse_duration("60s").unwrap(), 60);
+        assert_eq!(parse_duration("3600s").unwrap(), 3600);
+        assert_eq!(parse_duration("100").unwrap(), 100);
+    }
+
+    #[test]
+    fn parse_duration_rejects_bad_input() {
+        assert!(parse_duration("abc").is_err());
+        assert!(parse_duration("1x").is_err());
+        assert!(parse_duration("-5h").is_err());
+    }
+
+    #[test]
+    fn render_pricing_launchd_plist_includes_interval() {
+        let bin = Path::new("/usr/local/bin/zoder");
+        let plist = render_pricing_launchd_plist(bin, 21600);
+        assert!(plist.contains("<string>/usr/local/bin/zoder</string>"));
+        assert!(plist.contains("<string>pricing</string>"));
+        assert!(plist.contains("<string>refresh</string>"));
+        assert!(plist.contains("<integer>21600</integer>"));
+    }
+
+    #[test]
+    fn render_pricing_systemd_service_executes_pricing_refresh() {
+        let bin = Path::new("/usr/local/bin/zoder");
+        let svc = render_pricing_systemd_service(bin);
+        assert!(svc.contains("ExecStart=/usr/local/bin/zoder pricing refresh"));
+        assert!(svc.contains("Type=oneshot"));
+    }
+
+    #[test]
+    fn render_pricing_systemd_timer_includes_interval() {
+        let timer = render_pricing_systemd_timer(86400);
+        assert!(timer.contains("OnUnitActiveSec=86400"));
+        assert!(timer.contains("Unit=zoder-pricing.service"));
     }
 }
