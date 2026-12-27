@@ -584,9 +584,22 @@ fn provider_knob_defaults(provider: Provider) -> ProviderKnobDefaults {
 /// [`RouteKnobs::with_override`]. Every field is `Option<T>` so a config
 /// that only pins `cap_guard = 92` keeps the provider defaults and
 /// global defaults intact for every other field.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+///
+/// The three identity fields are REQUIRED (not `Option<T>`): an override
+/// that does not name the exact provider / account / plan it belongs to
+/// is ambiguous, so it is refused at parse time rather than guessed at
+/// apply time. `RouteKnobs::with_override` uses them as the binding
+/// check between the override and the triple being built.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RouteKnobOverride {
+    /// Provider config name the override applies to (`openai_codex`,
+    /// `anthropic`, `openai`, `minimax`, `other`).
+    pub provider: String,
+    /// Account config name the override applies to.
+    pub account_id: String,
+    /// Plan config name the override applies to.
+    pub plan: String,
     /// Below this used-percent, route to the paid subscription.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub use_target: Option<f64>,
@@ -605,8 +618,29 @@ pub struct RouteKnobOverride {
 }
 
 impl RouteKnobOverride {
-    /// Apply every `Some` field onto `base`, leaving `None` fields as-is.
-    pub(crate) fn apply(&self, base: RouteKnobs) -> RouteKnobs {
+    /// `true` when the override names the given triple exactly
+    /// (provider matched case-insensitively against
+    /// [`provider_config_key`]).
+    pub fn matches(&self, provider: Provider, account_id: &str, plan: &str) -> bool {
+        self.provider
+            .eq_ignore_ascii_case(provider_config_key(provider))
+            && self.account_id == account_id
+            && self.plan == plan
+    }
+
+    /// Apply every `Some` field onto `base` when the override names the
+    /// given triple; a mismatch returns `base` unchanged rather than
+    /// leaking another account's knobs into this routing decision.
+    pub(crate) fn apply(
+        &self,
+        base: RouteKnobs,
+        provider: Provider,
+        account_id: &str,
+        plan: &str,
+    ) -> RouteKnobs {
+        if !self.matches(provider, account_id, plan) {
+            return base;
+        }
         let mut out = base;
         if let Some(v) = self.use_target {
             out.use_target = v;
@@ -700,8 +734,8 @@ impl RouteKnobSettings {
             .unwrap_or_default()
     }
 
-    /// Resolve the account override for an exact triple. Returns `None`
-    /// when no matching key is configured.
+    /// Resolve the account override configured under the exact canonical
+    /// key for this triple. Returns `None` when no such key exists.
     pub fn account_override(
         &self,
         provider: Provider,
@@ -712,11 +746,39 @@ impl RouteKnobSettings {
         self.account.get(&key).cloned()
     }
 
-    /// Resolve the account override by raw config key (see
-    /// [`parse_route_knob_key`]). Returns `None` for malformed keys.
-    pub fn override_for_key(&self, key: &str) -> Option<RouteKnobOverride> {
-        let (provider, account_id, plan) = parse_route_knob_key(key)?;
-        self.account_override(provider, &account_id, &plan)
+    /// Resolve the account override for this triple from ANY key in
+    /// `[route_knobs.account]` that resolves to it: canonical keys match
+    /// exactly, malformed keys (extra components) and unknown provider
+    /// names never leak into a different triple, and entries whose inline
+    /// `provider` / `account_id` / `plan` fields disagree with the key are
+    /// skipped rather than applied. Returns `None` when nothing matches.
+    pub fn override_for_triple(
+        &self,
+        provider: Provider,
+        account_id: &str,
+        plan: &str,
+    ) -> Option<RouteKnobOverride> {
+        // Fast path: exact canonical key.
+        if let Some(o) = self.account_override(provider, account_id, plan) {
+            if o.matches(provider, account_id, plan) {
+                return Some(o);
+            }
+        }
+        // Slow path: scan every configured key so a hand-edited key with
+        // surrounding whitespace still resolves.
+        for (key, o) in &self.account {
+            if let Some((parsed_provider, parsed_account, parsed_plan)) = parse_route_knob_key(key)
+            {
+                if o.matches(parsed_provider, &parsed_account, &parsed_plan)
+                    && parsed_provider == provider
+                    && parsed_account == account_id
+                    && parsed_plan == plan
+                {
+                    return Some(o.clone());
+                }
+            }
+        }
+        None
     }
 }
 
@@ -742,7 +804,7 @@ impl RouteKnobs {
                 provider,
                 account_id,
                 plan,
-                settings.account_override(provider, account_id, plan),
+                settings.override_for_triple(provider, account_id, plan),
             )
     }
 
@@ -761,16 +823,18 @@ impl RouteKnobs {
     }
 
     /// Layer the per-(provider, account, plan) override on top. `None`
-    /// leaves the knobs unchanged.
+    /// leaves the knobs unchanged; an override whose inline identity
+    /// (`provider` / `account_id` / `plan`) does not name this triple is
+    /// ignored rather than applied.
     pub fn with_override(
         self,
-        _provider: Provider,
-        _account_id: &str,
-        _plan: &str,
+        provider: Provider,
+        account_id: &str,
+        plan: &str,
         override_knobs: Option<RouteKnobOverride>,
     ) -> Self {
         match override_knobs {
-            Some(o) => o.apply(self),
+            Some(o) => o.apply(self, provider, account_id, plan),
             None => self,
         }
     }
@@ -5184,17 +5248,23 @@ mod tests {
                 (
                     "openai_codex:acct-1:pro".to_string(),
                     RouteKnobOverride {
+                        provider: "openai_codex".into(),
+                        account_id: "acct-1".into(),
+                        plan: "pro".into(),
                         use_target: Some(70.0),
                         budget_mode: Some(BudgetMode::Chargeback),
                         chargeback_budget_usd: Some(12.5),
-                        ..RouteKnobOverride::default()
+                        ..route_knob_value_defaults()
                     },
                 ),
                 (
                     "openai_codex:acct-2:pro".to_string(),
                     RouteKnobOverride {
+                        provider: "openai_codex".into(),
+                        account_id: "acct-2".into(),
+                        plan: "pro".into(),
                         cap_guard: Some(95.0),
-                        ..RouteKnobOverride::default()
+                        ..route_knob_value_defaults()
                     },
                 ),
             ]),
@@ -5223,7 +5293,12 @@ mod tests {
                 "minimax": {"use_target": 60.0}
             },
             "account": {
-                "openai_codex:acct-1:pro": {"use_target": 70.0}
+                "openai_codex:acct-1:pro": {
+                    "provider": "openai_codex",
+                    "account_id": "acct-1",
+                    "plan": "pro",
+                    "use_target": 70.0
+                }
             }
         });
         let s: RouteKnobSettings = serde_json::from_value(raw).unwrap();
@@ -5234,9 +5309,26 @@ mod tests {
             ProviderKnobDefaults::default()
         );
         let o = s
-            .account_override(Provider::OpenaiCodex, "acct-1", "pro")
+            .override_for_triple(Provider::OpenaiCodex, "acct-1", "pro")
             .expect("override must resolve");
         assert!(o.use_target == Some(70.0));
+        // Serialize back out: identity fields round-trip, unset Option
+        // fields are skipped.
+        let json = serde_json::to_value(&s).unwrap();
+        assert_eq!(
+            json["account"]["openai_codex:acct-1:pro"]["use_target"],
+            serde_json::json!(70.0)
+        );
+        assert!(json["account"]["openai_codex:acct-1:pro"]
+            .get("cap_guard")
+            .is_none());
+        assert_eq!(
+            json["provider"]["openai_codex"]["cap_guard"],
+            serde_json::json!(92.0)
+        );
+        // Re-parse the serialized form identically.
+        let s2: RouteKnobSettings = serde_json::from_value(json).unwrap();
+        assert_eq!(s, s2);
         // Key parsing: case-insensitive provider, exact account/plan.
         assert!(parse_route_knob_key("openai_codex:acct-1:pro").is_some());
         assert!(parse_route_knob_key("OpenAI_Codex:acct-1:pro").is_some());
@@ -5248,27 +5340,153 @@ mod tests {
         assert!(parse_route_knob_key("openai_codex:  :plan").is_none());
         assert!(parse_route_knob_key("openai_codex:acct:  ").is_none());
         // Surrounding whitespace is trimmed; a whitespace-only component is
-        // rejected like a missing one.
-        // Unknown provider names resolve to Other rather than erroring,
-        // and still look up the Other account overrides.
-        let mut s2 = RouteKnobSettings {
-            provider: std::collections::BTreeMap::new(),
-            account: std::collections::BTreeMap::from([(
-                "other:acct:plan".to_string(),
-                RouteKnobOverride {
-                    use_target: Some(65.0),
-                    ..RouteKnobOverride::default()
-                },
-            )]),
-        };
-        let o = s2
-            .override_for_key("somevendor:acct:plan")
-            .expect("unknown provider must resolve to Other");
-        assert!(o.use_target == Some(65.0));
+        // rejected like a missing one. Unknown provider names resolve to
+        // Other rather than erroring.
+        assert!(parse_route_knob_key("somevendor:acct:plan").is_some());
         assert!(!s.provider.is_empty());
         assert_eq!(s.account.len(), 1);
         assert!(RouteKnobSettings::default().is_empty());
         assert!(!s.is_empty());
+        assert!(parse_route_knob_key("  :acct:plan").is_some());
+        assert_eq!(
+            parse_route_knob_key("openai_codex:acct:plan").map(|(p, ..)| p),
+            Some(Provider::OpenaiCodex)
+        );
+        assert_eq!(
+            parse_route_knob_key("anthropic:acct:plan").map(|(p, ..)| p),
+            Some(Provider::Anthropic)
+        );
+        assert_eq!(
+            parse_route_knob_key("openai:acct:plan").map(|(p, ..)| p),
+            Some(Provider::Openai)
+        );
+        assert_eq!(
+            parse_route_knob_key("minimax:acct:plan").map(|(p, ..)| p),
+            Some(Provider::MiniMax)
+        );
+        assert_eq!(
+            parse_route_knob_key("somevendor:acct:plan").map(|(p, ..)| p),
+            Some(Provider::Other)
+        );
+        // Exact key lookups agree with key parsing for every family.
+        let full = RouteKnobSettings {
+            provider: std::collections::BTreeMap::new(),
+            account: std::collections::BTreeMap::from([
+                (
+                    "openai_codex:acct:plan".to_string(),
+                    RouteKnobOverride {
+                        provider: "openai_codex".into(),
+                        account_id: "acct".into(),
+                        plan: "plan".into(),
+                        cap_guard: Some(93.0),
+                        ..route_knob_value_defaults()
+                    },
+                ),
+                (
+                    "anthropic:acct:plan".to_string(),
+                    RouteKnobOverride {
+                        provider: "anthropic".into(),
+                        account_id: "acct".into(),
+                        plan: "plan".into(),
+                        cap_guard: Some(94.0),
+                        ..route_knob_value_defaults()
+                    },
+                ),
+                (
+                    "openai:acct:plan".to_string(),
+                    RouteKnobOverride {
+                        provider: "openai".into(),
+                        account_id: "acct".into(),
+                        plan: "plan".into(),
+                        cap_guard: Some(95.0),
+                        ..route_knob_value_defaults()
+                    },
+                ),
+                (
+                    "minimax:acct:plan".to_string(),
+                    RouteKnobOverride {
+                        provider: "minimax".into(),
+                        account_id: "acct".into(),
+                        plan: "plan".into(),
+                        cap_guard: Some(96.0),
+                        ..route_knob_value_defaults()
+                    },
+                ),
+            ]),
+        };
+        let k = RouteKnobs::for_triple(Provider::OpenaiCodex, "acct", "plan", &full);
+        assert!((k.cap_guard - 93.0).abs() < 1e-9);
+        let k = RouteKnobs::for_triple(Provider::Anthropic, "acct", "plan", &full);
+        assert!((k.cap_guard - 94.0).abs() < 1e-9);
+        let k = RouteKnobs::for_triple(Provider::Openai, "acct", "plan", &full);
+        assert!((k.cap_guard - 95.0).abs() < 1e-9);
+        let k = RouteKnobs::for_triple(Provider::MiniMax, "acct", "plan", &full);
+        assert!((k.cap_guard - 96.0).abs() < 1e-9);
+    }
+
+    #[cfg(test)]
+    fn route_knob_value_defaults() -> RouteKnobOverride {
+        RouteKnobOverride {
+            provider: String::new(),
+            account_id: String::new(),
+            plan: String::new(),
+            use_target: None,
+            cap_guard: None,
+            budget_mode: None,
+            chargeback_budget_usd: None,
+            reset_imminence_threshold: None,
+        }
+    }
+
+    #[test]
+    fn account_override_ignores_identity_mismatch() {
+        // An override keyed correctly but whose inline identity names a
+        // different triple must not apply.
+        let s = RouteKnobSettings {
+            provider: std::collections::BTreeMap::new(),
+            account: std::collections::BTreeMap::from([(
+                "openai_codex:acct-1:pro".to_string(),
+                RouteKnobOverride {
+                    provider: "anthropic".into(),
+                    account_id: "acct-1".into(),
+                    plan: "pro".into(),
+                    use_target: Some(70.0),
+                    ..route_knob_value_defaults()
+                },
+            )]),
+        };
+        let k = RouteKnobs::for_triple(Provider::OpenaiCodex, "acct-1", "pro", &s);
+        assert!((k.use_target - DEFAULT_USE_TARGET).abs() < 1e-9);
+        // A direct with_override with a mismatched identity is a no-op.
+        let o = RouteKnobOverride {
+            provider: "anthropic".into(),
+            account_id: "acct-1".into(),
+            plan: "pro".into(),
+            cap_guard: Some(99.0),
+            ..route_knob_value_defaults()
+        };
+        let k =
+            RouteKnobs::default().with_override(Provider::OpenaiCodex, "acct-1", "pro", Some(o));
+        assert!((k.cap_guard - DEFAULT_CAP_GUARD).abs() < 1e-9);
+    }
+
+    #[test]
+    fn account_override_resolves_case_insensitively() {
+        let s = RouteKnobSettings {
+            provider: std::collections::BTreeMap::new(),
+            account: std::collections::BTreeMap::from([(
+                "openai_codex:acct-1:pro".to_string(),
+                RouteKnobOverride {
+                    provider: "OPENAI_CODEX".into(),
+                    account_id: "acct-1".into(),
+                    plan: "pro".into(),
+                    cap_guard: Some(91.0),
+                    ..route_knob_value_defaults()
+                },
+            )]),
+        };
+        let k = RouteKnobs::for_triple(Provider::OpenaiCodex, "acct-1", "pro", &s);
+        assert!((k.cap_guard - 91.0).abs() < 1e-9);
     }
 
     #[test]
@@ -5327,11 +5545,28 @@ mod tests {
         .unwrap_err();
         assert!(err.to_string().contains("cap_gaurd"), "{err}");
         let err = serde_json::from_value::<RouteKnobOverride>(serde_json::json!({
+            "provider": "openai_codex",
+            "account_id": "a",
+            "plan": "p",
             "cap_guard": 90.0,
             "cap_gaurd": 91.0
         }))
         .unwrap_err();
         assert!(err.to_string().contains("cap_gaurd"), "{err}");
+        // Identity fields are required: an override without them fails
+        // with the first missing field name (`provider`).
+        let err = serde_json::from_value::<RouteKnobOverride>(serde_json::json!({
+            "cap_guard": 90.0
+        }))
+        .unwrap_err();
+        assert!(err.to_string().contains("provider"), "{err}");
+        // Same shape missing `plan` still fails on a required field.
+        let err = serde_json::from_value::<RouteKnobOverride>(serde_json::json!({
+            "provider": "openai_codex",
+            "account_id": "a"
+        }))
+        .unwrap_err();
+        assert!(err.to_string().contains("plan"), "{err}");
     }
 
     #[test]
