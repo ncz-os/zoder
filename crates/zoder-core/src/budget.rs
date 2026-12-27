@@ -248,14 +248,28 @@ impl Budget {
     /// month-to-date total. A non-positive estimate is always within budget
     /// (the free path is never gated by spend caps).
     ///
+    /// On a spend-window cap trip (daily, weekly, monthly) this method records
+    /// the decline via `note_budget_decline`, so callers cannot forget the
+    /// cooldown write.
+    ///
     /// Kept for the two-argument call shape: day and week windows read as
     /// zero here (no ledger evidence), so only per-call and monthly caps
     /// can trip. Callers with all three window spends use
     /// [`Budget::evaluate_windows_decline`].
-    pub fn evaluate(&self, estimate_usd: f64, month_spent_usd: f64) -> BudgetVerdict {
+    pub fn evaluate(
+        &self,
+        ledger_path: &Path,
+        estimate_usd: f64,
+        month_spent_usd: f64,
+    ) -> BudgetVerdict {
         match self.evaluate_windows_decline(estimate_usd, WindowSpend::month_only(month_spent_usd))
         {
-            Ok(Some(decline)) => BudgetVerdict::Confirm(decline.message),
+            Ok(Some(decline)) => {
+                if decline.any_cap_tripped() {
+                    let _ = note_budget_decline(Some(ledger_path), Some(&decline), Utc::now());
+                }
+                BudgetVerdict::Confirm(decline.message)
+            }
             Ok(None) => BudgetVerdict::WithinBudget,
             // `evaluate_windows_decline` never fails on these inputs; a
             // decline is still the safe answer if it ever did.
@@ -824,7 +838,54 @@ mod tests {
     #[test]
     fn no_caps_is_always_within_budget() {
         let b = Budget::default();
-        assert_eq!(b.evaluate(9999.0, 9999.0), BudgetVerdict::WithinBudget);
+        let ledger = std::path::Path::new("ledger.jsonl");
+        assert_eq!(
+            b.evaluate(ledger, 9999.0, 9999.0),
+            BudgetVerdict::WithinBudget
+        );
+    }
+
+    /// `Budget::evaluate` wires the decline side-effect itself: a tripped
+    /// spend-window cap confirms, and `note_budget_decline` records it so
+    /// callers cannot forget the cooldown write.
+    #[test]
+    fn evaluate_records_monthly_cap_decline() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = dir.path().join("ledger.jsonl");
+        let b = Budget {
+            monthly_cap_usd: Some(10.0),
+            ..Default::default()
+        };
+        assert!(
+            matches!(b.evaluate(&ledger, 0.75, 9.50), BudgetVerdict::Confirm(_)),
+            "the monthly cap must trip"
+        );
+        let marker = crate::host_cooldown::read_cooldown(&ledger)
+            .expect("reading the marker must not fail")
+            .expect("a monthly cap trip through evaluate must leave a live marker");
+        assert_eq!(marker.reason, crate::host_cooldown::REASON_MONTHLY_CAP);
+        assert_eq!(marker.limit_usd, Some(10.0));
+        assert_eq!(marker.spent_usd, Some(9.50));
+    }
+
+    /// A non-window decline (per-call cap) still confirms and still reaches
+    /// `note_budget_decline`, which filters it out rather than parking the host.
+    #[test]
+    fn evaluate_per_call_decline_records_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = dir.path().join("ledger.jsonl");
+        let b = Budget {
+            max_cost_per_call_usd: Some(0.50),
+            ..Default::default()
+        };
+        assert!(
+            matches!(b.evaluate(&ledger, 0.75, 0.0), BudgetVerdict::Confirm(_)),
+            "the per-call cap must trip"
+        );
+        assert!(
+            !crate::host_cooldown::cooldown_active(&ledger),
+            "a per-call cap is a per-CALL condition: it must not park the host"
+        );
     }
 
     #[test]
@@ -834,8 +895,9 @@ mod tests {
             monthly_cap_usd: Some(0.01),
             ..Default::default()
         };
+        let ledger = std::path::Path::new("ledger.jsonl");
         // $0 estimate (free model) passes even with tiny caps already blown.
-        assert_eq!(b.evaluate(0.0, 100.0), BudgetVerdict::WithinBudget);
+        assert_eq!(b.evaluate(ledger, 0.0, 100.0), BudgetVerdict::WithinBudget);
     }
 
     #[test]
@@ -844,8 +906,9 @@ mod tests {
             max_cost_per_call_usd: Some(0.50),
             ..Default::default()
         };
-        assert_eq!(b.evaluate(0.40, 0.0), BudgetVerdict::WithinBudget);
-        match b.evaluate(0.75, 0.0) {
+        let ledger = std::path::Path::new("ledger.jsonl");
+        assert_eq!(b.evaluate(ledger, 0.40, 0.0), BudgetVerdict::WithinBudget);
+        match b.evaluate(ledger, 0.75, 0.0) {
             BudgetVerdict::Confirm(m) => assert!(m.contains("per-call cap")),
             _ => panic!("expected Confirm over per-call cap"),
         }
@@ -857,10 +920,11 @@ mod tests {
             monthly_cap_usd: Some(10.0),
             ..Default::default()
         };
+        let ledger = std::path::Path::new("ledger.jsonl");
         // 9.50 already spent + 0.40 = 9.90, under 10 -> ok.
-        assert_eq!(b.evaluate(0.40, 9.50), BudgetVerdict::WithinBudget);
+        assert_eq!(b.evaluate(ledger, 0.40, 9.50), BudgetVerdict::WithinBudget);
         // 9.50 + 0.75 = 10.25, over 10 -> confirm.
-        match b.evaluate(0.75, 9.50) {
+        match b.evaluate(ledger, 0.75, 9.50) {
             BudgetVerdict::Confirm(m) => assert!(m.contains("monthly cap")),
             _ => panic!("expected Confirm over monthly cap"),
         }
@@ -989,7 +1053,8 @@ mod tests {
             monthly_cap_usd: Some(1.0),
             ..Default::default()
         };
-        match b.evaluate(0.50, 0.80) {
+        let ledger = std::path::Path::new("ledger.jsonl");
+        match b.evaluate(ledger, 0.50, 0.80) {
             BudgetVerdict::Confirm(m) => {
                 assert!(m.contains("per-call cap"));
                 assert!(m.contains("monthly cap"));
