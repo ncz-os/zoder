@@ -215,6 +215,26 @@ no fleet addresses, no keys.
   the secondary pool must contain neither the primary nor any author
   route (`agentic.rs` reviewer-pool setup).
 
+## Unwired hooks
+
+`ProfileDefaults` (`crates/zoder-core/src/config.rs`) carries profile-dependent
+accessors that are intentionally unwired: no production path consults them
+today. Each entry names the accessor so a future wiring change has a documented
+baseline to update.
+
+- `fleet_pull_updates` (`config.rs:ProfileDefaults::fleet_pull_updates`) —
+  fleet-driven update pulling. The release check runs on every profile
+  regardless; the accessor is hook-only.
+- `terse_io` (`config.rs:ProfileDefaults::terse_io`) — terse agent I/O.
+  Hook-only; fleet output token bounding and standalone fuller output are the
+  intended behavior when a path is wired to it.
+- `cost_backstop_monthly_usd` (`config.rs:ProfileDefaults::cost_backstop_monthly_usd`) —
+  suggested monthly spend backstop for a fresh standalone install. Hook-only;
+  the shipped standalone template carries the matching `[budget]` value.
+- `reviewer_pool_default` (`config.rs:ProfileDefaults::reviewer_pool_default`) —
+  secondary reviewer pool as a fleet default. Hook-only; the pool is opt-in via
+  `--reviewer-pool-routes` on both profiles.
+
 ## Scratch Management
 
 Automatic scratch directory management prevents leaked work directories from completed runs.
