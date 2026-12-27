@@ -10184,7 +10184,7 @@ fn is_line_spec(tail: &str) -> bool {
 /// The iteration-level predicate the loop record stores as
 /// `review_complete`: absent evidence is incomplete, and every reviewer
 /// verdict must say `review_complete: true`.
-fn iteration_review_complete(reviewer_verdicts: &[serde_json::Value]) -> bool {
+pub(crate) fn iteration_review_complete(reviewer_verdicts: &[serde_json::Value]) -> bool {
     !reviewer_verdicts.is_empty()
         && reviewer_verdicts.iter().all(|v| {
             v.get("review_complete")
@@ -31755,7 +31755,11 @@ mod review_completeness_tests {
     }
 
     #[test]
-    fn test_iteration_review_complete_logic() {
+    fn test_iteration_is_complete_logic() {
+        let review = ReviewOutput {
+            review_complete: true,
+            ..Default::default()
+        };
         let verdict_false = serde_json::json!({
             "verdict": "approve",
             "review_complete": false
@@ -31765,9 +31769,9 @@ mod review_completeness_tests {
             "review_complete": true
         });
 
-        assert!(iteration_review_complete(&[verdict_true]));
-        assert!(!iteration_review_complete(&[verdict_false]));
-        assert!(!iteration_review_complete(&[]));
+        assert!(iteration_is_complete(&[verdict_true], &review));
+        assert!(!iteration_is_complete(&[verdict_false], &review));
+        assert!(!iteration_is_complete(&[], &review));
     }
 
     #[test]
