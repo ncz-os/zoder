@@ -240,6 +240,73 @@ pub struct ModelEntry {
 }
 
 #[cfg(test)]
+mod alias_env_guard {
+    //! One lock for every test that reads or sets `$ZODER_MODEL_ALIASES`.
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NONCE: AtomicU64 = AtomicU64::new(0);
+
+    /// Process-wide mutex around `$ZODER_MODEL_ALIASES`, which `Corpus::load`
+    /// reads. EVERY test in this binary that mutates that variable — or that
+    /// calls `Corpus::load`/`Corpus::load_with_cap` and then asserts model
+    /// counts, alias resolution, or `OverlayReport` contents — must hold it
+    /// for its whole body, otherwise a developer's real
+    /// `~/.zoder/model-aliases.json` (or a sibling test's overlay) can change
+    /// what `load` returns. Same contract as `zoder-cli`'s
+    /// `test_env::ENV_LOCK` for `ZODER_HOME`.
+    static OVERLAY_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// RAII override of `$ZODER_MODEL_ALIASES`. Holds [`OVERLAY_ENV_LOCK`] for
+    /// its lifetime and restores the previous value on drop, so the env is only
+    /// redirected for the duration of one test.
+    pub(super) struct AliasEnvGuard {
+        _lock: std::sync::MutexGuard<'static, ()>,
+        prev: Option<std::ffi::OsString>,
+    }
+
+    impl AliasEnvGuard {
+        /// Point the overlay lookup at `path`.
+        pub(super) fn new(path: &Path) -> Self {
+            let lock = OVERLAY_ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+            let prev = std::env::var_os(MODEL_ALIASES_ENV);
+            std::env::set_var(MODEL_ALIASES_ENV, path);
+            Self { _lock: lock, prev }
+        }
+
+        /// Pin the overlay to a path that does not exist — the "no overlay
+        /// deployed" state, made explicit so a test asserting on the corpus
+        /// shape can never pick up the machine's real overlay.
+        pub(super) fn none() -> Self {
+            let mut missing = std::env::temp_dir();
+            missing.push(format!(
+                "zoder-absent-overlay-{}-{}",
+                std::process::id(),
+                NONCE.fetch_add(1, Ordering::Relaxed)
+            ));
+            Self::new(&missing)
+        }
+
+        /// Re-point an existing guard at `path` WITHOUT releasing the lock.
+        /// Tests that load several overlay fixtures hold one guard for their
+        /// whole body and move the env var between fixtures instead of
+        /// re-acquiring it (which would also drop the protection in between).
+        pub(super) fn retarget(&mut self, path: &Path) {
+            std::env::set_var(MODEL_ALIASES_ENV, path);
+        }
+    }
+
+    impl Drop for AliasEnvGuard {
+        fn drop(&mut self) {
+            match &self.prev {
+                Some(v) => std::env::set_var(MODEL_ALIASES_ENV, v),
+                None => std::env::remove_var(MODEL_ALIASES_ENV),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 mod ingest_free_chat_tests {
     use super::*;
 
@@ -411,35 +478,8 @@ mod ingest_free_chat_tests {
 
 #[cfg(test)]
 mod overlay_merge_tests {
+    use super::alias_env_guard::AliasEnvGuard;
     use super::*;
-    use std::sync::{Mutex, MutexGuard};
-
-    static OVERLAY_ENV_LOCK: Mutex<()> = Mutex::new(());
-
-    struct AliasEnvGuard {
-        _lock: MutexGuard<'static, ()>,
-        prev: Option<std::ffi::OsString>,
-    }
-
-    impl AliasEnvGuard {
-        fn new(path: &Path) -> Self {
-            let lock = OVERLAY_ENV_LOCK
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let prev = std::env::var_os(MODEL_ALIASES_ENV);
-            std::env::set_var(MODEL_ALIASES_ENV, path);
-            Self { _lock: lock, prev }
-        }
-    }
-
-    impl Drop for AliasEnvGuard {
-        fn drop(&mut self) {
-            match &self.prev {
-                Some(value) => std::env::set_var(MODEL_ALIASES_ENV, value),
-                None => std::env::remove_var(MODEL_ALIASES_ENV),
-            }
-        }
-    }
 
     const OVERLAY: &str = r#"{
         "models": [
@@ -485,6 +525,7 @@ mod overlay_merge_tests {
 
     #[test]
     fn overlay_cannot_replace_an_existing_catalog_row() {
+        let _env = AliasEnvGuard::none();
         let dir = tempfile::tempdir().unwrap();
         let catalog = write(dir.path(), "catalog.json", CATALOG);
         let overlay = write(dir.path(), "overlay.json", OVERLAY);
@@ -510,6 +551,7 @@ mod overlay_merge_tests {
 
     #[test]
     fn overlay_unknown_row_is_metadata_only_and_not_in_free_chat() {
+        let _env = AliasEnvGuard::none();
         let dir = tempfile::tempdir().unwrap();
         let catalog = write(dir.path(), "catalog.json", CATALOG);
         let overlay = write(dir.path(), "overlay.json", OVERLAY);
@@ -546,6 +588,7 @@ mod overlay_merge_tests {
 
     #[test]
     fn load_metadata_preserves_fresh_catalog_provenance() {
+        let _env = AliasEnvGuard::none();
         let dir = tempfile::tempdir().unwrap();
         let catalog = write(dir.path(), "catalog.json", CATALOG);
         let overlay = write(dir.path(), "overlay.json", OVERLAY);
@@ -2166,66 +2209,9 @@ mod capability_tests {
 
 #[cfg(test)]
 mod corpus_io_tests {
+    use super::alias_env_guard::AliasEnvGuard;
     use super::*;
     use std::io::Write;
-
-    /// Process-wide mutex around `$ZODER_MODEL_ALIASES`, which `Corpus::load`
-    /// reads. EVERY test in this binary that mutates that variable — or that
-    /// calls `Corpus::load`/`Corpus::load_with_cap` and then asserts model
-    /// counts, alias resolution, or `OverlayReport` contents — must hold it
-    /// for its whole body, otherwise a developer's real
-    /// `~/.zoder/model-aliases.json` (or a sibling test's overlay) can change
-    /// what `load` returns. Same contract as `zoder-cli`'s
-    /// `test_env::ENV_LOCK` for `ZODER_HOME`.
-    static OVERLAY_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    /// RAII override of `$ZODER_MODEL_ALIASES`. Holds [`OVERLAY_ENV_LOCK`] for
-    /// its lifetime and restores the previous value on drop, so the env is only
-    /// redirected for the duration of one test.
-    struct AliasEnvGuard {
-        _lock: std::sync::MutexGuard<'static, ()>,
-        prev: Option<std::ffi::OsString>,
-    }
-
-    impl AliasEnvGuard {
-        /// Point the overlay lookup at `path`.
-        fn new(path: &Path) -> Self {
-            let lock = OVERLAY_ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-            let prev = std::env::var_os(MODEL_ALIASES_ENV);
-            std::env::set_var(MODEL_ALIASES_ENV, path);
-            Self { _lock: lock, prev }
-        }
-
-        /// Pin the overlay to a path that does not exist — the "no overlay
-        /// deployed" state, made explicit so a test asserting on the corpus
-        /// shape can never pick up the machine's real overlay.
-        fn none() -> Self {
-            let mut missing = std::env::temp_dir();
-            missing.push(format!(
-                "zoder-absent-overlay-{}-{}",
-                std::process::id(),
-                SAVE_NONCE.fetch_add(1, Ordering::Relaxed)
-            ));
-            Self::new(&missing)
-        }
-
-        /// Re-point an existing guard at `path` WITHOUT releasing the lock.
-        /// Tests that load several overlay fixtures hold one guard for their
-        /// whole body and move the env var between fixtures instead of
-        /// re-acquiring it (which would also drop the protection in between).
-        fn retarget(&mut self, path: &Path) {
-            std::env::set_var(MODEL_ALIASES_ENV, path);
-        }
-    }
-
-    impl Drop for AliasEnvGuard {
-        fn drop(&mut self) {
-            match &self.prev {
-                Some(v) => std::env::set_var(MODEL_ALIASES_ENV, v),
-                None => std::env::remove_var(MODEL_ALIASES_ENV),
-            }
-        }
-    }
 
     fn tmpdir() -> std::path::PathBuf {
         let mut d = std::env::temp_dir();
