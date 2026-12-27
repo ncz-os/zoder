@@ -4739,6 +4739,22 @@ mod lock_deadline_tests {
         holder
     }
 
+    /// Assert that a ledger-lock timeout used the configured budget and
+    /// identified the competing holder.
+    fn assert_bounded_error(error: anyhow::Error, budget: &str) {
+        let message = format!("{error:#}");
+        assert!(
+            message.contains(&format!(
+                "timed out after {budget}s waiting for the ledger lock at"
+            )),
+            "the deadline error must use the shared budget: {message}"
+        );
+        assert!(
+            message.contains("another process holds it"),
+            "the deadline error must identify the competing holder: {message}"
+        );
+    }
+
     #[test]
     fn billable_reservation_caller_timeout_overrides_unbounded_env_setting() {
         with_budget(0.0, || {
@@ -4751,8 +4767,12 @@ mod lock_deadline_tests {
                 Err(error) => error,
             };
             drop(holder);
-            assert!(started.elapsed() < Duration::from_secs(1));
-            assert!(error.to_string().contains("timed out"));
+            let elapsed = started.elapsed();
+            assert!(
+                elapsed < Duration::from_secs(1),
+                "reserve_billable_bounded took {elapsed:?}, not bounded by its 40 ms deadline"
+            );
+            assert_bounded_error(error, "0.04");
         });
     }
 
@@ -4765,13 +4785,23 @@ mod lock_deadline_tests {
             let dir = tempfile::tempdir().unwrap();
             let lock_path = dir.path().join("ledger.jsonl.lock.owner");
             let holder = hold_from_another_open(&lock_path);
+            let started = Instant::now();
 
             let file = open_lock_file(&lock_path).unwrap();
             let error = lock_owner_sidecar_bounded(&file, &lock_path)
                 .expect_err("a held sidecar must time out");
             drop(holder);
+            let elapsed = started.elapsed();
+            assert!(
+                elapsed < Duration::from_secs(1),
+                "the owner-sidecar helper took {elapsed:?}, not bounded by its 0.3 s budget"
+            );
 
             let message = format!("{error:#}");
+            assert!(
+                message.contains("timed out after 0.3s waiting for the ledger lock at"),
+                "the owner-sidecar helper must use the shared budget: {message}"
+            );
             assert!(
                 message.contains("another thread of this process holds it"),
                 "the owner-sidecar message must name the real holder: {message}"
@@ -4873,15 +4903,15 @@ mod lock_deadline_tests {
             let error = result.expect_err("the shared read must fail when the lock budget expires");
             let message = format!("{error:#}");
             assert!(
-                message.contains("timed out after 1s waiting for the ledger lock at")
-                    && message.contains("(shared lock"),
-                "the deadline error must name the timeout and the shared lock: {message}"
-            );
-            assert!(
                 // Bound close to the 1 s budget: a 10 s bound would pass even
                 // if the deadline arithmetic or backoff were wrong.
                 elapsed < Duration::from_secs(3),
                 "the shared read took {elapsed:?}, not bounded by its 1 s budget"
+            );
+            assert!(
+                message.contains("timed out after 1s waiting for the ledger lock at")
+                    && message.contains("(shared lock"),
+                "the deadline error must name the timeout and the shared lock: {message}"
             );
         });
     }
@@ -5013,6 +5043,76 @@ mod lock_deadline_tests {
             result.expect("the unbounded acquisition must succeed after the release");
             worker.join().unwrap();
         });
+    }
+
+    /// The zero opt-out applies to every exclusive and shared acquisition
+    /// path: each operation stays blocked until its holder releases the lock,
+    /// then succeeds instead of falling back to the default timeout.
+    #[test]
+    fn zero_budget_keeps_every_bounded_operation_waiting_until_release() {
+        fn record_at(path: &Path, entry: &Entry) -> anyhow::Result<()> {
+            Ledger::new(path).record(entry)
+        }
+        fn entries_observed_at(path: &Path) -> anyhow::Result<()> {
+            Ledger::new(path).entries_observed(|_, _| {})?;
+            Ok(())
+        }
+        fn entries_strict_at(path: &Path) -> anyhow::Result<()> {
+            Ledger::new(path).entries_strict()?;
+            Ok(())
+        }
+        fn entries_shared_at(path: &Path) -> anyhow::Result<()> {
+            Ledger::new(path).entries_strict_shared()?;
+            Ok(())
+        }
+        type LedgerOperation = fn(&Path, &Entry) -> anyhow::Result<()>;
+        let operations: &[(&str, LedgerOperation)] = &[
+            ("record", |path: &Path, entry: &Entry| {
+                record_at(path, entry)
+            }),
+            ("entries_observed", |path: &Path, _: &Entry| {
+                entries_observed_at(path)
+            }),
+            ("entries_strict", |path: &Path, _: &Entry| {
+                entries_strict_at(path)
+            }),
+            ("open_shared", |path: &Path, _: &Entry| {
+                entries_shared_at(path)
+            }),
+        ];
+
+        for (operation, run) in operations {
+            with_budget(0.0, || {
+                let dir = tempfile::tempdir().unwrap();
+                let path = dir.path().join("ledger.jsonl");
+                let entry = row();
+                let holder = hold_from_another_open(&Ledger::new(&path).lock_path());
+                let (tx, rx) = mpsc::channel();
+                let worker = std::thread::spawn({
+                    let path = path.clone();
+                    move || {
+                        let result = run(&path, &entry);
+                        let _ = tx.send(result.is_ok());
+                    }
+                });
+
+                assert!(
+                    rx.recv_timeout(Duration::from_millis(150)).is_err(),
+                    "{operation} must keep waiting with the zero-budget opt-out"
+                );
+                drop(holder);
+                let result = rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap_or_else(|error| {
+                        panic!("{operation} must complete after the holder releases it: {error}")
+                    });
+                assert!(
+                    result,
+                    "{operation} must succeed with the zero-budget opt-out"
+                );
+                worker.join().unwrap();
+            });
+        }
     }
 
     /// The Drop path must never panic and must never block: an armed
