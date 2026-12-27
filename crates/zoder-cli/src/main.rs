@@ -1746,8 +1746,9 @@ enum JobsCmd {
     /// 7 days (so a recent failed loop is still recoverable for
     /// debugging).
     Prune {
-        /// Only prune finished jobs older than this duration (e.g. `7d`,
-        /// `24h`, `30m`, `60s`). Default: 7 days.
+        /// Only prune finished jobs older than this duration: seconds
+        /// (`60s`), minutes (`30m`), hours (`24h`), days (`7d`), or weeks
+        /// (`2w`). Default: 7 days.
         #[arg(long, value_name = "DURATION")]
         older_than: Option<String>,
         /// Always keep the N most-recent finished jobs (regardless of age).

@@ -38,23 +38,36 @@ fn resolved_jobs_dir() -> PathBuf {
 
 // ---------------------------------------------------------------------------
 // Duration parsing — keep it small. Accepted shapes:
-//   30s, 5m, 24h, 7d
+//   30s, 5m, 24h, 7d, 2w
 // Returns the parsed chrono::Duration (positive) or a friendly error so
 // the caller (`cmd_jobs_prune`) can surface a clap-like usage hint.
 // ---------------------------------------------------------------------------
 
+/// Suffix -> constructor, largest unit first (`w`/`d`/`h`/`m`/`s`).
+type DurationCtor = fn(i64) -> Duration;
+
+/// Unit suffix accepted by `parse_duration`, largest first. Kept in one
+/// place so the accept list and the error hint stay in sync.
+const DURATION_UNITS: [(&str, DurationCtor); 5] = [
+    ("w", Duration::weeks),
+    ("d", Duration::days),
+    ("h", Duration::hours),
+    ("m", Duration::minutes),
+    ("s", Duration::seconds),
+];
+
 /// Parse a short duration token (`<n><unit>`) into a positive `Duration`.
-/// Whitespace is trimmed. Unit is required and case-sensitive (`d`/`h`/
-/// `m`/`s`); everything else is rejected so a typo never silently means
-/// "prune nothing" (which is the dangerous failure mode of an over-
-/// permissive parser).
+/// Whitespace is trimmed. Unit is required and case-sensitive
+/// (`w`/`d`/`h`/`m`/`s`, see `DURATION_UNITS`); everything else is rejected
+/// so a typo never silently means "prune nothing" (which is the dangerous
+/// failure mode of an over-permissive parser).
 pub(crate) fn parse_duration(s: &str) -> anyhow::Result<Duration> {
     let s = s.trim();
     if s.is_empty() {
         return Err(anyhow!("duration must not be empty"));
     }
     let (num, unit) = s.split_at(s.find(|c: char| !c.is_ascii_digit()).ok_or_else(|| {
-        anyhow!("missing unit in duration {s:?}; expected e.g. `7d`, `24h`, `30m`, `60s`")
+        anyhow!("missing unit in duration {s:?}; expected e.g. `2w`, `7d`, `24h`, `30m`, `60s`")
     })?);
     let n: i64 = num.parse().with_context(|| {
         format!("invalid duration {s:?}: numeric part {num:?} is not an integer")
@@ -62,25 +75,27 @@ pub(crate) fn parse_duration(s: &str) -> anyhow::Result<Duration> {
     if n <= 0 {
         return Err(anyhow!("duration must be positive: {s:?}"));
     }
-    let d = match unit {
-        "s" => Duration::seconds(n),
-        "m" => Duration::minutes(n),
-        "h" => Duration::hours(n),
-        "d" => Duration::days(n),
-        other => {
-            return Err(anyhow!(
-                "unknown duration unit {other:?} in {s:?}; expected one of `s`/`m`/`h`/`d`"
-            ));
-        }
-    };
+    let d = DURATION_UNITS
+        .iter()
+        .find(|(u, _)| *u == unit)
+        .map(|(_, to_duration)| to_duration(n))
+        .ok_or_else(|| {
+            let accepted = DURATION_UNITS
+                .iter()
+                .map(|(u, _)| format!("`{u}`"))
+                .collect::<Vec<_>>()
+                .join("/");
+            anyhow!("unknown duration unit {unit:?} in {s:?}; expected one of {accepted}")
+        })?;
     Ok(d)
 }
 
-/// Render a positive `Duration` in the most-natural unit we have. Used
-/// for both the "age" column on `jobs list` and the default-retention
-/// banner on `jobs prune`. Negative values are normalized to `0s` so a
-/// clock skew on `started` (or our own test fixtures that backdate
-/// timestamps) still prints something readable.
+/// Render a positive `Duration` in the most-natural unit we have: seconds
+/// under a minute, minutes under an hour, hours under a day, days under a
+/// week, weeks above that. Used for both the "age" column on `jobs list`
+/// and the default-retention banner on `jobs prune`. Negative values are
+/// normalized to `0s` so a clock skew on `started` (or our own test fixtures
+/// that backdate timestamps) still prints something readable.
 fn human_age(d: Duration) -> String {
     let secs = d.num_seconds().max(0);
     if secs < 60 {
@@ -104,12 +119,24 @@ fn human_age(d: Duration) -> String {
             format!("{h}h{r}m")
         };
     }
-    let days = secs / 86_400;
-    let r = (secs % 86_400) / 3600;
+    if secs < 604_800 {
+        let days = secs / 86_400;
+        let r = (secs % 86_400) / 3600;
+        return if r == 0 {
+            format!("{days}d")
+        } else {
+            format!("{days}d{r}h")
+        };
+    }
+    // >= 1 week: render the whole span in weeks rather than collapsing into
+    // something like `21d3h`, so a 3-week-old job prints `3w` and a 10-day
+    // job prints `1w3d`.
+    let weeks = secs / 604_800;
+    let r = (secs % 604_800) / 86_400;
     if r == 0 {
-        format!("{days}d")
+        format!("{weeks}w")
     } else {
-        format!("{days}d{r}h")
+        format!("{weeks}w{r}d")
     }
 }
 
@@ -1135,6 +1162,8 @@ mod tests {
         assert_eq!(parse_duration("5m").unwrap(), Duration::minutes(5));
         assert_eq!(parse_duration("24h").unwrap(), Duration::hours(24));
         assert_eq!(parse_duration("7d").unwrap(), Duration::days(7));
+        // Week form: `--older-than 2w` was previously rejected.
+        assert_eq!(parse_duration("2w").unwrap(), Duration::weeks(2));
         // Whitespace toleration.
         assert_eq!(parse_duration("  9m  ").unwrap(), Duration::minutes(9));
     }
@@ -1146,8 +1175,16 @@ mod tests {
         // Negative / zero.
         assert!(parse_duration("0d").is_err());
         assert!(parse_duration("-3h").is_err());
-        // Unknown unit.
+        assert!(parse_duration("0w").is_err());
+        assert!(parse_duration("-1w").is_err());
+        // Unknown unit (including the year suffix `y`, which stays unhandled
+        // rather than silently widening the accepted set).
         assert!(parse_duration("7y").is_err());
+        assert!(parse_duration("7wk").is_err());
+        // Units are case-sensitive: `W` / `H` / `M` are not accepted aliases.
+        assert!(parse_duration("2W").is_err());
+        assert!(parse_duration("3H").is_err());
+        assert!(parse_duration("5M").is_err());
         // Empty.
         assert!(parse_duration("").is_err());
         // Garbage.
@@ -1172,6 +1209,13 @@ mod tests {
         );
         assert_eq!(human_age(Duration::days(2)), "2d");
         assert_eq!(human_age(Duration::days(2) + Duration::hours(3)), "2d3h");
+        // Week scale: anything >= 1 week renders in weeks, not raw days.
+        assert_eq!(human_age(Duration::days(6) + Duration::hours(23)), "6d23h");
+        assert_eq!(human_age(Duration::days(7)), "1w");
+        assert_eq!(human_age(Duration::days(10) + Duration::hours(3)), "1w3d");
+        assert_eq!(human_age(Duration::weeks(3)), "3w");
+        assert_eq!(human_age(Duration::weeks(3) + Duration::hours(30)), "3w1d");
+        assert_eq!(human_age(Duration::weeks(52)), "52w");
     }
 
     // ---- collect_jobs / build_rows ---------------------------------------
@@ -1685,6 +1729,8 @@ mod tests {
     }
 
     /// `--older-than 24h` keeps a 2h finished job and prunes a 30d job.
+    /// The same boundary applies to the week form: `2w` must parse and filter
+    /// by age rather than aborting the command with an unknown-unit error.
     #[test]
     fn prune_older_than_filters_by_age() {
         let _lock = crate::test_env::ENV_LOCK
@@ -1714,6 +1760,92 @@ mod tests {
         assert!(
             !after.contains("old"),
             "30d-old finished job must be pruned under --older-than 24h; after={after:?}"
+        );
+
+        match prev {
+            Some(v) => std::env::set_var("ZODER_HOME", v),
+            None => std::env::remove_var("ZODER_HOME"),
+        }
+    }
+
+    /// Week-scale end-to-end: `--older-than 2w` parses, prunes a 30d job,
+    /// keeps a 10d job, and still never touches the running set.
+    #[test]
+    fn prune_older_than_accepts_weeks() {
+        let _lock = crate::test_env::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let prev = std::env::var("ZODER_HOME").ok();
+        let home = tempfile::tempdir().unwrap();
+        let home_path = home.path().to_path_buf();
+        std::env::set_var("ZODER_HOME", &home_path);
+        let jobs_dir = home_path.join("jobs");
+        fs::create_dir_all(&jobs_dir).unwrap();
+        let _recent = make_job(&jobs_dir, "w-young", "done", 999_310, Duration::days(10), 8);
+        let _ancient = make_job(&jobs_dir, "w-old", "done", 999_311, Duration::days(30), 8);
+        let _live = make_job(
+            &jobs_dir,
+            "w-running",
+            "running",
+            std::process::id(),
+            Duration::days(30),
+            8,
+        );
+
+        let cli = Cli::try_parse_from(["zoder", "jobs", "prune", "--older-than", "2w"]).unwrap();
+        cmd_jobs_prune(&cli, prune_args(None, Some("2w"), false, false)).expect("prune ok");
+
+        let after: std::collections::HashSet<String> = fs::read_dir(&jobs_dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        assert!(
+            after.contains("w-young"),
+            "10d-old finished job must survive --older-than 2w; after={after:?}"
+        );
+        assert!(
+            !after.contains("w-old"),
+            "30d-old finished job must be pruned under --older-than 2w; after={after:?}"
+        );
+        assert!(
+            after.contains("w-running"),
+            "running job must survive --older-than 2w regardless of age; after={after:?}"
+        );
+
+        match prev {
+            Some(v) => std::env::set_var("ZODER_HOME", v),
+            None => std::env::remove_var("ZODER_HOME"),
+        }
+    }
+
+    /// An unsupported unit still fails before anything is removed — the
+    /// unknown-unit guard predates the `w` addition and must not regress.
+    #[test]
+    fn prune_older_than_rejects_unknown_unit() {
+        let _lock = crate::test_env::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let prev = std::env::var("ZODER_HOME").ok();
+        let home = tempfile::tempdir().unwrap();
+        let home_path = home.path().to_path_buf();
+        std::env::set_var("ZODER_HOME", &home_path);
+        let jobs_dir = home_path.join("jobs");
+        fs::create_dir_all(&jobs_dir).unwrap();
+        let _old = make_job(&jobs_dir, "u-old", "done", 999_320, Duration::days(30), 8);
+
+        let err = cmd_jobs_prune(
+            &Cli::try_parse_from(["zoder", "jobs", "prune", "--older-than", "2wk"]).unwrap(),
+            prune_args(None, Some("2wk"), false, false),
+        )
+        .expect_err("unknown unit must fail");
+        assert!(
+            err.to_string().contains("unknown duration unit"),
+            "error names the rejected unit; got {err}"
+        );
+        assert!(
+            jobs_dir.join("u-old").exists(),
+            "nothing is removed when the duration fails to parse"
         );
 
         match prev {
