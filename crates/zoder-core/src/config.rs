@@ -2650,6 +2650,16 @@ pub struct Config {
     /// (`RoutingConfig::active()`), preserving the legacy free-only behavior.
     #[serde(default)]
     pub routing: RoutingConfig,
+    /// `[route_knobs]` block: per-provider utilization defaults and
+    /// per-(provider, account_id, plan) overrides applied on top of
+    /// [`RouteKnobs::default`] inside `zoder-core::utilization`. An
+    /// absent block changes nothing. See
+    /// [`crate::utilization::RouteKnobSettings`].
+    #[serde(
+        default,
+        skip_serializing_if = "crate::utilization::RouteKnobSettings::is_empty"
+    )]
+    pub route_knobs: crate::utilization::RouteKnobSettings,
     /// `[pricing]` block: where the installed price/corpus data comes from.
     /// Absent => `auto` (today's behaviour: the daily auto-refresh may
     /// re-pull public data). `file` means the installed files are
@@ -4401,6 +4411,7 @@ impl Config {
             models: BTreeMap::new(),
             budget: crate::budget::Budget::default(),
             routing: RoutingConfig::default(),
+            route_knobs: crate::utilization::RouteKnobSettings::default(),
             pricing: PricingConfig::default(),
             exec_safety: ExecSafetyConfig::default(),
             review: ReviewConfig::default(),

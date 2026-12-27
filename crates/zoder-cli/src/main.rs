@@ -16829,7 +16829,6 @@ fn render_subscription_utilization_section(
             continue;
         }
         let (util_prov, plan_key) = agentic::utilization_key(p);
-        let knobs = RouteKnobs::for_triple(util_prov, &p.id, &plan_label(plan));
         // KNEMON per-account identity: thread the configured
         // `effective_account_id()` into the AccountView so two
         // accounts on the same `(provider, tier)` keep separate views.
@@ -16837,6 +16836,8 @@ fn render_subscription_utilization_section(
         // without `account_id` resolves to `DEFAULT_ACCOUNT_ID` and
         // produces a byte-identical view.
         let account_id = plan.effective_account_id();
+        let knobs =
+            RouteKnobs::for_triple(util_prov, &account_id, &plan_label(plan), &cfg.route_knobs);
         let view = build_account_view(
             util_prov,
             account_id,
