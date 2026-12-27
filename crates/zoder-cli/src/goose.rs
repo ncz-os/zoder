@@ -5,7 +5,7 @@
 
 use std::path::{Path, PathBuf};
 
-use anyhow::{anyhow, Context};
+use anyhow::Context;
 use serde::{Deserialize, Serialize};
 
 use zoder_core::Config;
@@ -948,8 +948,8 @@ pub(crate) fn cmd_configure(edit: bool, validate: bool) -> anyhow::Result<()> {
     let cfg_path = Config::home().join("config.json");
     let engine_cfg = engine_config_file();
 
-    if let Some(code) = run_config_editor(edit, &cfg_path)? {
-        return Err(anyhow!("editor exited with {code}"));
+    if run_config_editor(edit, &cfg_path)?.is_some() {
+        return Ok(());
     }
 
     // Default: show locations + a validation summary.
@@ -1582,12 +1582,22 @@ mod configure_tests {
     }
 
     #[test]
-    fn edit_failure_is_returned_from_editor_helper() {
+    fn edit_runs_and_returns_before_validation() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.json");
+        let script = dir.path().join("editor.sh");
+        std::fs::write(&script, "#!/bin/sh\nexit 7\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
         let mut env = zoder_test_support::EnvGuard::new();
-        env.set("EDITOR", "false");
-        assert_eq!(super::run_config_editor(true, &path).unwrap(), Some(1));
+        env.set("EDITOR", &script);
+
+        let code = super::run_config_editor(true, &path).unwrap();
+        assert_eq!(code, Some(7));
+        assert!(path.exists(), "initial config must exist");
     }
 
     #[test]
