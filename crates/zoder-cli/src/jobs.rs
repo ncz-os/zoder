@@ -41,8 +41,8 @@ fn resolved_jobs_dir() -> PathBuf {
 /// plus one human-readable line (`human`) printed verbatim in plain mode, so
 /// scripting and log parsers have a single contract across all three commands.
 ///
-/// `jobs prune` keeps its prior `{report, jobs_dir, outcomes}` envelope with a
-/// zero-valued `PruneReport` and an empty `outcomes` list; the sentinel rides
+/// `jobs prune` keeps its historical zero-valued `PruneReport` inside the
+/// `{report, jobs_dir, outcomes}` envelope; the shared sentinel rides
 /// alongside inside that envelope so existing prune consumers still find
 /// `report.removed` and friends.
 #[derive(Serialize)]
@@ -74,20 +74,20 @@ fn print_missing_jobs_dir_json(report: &MissingJobsDirReport) -> anyhow::Result<
 }
 
 /// JSON-mode rendering for `jobs prune`: the shared sentinel nested inside
-/// the historical `{report, jobs_dir, outcomes}` envelope so existing
-/// automation keeps finding the zero-valued `PruneReport` fields.
-fn missing_jobs_dir_prune_payload(report: &MissingJobsDirReport) -> serde_json::Value {
+/// the historical `{report, jobs_dir, outcomes}` envelope, with the real
+/// zero-valued `PruneReport` (dry-run aware) so existing automation keeps
+/// parsing that schema.
+fn missing_jobs_dir_prune_payload(
+    report: &MissingJobsDirReport,
+    dry_run: bool,
+) -> serde_json::Value {
     serde_json::json!({
-        "report": {
-            "command": report.command,
-            "status": report.status,
-            "jobs_dir": report.jobs_dir,
-            "human": report.human,
-            "removed": 0,
-            "bytes_reclaimed": 0,
-            "skipped_running": 0,
-            "kept_by_keep": 0,
-            "dry_run": false,
+        "report": PruneReport {
+            removed: 0,
+            bytes_reclaimed: 0,
+            skipped_running: 0,
+            kept_by_keep: 0,
+            dry_run,
         },
         "jobs_dir": report.jobs_dir,
         "outcomes": [],
@@ -95,8 +95,11 @@ fn missing_jobs_dir_prune_payload(report: &MissingJobsDirReport) -> serde_json::
     })
 }
 
-fn print_missing_jobs_dir_prune_json(report: &MissingJobsDirReport) -> anyhow::Result<()> {
-    let payload = missing_jobs_dir_prune_payload(report);
+fn print_missing_jobs_dir_prune_json(
+    report: &MissingJobsDirReport,
+    dry_run: bool,
+) -> anyhow::Result<()> {
+    let payload = missing_jobs_dir_prune_payload(report, dry_run);
     println!("{}", serde_json::to_string_pretty(&payload)?);
     Ok(())
 }
@@ -514,7 +517,7 @@ pub(crate) fn cmd_jobs_prune(cli: &crate::Cli, args: JobsPruneArgs) -> anyhow::R
     if !dir.exists() {
         let report = missing_jobs_dir_report(&dir, "jobs prune");
         if args.json {
-            return print_missing_jobs_dir_prune_json(&report);
+            return print_missing_jobs_dir_prune_json(&report, args.dry_run);
         }
         print_missing_jobs_dir_human(&report);
         return Ok(());
@@ -1367,18 +1370,20 @@ mod tests {
     fn prune_missing_dir_json_preserves_prune_report_fields() {
         let dir = Path::new("/tmp/missing-zoder-jobs");
         let report = missing_jobs_dir_report(dir, "jobs prune");
-        let payload = missing_jobs_dir_prune_payload(&report);
+        for dry_run in [false, true] {
+            let payload = missing_jobs_dir_prune_payload(&report, dry_run);
 
-        // Historical prune consumers keep finding their zero-valued report.
-        assert_eq!(payload["report"]["removed"], 0);
-        assert_eq!(payload["report"]["bytes_reclaimed"], 0);
-        assert_eq!(payload["report"]["skipped_running"], 0);
-        assert_eq!(payload["report"]["kept_by_keep"], 0);
-        assert_eq!(payload["report"]["dry_run"], false);
-        // The shared sentinel rides alongside.
-        assert_eq!(payload["sentinel"]["command"], "jobs prune");
-        assert_eq!(payload["sentinel"]["status"], "no_jobs_dir");
-        assert_eq!(payload["outcomes"], serde_json::json!([]));
+            // Historical prune consumers keep finding their zero-valued report.
+            assert_eq!(payload["report"]["removed"], 0);
+            assert_eq!(payload["report"]["bytes_reclaimed"], 0);
+            assert_eq!(payload["report"]["skipped_running"], 0);
+            assert_eq!(payload["report"]["kept_by_keep"], 0);
+            assert_eq!(payload["report"]["dry_run"], dry_run);
+            // The shared sentinel rides alongside.
+            assert_eq!(payload["sentinel"]["command"], "jobs prune");
+            assert_eq!(payload["sentinel"]["status"], "no_jobs_dir");
+            assert_eq!(payload["outcomes"], serde_json::json!([]));
+        }
     }
 
     // ---- render_table: shape ---------------------------------------------
