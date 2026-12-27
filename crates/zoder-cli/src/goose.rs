@@ -922,28 +922,34 @@ fn transport_label(kind: McpTransportKind) -> &'static str {
 // configure (goose `configure`).
 // ---------------------------------------------------------------------------
 
+fn run_config_editor(edit: bool, cfg_path: &std::path::Path) -> anyhow::Result<Option<i32>> {
+    if !edit {
+        return Ok(None);
+    }
+    let editor = std::env::var("EDITOR").unwrap_or_else(|_| "vi".into());
+    if !cfg_path.exists() {
+        if let Some(parent) = cfg_path.parent() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("creating config directory {}", parent.display()))?;
+        }
+        let default = Config::default_provider(&Config::home());
+        let rendered = serde_json::to_string_pretty(&default)?;
+        std::fs::write(cfg_path, rendered)
+            .with_context(|| format!("writing initial config at {}", cfg_path.display()))?;
+    }
+    let status = std::process::Command::new(&editor)
+        .arg(cfg_path)
+        .status()
+        .with_context(|| format!("launching editor {editor}"))?;
+    Ok(status.code())
+}
+
 pub(crate) fn cmd_configure(edit: bool, validate: bool) -> anyhow::Result<()> {
     let cfg_path = Config::home().join("config.json");
     let engine_cfg = engine_config_file();
 
-    if edit {
-        let editor = std::env::var("EDITOR").unwrap_or_else(|_| "vi".into());
-        // Ensure the file exists so the editor opens something.
-        if !cfg_path.exists() {
-            if let Some(p) = cfg_path.parent() {
-                std::fs::create_dir_all(p).ok();
-            }
-            let default = Config::default_provider(&Config::home());
-            std::fs::write(&cfg_path, serde_json::to_string_pretty(&default)?)?;
-        }
-        let status = std::process::Command::new(&editor)
-            .arg(&cfg_path)
-            .status()
-            .with_context(|| format!("launching editor {editor}"))?;
-        if !status.success() {
-            return Err(anyhow!("editor exited with {status}"));
-        }
-        return Ok(());
+    if let Some(code) = run_config_editor(edit, &cfg_path)? {
+        return Err(anyhow!("editor exited with {code}"));
     }
 
     // Default: show locations + a validation summary.
@@ -1095,8 +1101,8 @@ url = "https://mcp.kiwi.com"
         assert!(kiwi.command.is_none());
     }
 
-    /// A config with no MCP tables must render the "none
-    /// configured" hint, and `--json` must emit `[]`.
+    /// An empty configuration must render a clean hint in human-readable
+    /// mode and an empty JSON array in JSON mode.
     #[test]
     fn mcp_list_no_servers_prints_hint_and_emits_empty_json() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1550,6 +1556,41 @@ mod configure_tests {
     }
 
     #[test]
+    fn configure_exit_decision_covers_validate_and_problem_combinations() {
+        let problems = vec!["no providers configured".to_string()];
+
+        assert_eq!(
+            configure_exit_decision(&[], true),
+            ConfigureOutcome::Ok,
+            "--validate must succeed when there are no problems"
+        );
+        assert_eq!(
+            configure_exit_decision(&[], false),
+            ConfigureOutcome::Ok,
+            "plain configure must succeed when there are no problems"
+        );
+        assert_eq!(
+            configure_exit_decision(&problems, true),
+            ConfigureOutcome::Exit(1),
+            "--validate must fail when problems are present"
+        );
+        assert_eq!(
+            configure_exit_decision(&problems, false),
+            ConfigureOutcome::Ok,
+            "plain configure keeps validation findings advisory"
+        );
+    }
+
+    #[test]
+    fn edit_failure_is_returned_from_editor_helper() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let mut env = zoder_test_support::EnvGuard::new();
+        env.set("EDITOR", "false");
+        assert_eq!(super::run_config_editor(true, &path).unwrap(), Some(1));
+    }
+
+    #[test]
     fn invalid_config_with_validate_exits_nonzero() {
         // C3-1: duplicate provider id -> problem list is non-empty AND
         // --validate must select a nonzero process exit. Previously this whole
@@ -1701,19 +1742,11 @@ mod goose_tests {
     /// can write to arbitrary paths, including nested ones).
     #[test]
     fn write_last_message_creates_parent_and_writes_output_last_message() {
-        let dir = std::env::temp_dir().join(format!(
-            "zoder-olm-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let target = dir.join("nested").join("last.txt");
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("nested").join("last.txt");
         let content = "final assistant message body";
         super::write_last_message(target.to_str().unwrap(), content).unwrap();
         let got = std::fs::read_to_string(&target).unwrap();
         assert_eq!(got, content);
-        std::fs::remove_dir_all(&dir).ok();
     }
 }
