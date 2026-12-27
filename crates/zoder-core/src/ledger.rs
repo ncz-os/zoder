@@ -8,7 +8,9 @@
 //! therefore live on a LOCAL filesystem. The default `~/.zoder/` is local; a
 //! future config that points the ledger at an NFS mount (for example a shared
 //! release volume) would weaken the reserve->commit serialization and must be
-//! avoided.
+//! avoided. Every ledger entry point probes the ledger path with `statfs` and
+//! refuses NFS/NFS4/CIFS filesystems unless
+//! `ZODER_LEDGER_ALLOW_REMOTE=1` opts out.
 
 use anyhow::Context;
 use chrono::{DateTime, Datelike, IsoWeek, Utc};
@@ -1405,6 +1407,108 @@ fn open_lock_file(path: &Path) -> anyhow::Result<File> {
         .with_context(|| format!("opening ledger lock at {}", path.display()))
 }
 
+/// True when `ZODER_LEDGER_ALLOW_REMOTE` is set to `1` (mirroring
+/// `ZODER_SCRATCH_ALLOW_TMP`).
+fn ledger_remote_fs_allowed() -> bool {
+    std::env::var(LEDGER_ALLOW_REMOTE_ENV).ok().as_deref() == Some("1")
+}
+
+/// Opt out of the network-filesystem startup probe:
+/// `ZODER_LEDGER_ALLOW_REMOTE=1` bypasses the statfs probe in
+/// [`refuse_remote_ledger_path`].
+pub const LEDGER_ALLOW_REMOTE_ENV: &str = "ZODER_LEDGER_ALLOW_REMOTE";
+
+/// The nearest existing ancestor of `path` (`path` itself when it exists).
+/// Lets the probe inspect a not-yet-created ledger path without creating it:
+/// the ancestor is on the same filesystem.
+fn existing_ancestor(path: &Path) -> Option<PathBuf> {
+    let mut current = path.to_path_buf();
+    loop {
+        if current.exists() {
+            return Some(current);
+        }
+        if !current.pop() {
+            return None;
+        }
+    }
+}
+
+/// Statfs filesystem magic of `path`, via `statfs`. `None` when statfs is
+/// unavailable or fails.
+///
+/// Same FFI pattern as `scratch.rs`: the struct is initialised with
+/// `MaybeUninit` (statfs writes the whole struct on success) and is only
+/// read after a zero return code.
+#[cfg(unix)]
+fn statfs_magic(path: &Path) -> Option<i64> {
+    use std::ffi::CString;
+    use std::mem::MaybeUninit;
+    use std::os::unix::ffi::OsStrExt;
+
+    let path_cstr = CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut stat = MaybeUninit::<libc::statfs>::uninit();
+    let result = unsafe { libc::statfs(path_cstr.as_ptr(), stat.as_mut_ptr()) };
+    if result == 0 {
+        // `f_type` is i64 on Linux but u32 on macOS; widen it to i64
+        // explicitly. The cast is a no-op on Linux.
+        #[allow(clippy::unnecessary_cast)]
+        let magic = unsafe { stat.assume_init().f_type } as i64;
+        Some(magic)
+    } else {
+        None
+    }
+}
+
+/// True when `magic` is one of the refused network-filesystem magics:
+/// NFS (0x6969), NFS4 (0x69696969), or CIFS/SMB (0xFF534D42).
+#[cfg(unix)]
+fn is_refused_remote_magic(magic: i64) -> bool {
+    const NFS_SUPER_MAGIC: i64 = 0x6969;
+    const NFS4_SUPER_MAGIC: i64 = 0x69696969;
+    const CIFS_SUPER_MAGIC: i64 = 0xFF534D42;
+    magic == NFS_SUPER_MAGIC || magic == NFS4_SUPER_MAGIC || magic == CIFS_SUPER_MAGIC
+}
+
+/// Startup guard for every ledger operation that opens or creates files:
+/// refuse a ledger path that resolves to a network filesystem whose
+/// `flock(2)` semantics this module documents as unreliable.
+///
+/// Probes the nearest existing ancestor via `statfs`, so a not-yet-created
+/// path validates correctly without creating anything. Best effort: when
+/// statfs is unavailable, fails, or runs elsewhere than Unix, the probe
+/// passes rather than blocking ledger I/O; set `ZODER_LEDGER_ALLOW_REMOTE=1`
+/// to bypass it.
+#[cfg(unix)]
+fn refuse_remote_ledger_path(path: &Path) -> anyhow::Result<()> {
+    if ledger_remote_fs_allowed() {
+        return Ok(());
+    }
+    let probe = existing_ancestor(path).unwrap_or_else(|| path.to_path_buf());
+    match statfs_magic(&probe) {
+        Some(magic) if is_refused_remote_magic(magic) => {
+            let fs_name = match magic {
+                0x6969 => "NFS",
+                0x69696969 => "NFS4",
+                _ => "CIFS/SMB",
+            };
+            anyhow::bail!(
+                "ledger path {0} resolves to a {fs_name} filesystem; the ledger lock \
+                 relies on flock(2), which is unreliable over network filesystems -- \
+                 point ZODER_LEDGER_PATH at a local filesystem, or set \
+                 {LEDGER_ALLOW_REMOTE_ENV}=1 to accept the weaker serialization",
+                path.display()
+            );
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Non-Unix stand-in: the guard passes (statfs-style probing is Unix-only).
+#[cfg(not(unix))]
+fn refuse_remote_ledger_path(_path: &Path) -> anyhow::Result<()> {
+    Ok(())
+}
+
 /// Serialize a final entry so it fits a `slot_bytes` slot (with its newline):
 /// an over-long `violation` note is truncated rather than failing the
 /// reconciliation and leaving the call recorded as unknown spend.
@@ -1535,6 +1639,7 @@ impl Ledger {
         if !entry_numbers_valid(e) {
             anyhow::bail!("ledger entry contains invalid cost, calls, or cache-hit telemetry");
         }
+        refuse_remote_ledger_path(&self.path)?;
         if let Some(parent) = self.path.parent() {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("creating ledger directory {}", parent.display()))?;
@@ -1578,6 +1683,7 @@ impl Ledger {
         &self,
         lock_timeout: Option<Duration>,
     ) -> anyhow::Result<BillableReservation> {
+        refuse_remote_ledger_path(&self.path)?;
         if let Some(parent) = self.path.parent() {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("creating ledger directory {}", parent.display()))?;
@@ -2074,6 +2180,7 @@ impl Ledger {
     /// [`lock_exclusive_bounded`]) keeps the shared read shared while
     /// giving it the same deadline.
     fn open_shared(&self) -> anyhow::Result<Option<(File, File)>> {
+        refuse_remote_ledger_path(&self.path)?;
         if let Some(parent) = self.path.parent() {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("creating ledger directory {}", parent.display()))?;
@@ -2207,6 +2314,7 @@ impl Ledger {
         &self,
         on_malformed: impl FnMut(usize, &str),
     ) -> anyhow::Result<Vec<Entry>> {
+        refuse_remote_ledger_path(&self.path)?;
         if let Some(parent) = self.path.parent() {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("creating ledger directory {}", parent.display()))?;
@@ -2239,6 +2347,7 @@ impl Ledger {
     /// malformed. Quota and budget decisions must use this stricter view: a
     /// skipped row may contain spend, so continuing would be fail-open.
     pub fn entries_strict(&self) -> anyhow::Result<Vec<Entry>> {
+        refuse_remote_ledger_path(&self.path)?;
         if let Some(parent) = self.path.parent() {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("creating ledger directory {}", parent.display()))?;
@@ -2262,6 +2371,7 @@ impl Ledger {
     /// where the ledger is read but no usage is recorded — the lock file
     /// need not be created or opened for writing.
     pub fn entries_readonly(&self) -> anyhow::Result<Vec<Entry>> {
+        refuse_remote_ledger_path(&self.path)?;
         let mut file = match File::open(&self.path) {
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -2801,6 +2911,37 @@ mod tests {
         assert!(
             month.is_err(),
             "month_to_date_usd must propagate read errors so the budget gate can fail closed"
+        );
+    }
+
+    /// Startup probe: refused network magics are recognized; a local tempdir
+    /// passes; `ZODER_LEDGER_ALLOW_REMOTE=1` bypasses the probe.
+    #[cfg(unix)]
+    #[test]
+    fn ledger_guard_refuses_remote_magic_and_honors_opt_out() {
+        let mut guard = zoder_test_support::EnvGuard::new();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ledger.jsonl");
+        for magic in [0x6969, 0x69696969, 0xFF534D42] {
+            assert!(is_refused_remote_magic(magic), "0x{magic:x} must be refused");
+        }
+        assert!(!is_refused_remote_magic(0x01021994), "tmpfs is local");
+        assert!(!is_refused_remote_magic(0x91236838), "btrfs is local");
+        // A freshly created ancestor directory passes the probe.
+        let ancestor = tempfile::tempdir().unwrap();
+        let missing = ancestor.path().join("deep/ledger.jsonl");
+        assert!(
+            refuse_remote_ledger_path(&missing).is_ok(),
+            "a not-yet-created path under a local ancestor must pass the guard"
+        );
+        assert!(
+            refuse_remote_ledger_path(&path).is_ok(),
+            "a local tempdir must pass the guard"
+        );
+        guard.set(LEDGER_ALLOW_REMOTE_ENV, "1");
+        assert!(
+            refuse_remote_ledger_path(&path).is_ok(),
+            "the allow-remote opt-out must bypass the probe"
         );
     }
 
