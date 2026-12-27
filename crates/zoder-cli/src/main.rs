@@ -7931,7 +7931,7 @@ raise --max-tokens or lower its reasoning effort",
 
     // Persist the turn to the session transcript. Use `mutate_locked`
     // (DEFECT 1 fix) so the load -> append -> save critical section
-    // holds a per-session `flock(2)` for its full duration: two
+    // holds the per-session lockfile guard for its full duration: two
     // concurrent `zoder exec --session <shared-id>` processes that
     // both reach this point will serialize, and each one will reload
     // the freshest on-disk state (including the OTHER process's just-
