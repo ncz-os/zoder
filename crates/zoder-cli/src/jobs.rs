@@ -334,6 +334,9 @@ struct PruneOutcome {
 #[derive(Debug, PartialEq, Eq)]
 enum PruneResult {
     Removed,
+    /// A symlink or plain file at the top-level job path was unlinked rather
+    /// than treated as a directory.
+    RemovedLeaf,
     DryRun,
     /// Failed to remove (permissions, vanished between read & delete, etc.) —
     /// surfacing this in the report lets operators see it without making the
@@ -388,9 +391,18 @@ fn dir_bytes(path: &Path) -> u64 {
     total
 }
 
+/// Result returned by `remove_recursive`: real directories use
+/// `std::fs::remove_dir_all`, while symlinks and plain files at the top level
+/// are unlinked without following their targets.
+#[derive(Debug, PartialEq, Eq)]
+enum RemovalResult {
+    Directory,
+    Leaf,
+}
+
 /// Recursively delete `path`. Used after we already confirmed we're in a
 /// job dir under `resolved_jobs_dir()` and that the meta says terminal.
-fn remove_recursive(path: &Path) -> std::io::Result<()> {
+fn remove_recursive(path: &Path) -> std::io::Result<RemovalResult> {
     // W11: for the directory case use `std::fs::remove_dir_all`, which since
     // Rust 1.58 is implemented with `openat(O_NOFOLLOW)` / `unlinkat` and is
     // TOCTOU-SAFE — a concurrent same-uid process cannot swap an in-tree
@@ -408,9 +420,11 @@ fn remove_recursive(path: &Path) -> std::io::Result<()> {
     // still has only the link removed, not its target's contents.
     let meta = std::fs::symlink_metadata(path)?;
     if meta.file_type().is_symlink() || !meta.is_dir() {
-        return std::fs::remove_file(path);
+        std::fs::remove_file(path)?;
+        return Ok(RemovalResult::Leaf);
     }
-    std::fs::remove_dir_all(path)
+    std::fs::remove_dir_all(path)?;
+    Ok(RemovalResult::Directory)
 }
 
 /// Y-20 defense in depth: job readers canonicalize `id` to the on-disk
@@ -546,7 +560,7 @@ pub(crate) fn cmd_jobs_prune(cli: &crate::Cli, args: JobsPruneArgs) -> anyhow::R
         // otherwise we'd unfairly fail a run that successfully cleaned up
         // most of the set.
         match remove_recursive(&job_path) {
-            Ok(()) => {
+            Ok(RemovalResult::Directory) => {
                 removed_count += 1;
                 bytes_reclaimed += bytes;
                 outcomes.push(PruneOutcome {
@@ -554,6 +568,16 @@ pub(crate) fn cmd_jobs_prune(cli: &crate::Cli, args: JobsPruneArgs) -> anyhow::R
                     dir: job_path,
                     bytes,
                     result: PruneResult::Removed,
+                });
+            }
+            Ok(RemovalResult::Leaf) => {
+                removed_count += 1;
+                bytes_reclaimed += bytes;
+                outcomes.push(PruneOutcome {
+                    id: m.id.clone(),
+                    dir: job_path,
+                    bytes,
+                    result: PruneResult::RemovedLeaf,
                 });
             }
             Err(e) => {
@@ -597,6 +621,9 @@ pub(crate) fn cmd_jobs_prune(cli: &crate::Cli, args: JobsPruneArgs) -> anyhow::R
             "outcomes": outcomes.iter().map(|o| -> serde_json::Value {
                 let result = match &o.result {
                     PruneResult::Removed => serde_json::Value::String("removed".to_string()),
+                    PruneResult::RemovedLeaf => {
+                        serde_json::Value::String("removed-leaf".to_string())
+                    }
                     PruneResult::DryRun => serde_json::Value::String("would-remove".to_string()),
                     PruneResult::KeptByKeep => serde_json::Value::String("kept-by-keep".to_string()),
                     PruneResult::Error(msg) => serde_json::json!({"error": msg}),
@@ -636,14 +663,16 @@ pub(crate) fn cmd_jobs_prune(cli: &crate::Cli, args: JobsPruneArgs) -> anyhow::R
         // dry-run-printed); running-skips + keep-floor are summarized
         // above.
         println!("  targeted:");
-        for o in outcomes
-            .iter()
-            .filter(|o| matches!(o.result, PruneResult::Removed | PruneResult::DryRun))
-        {
-            let tag = if args.dry_run {
-                "would-remove"
-            } else {
-                "removed"
+        for o in outcomes.iter().filter(|o| {
+            matches!(
+                o.result,
+                PruneResult::Removed | PruneResult::RemovedLeaf | PruneResult::DryRun
+            )
+        }) {
+            let tag = match &o.result {
+                PruneResult::DryRun => "would-remove",
+                PruneResult::RemovedLeaf => "removed-leaf",
+                _ => "removed",
             };
             println!("    - {}  ({} bytes)  [{}]", o.id, o.bytes, tag);
         }
@@ -1119,12 +1148,32 @@ mod tests {
         #[cfg(unix)]
         std::os::unix::fs::symlink(external.path(), job.join("link")).unwrap();
 
-        remove_recursive(&job).unwrap();
+        let result = remove_recursive(&job).unwrap();
+        assert_eq!(result, RemovalResult::Directory);
         assert!(!job.exists(), "the job dir itself is removed");
         assert!(
             external_file.exists(),
             "Y-21/W11: symlink target contents must survive (only the link is              removed) — remove_dir_all unlinks symlink entries as leaves, it              does not follow them"
         );
+    }
+
+    #[test]
+    fn remove_recursive_reports_top_level_leaf_shape() {
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("target");
+        fs::write(&target, b"keep").unwrap();
+
+        let link = root.path().join("job-link");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let file = root.path().join("job-file");
+        fs::write(&file, b"leaf").unwrap();
+
+        assert_eq!(remove_recursive(&link).unwrap(), RemovalResult::Leaf);
+        assert_eq!(remove_recursive(&file).unwrap(), RemovalResult::Leaf);
+        assert!(link.symlink_metadata().is_err(), "symlink leaf was removed");
+        assert!(!file.exists(), "plain-file leaf was removed");
+        assert!(target.exists(), "symlink target was not followed");
     }
 
     // ---- parse_duration --------------------------------------------------
@@ -1677,6 +1726,37 @@ mod tests {
         // floor (each pruned dir had >= 100 bytes of output.txt):
         // We don't have direct access to the report here; the structural
         // assertions above are the real safety net.
+
+        match prev {
+            Some(v) => std::env::set_var("ZODER_HOME", v),
+            None => std::env::remove_var("ZODER_HOME"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prune_report_marks_removed_symlink_and_plain_file_leaves() {
+        let _lock = crate::test_env::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let prev = std::env::var("ZODER_HOME").ok();
+        let home = tempfile::tempdir().unwrap();
+        std::env::set_var("ZODER_HOME", home.path());
+        let jobs_dir = home.path().join("jobs");
+        fs::create_dir_all(&jobs_dir).unwrap();
+
+        let target = jobs_dir.join("prune-target");
+        fs::write(&target, b"keep").unwrap();
+        let link = jobs_dir.join("prune-link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let file = jobs_dir.join("prune-file");
+        fs::write(&file, b"leaf").unwrap();
+
+        assert_eq!(remove_recursive(&link).unwrap(), RemovalResult::Leaf);
+        assert_eq!(remove_recursive(&file).unwrap(), RemovalResult::Leaf);
+        assert!(link.symlink_metadata().is_err());
+        assert!(!file.exists());
+        assert!(target.exists());
 
         match prev {
             Some(v) => std::env::set_var("ZODER_HOME", v),
