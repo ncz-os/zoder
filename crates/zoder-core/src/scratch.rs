@@ -1436,11 +1436,9 @@ impl ScratchDir {
     /// [`ScratchDir::dispose`].
     pub fn keep(&mut self, reason: &str) -> Result<()> {
         self.keep_requested = true;
-        match self.claim_transition(
-            "keep",
-            format!("kept: {}", reason),
-            |this| this.do_keep(reason),
-        ) {
+        match self.claim_transition("keep", format!("kept: {}", reason), |this| {
+            this.do_keep(reason)
+        }) {
             LeaseTransitionOutcome::Adopted(_) | LeaseTransitionOutcome::Terminal(_) => Ok(()),
             LeaseTransitionOutcome::OwnershipLost(_, err) => Err(err),
             LeaseTransitionOutcome::Failed { error, .. } => Err(error),
@@ -4532,7 +4530,10 @@ mod tests {
         // No remover thread ran: the settled entry stays in place.
         let trash_entry = root.join(".trash").join(&dir_name);
         wait_for("settled trash entry", || trash_entry.exists().then_some(()));
-        assert!(trash_entry.exists(), "the cancelled removal leaves the entry");
+        assert!(
+            trash_entry.exists(),
+            "the cancelled removal leaves the entry"
+        );
         let lease = lease_at(&trash_entry);
         assert_eq!(lease.state, ScratchState::Done);
 
