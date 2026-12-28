@@ -169,8 +169,7 @@ impl std::error::Error for ScratchRemovalCancelled {}
 /// context of a plain message, so `err.chain()` carries the marker and
 /// callers can distinguish a cancelled (partial) removal from a complete one.
 fn scratch_removal_cancelled() -> anyhow::Error {
-    anyhow!("scratch removal cancelled: the directory tree is only partially deleted")
-        .context(ScratchRemovalCancelled)
+    anyhow::Error::from(ScratchRemovalCancelled).context("scratch removal cancelled: the directory tree is only partially deleted")
 }
 
 /// Whether an error chain carries the [`ScratchRemovalCancelled`] marker.
