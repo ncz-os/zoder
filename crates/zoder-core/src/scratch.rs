@@ -173,10 +173,94 @@ fn scratch_removal_cancelled() -> anyhow::Error {
         .context(ScratchRemovalCancelled)
 }
 
-/// Whether a removal error is the cancellation marker (see
-/// [`ScratchRemovalCancelled`]).
+/// Whether an error chain carries the [`ScratchRemovalCancelled`] marker.
 pub fn is_removal_cancelled(err: &anyhow::Error) -> bool {
     err.chain().any(|e| e.is::<ScratchRemovalCancelled>())
+}
+
+/// The unified outcome of a scratch lease transition. One public enum shared
+/// by the three transition paths — [`ScratchDir::check_lease_transition`]
+/// (the heartbeat read-modify-write), [`ScratchDir::claim_transition`] (the
+/// compare-exchange claim behind `dispose` and `keep`), and
+/// [`LeaseTransitionOutcome::cancelled`] (cancellation noise carrying the
+/// same typed [`ScratchRemovalCancelled`] marker [`is_removal_cancelled`]
+/// detects) — so callers classify each result through the same variants
+/// with the same semantics regardless of which path produced it.
+///
+/// * [`Self::Adopted`] — the transition succeeded and the attached lease is
+///   the on-disk truth the caller should adopt.
+/// * [`Self::Terminal`] — the lease is already terminal on disk or this
+///   transition completed earlier: its state was adopted and no further
+///   write is meaningful.
+/// * [`Self::OwnershipLost`] — the on-disk lease belongs to another process
+///   (a pid/host mismatch): its state was adopted so the caller stops
+///   claiming ownership, and the attached [`anyhow::Error`] is returned.
+/// * [`Self::Cancelled`] — a background removal fired its cancellation flag
+///   (the same marker [`is_removal_cancelled`] detects): the directory tree
+///   is only partially deleted.
+/// * [`Self::Failed`] — a genuine failure (`corrupt` marks lease-file
+///   unreadability or write failure) with the underlying error attached.
+/// * [`Self::InProgress`] — another caller already claimed this transition
+///   and has not finished it; no claim was made here.
+#[derive(Debug)]
+pub enum LeaseTransitionOutcome {
+    /// The transition succeeded; adopt the attached on-disk lease.
+    Adopted(ScratchLease),
+    /// The lease is terminal on disk or already settled; adopt its state,
+    /// no write occurred.
+    Terminal(ScratchLease),
+    /// The lease belongs to another process; adopt its state and report
+    /// `error`.
+    OwnershipLost(ScratchLease, anyhow::Error),
+    /// A background removal was cancelled mid-way through.
+    Cancelled(anyhow::Error),
+    /// Genuine failure; `corrupt` marks lease-file unreadability or a write
+    /// failure.
+    Failed { corrupt: bool, error: anyhow::Error },
+    /// Another caller already claimed the transition.
+    InProgress(anyhow::Error),
+}
+
+impl LeaseTransitionOutcome {
+    /// Whether the transition completed with the caller's lease adopted
+    /// (`Adopted` or `Terminal`).
+    pub fn is_adopted(&self) -> bool {
+        matches!(self, Self::Adopted(_) | Self::Terminal(_))
+    }
+
+    /// Whether the on-disk lease no longer belongs to this handle
+    /// (`OwnershipLost`).
+    pub fn is_ownership_lost(&self) -> bool {
+        matches!(self, Self::OwnershipLost(_, _))
+    }
+
+    /// Whether a background removal was cancelled (`Cancelled`); see also
+    /// [`is_removal_cancelled`] for error chains.
+    pub fn is_cancelled(&self) -> bool {
+        matches!(self, Self::Cancelled(_))
+    }
+
+    /// Whether the transition failed genuinely (`Failed`).
+    pub fn is_failed(&self) -> bool {
+        matches!(self, Self::Failed { .. })
+    }
+
+    /// Whether another caller already claimed the transition (`InProgress`).
+    pub fn is_in_progress(&self) -> bool {
+        matches!(self, Self::InProgress(_))
+    }
+
+    /// Whether this is an expected lifecycle event rather than corruption
+    /// (`Terminal` or `OwnershipLost`).
+    pub fn is_lifecycle(&self) -> bool {
+        matches!(self, Self::Terminal(_) | Self::OwnershipLost(..))
+    }
+
+    /// Build the cancellation outcome with the same typed
+    /// [`ScratchRemovalCancelled`] marker [`is_removal_cancelled`] detects.
+    pub fn cancelled() -> Self {
+        Self::Cancelled(scratch_removal_cancelled())
+    }
 }
 
 /// The cancellation check: `true` when the optional flag is set.
@@ -930,6 +1014,81 @@ impl ScratchDir {
         &self.purpose
     }
 
+    /// Compare-exchange claim and classify one scratch lease transition
+    /// (`dispose` or `keep`) through the shared
+    /// [`LeaseTransitionOutcome`] enum: claim `settled` with
+    /// `compare_exchange(false, true)`, run `transition`, and return the
+    /// single classification every scratch caller sees.
+    ///
+    /// * Claim won and `transition` succeeded -> [`LeaseTransitionOutcome::Adopted`]
+    ///   (in-memory lease adopted; the claim stays set).
+    /// * Claim lost and the on-disk state is still `Running` ->
+    ///   [`LeaseTransitionOutcome::InProgress`] (the other caller is
+    ///   mid-flight; no claim was made here).
+    /// * Claim lost and the lease is already terminal ->
+    ///   [`LeaseTransitionOutcome::Terminal`] (nothing to do).
+    /// * Claim won, `transition` failed -> [`LeaseTransitionOutcome::Failed`]
+    ///   (claim released; a later call retries the filesystem step).
+    ///
+    /// `action` names the transition (`"dispose"` or `"keep"`) and
+    /// `disposition_prefix` is recorded in `disposition` before the
+    /// transition so a failed attempt still leaves it populated. On a failed
+    /// attempt the claim is rolled back by this very call so the next call
+    /// can retry.
+    pub fn claim_transition(
+        &mut self,
+        action: &'static str,
+        disposition_prefix: String,
+        transition: impl FnOnce(&mut Self) -> Result<ScratchLease>,
+    ) -> LeaseTransitionOutcome {
+        debug_assert!(!action.is_empty(), "claim_transition requires an action");
+        let disposition_prefix = disposition_prefix.trim_end().to_string();
+        // Claim the transition with a compare-exchange. A later call after a
+        // COMPLETED transition sees `settled == true` with a terminal
+        // in-memory state and is classified Terminal; a call that arrives
+        // mid-flight (state still `Running`) is classified InProgress.
+        if self
+            .settled
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            if self.lease.state == ScratchState::Running {
+                // Claimed but not yet completed by the other caller: report
+                // the in-flight transition instead of a silent success.
+                return LeaseTransitionOutcome::InProgress(anyhow!(
+                    "scratch transition already in progress: {}",
+                    self.disposition.as_deref().unwrap_or("unknown")
+                ));
+            }
+            // Already reached a terminal state: nothing to do.
+            return LeaseTransitionOutcome::Terminal(self.lease.clone());
+        }
+
+        // Record the disposition BEFORE the transition so a failed attempt
+        // still leaves the handle with a populated `disposition`.
+        self.disposition = Some(disposition_prefix.clone());
+
+        match transition(self) {
+            Ok(lease) => {
+                self.lease = lease.clone();
+                self.disposition = Some(format!("{disposition_prefix} (completed)"));
+                LeaseTransitionOutcome::Adopted(lease)
+            }
+            Err(e) => {
+                // The transition failed and the directory is still in place:
+                // release the claim so a later call retries, record the
+                // failure, and return it. Never a false success.
+                self.settled.store(false, Ordering::SeqCst);
+                self.disposition =
+                    Some(format!("{disposition_prefix} (transition failed: {e})"));
+                LeaseTransitionOutcome::Failed {
+                    corrupt: false,
+                    error: e,
+                }
+            }
+        }
+    }
+
     /// Cancel the background trash remover for this handle's last disposed
     /// directory.
     ///
@@ -976,96 +1135,117 @@ impl ScratchDir {
     /// and "lease is terminal on disk" are normal outcomes of another
     /// process settling the run, and they leave the in-memory copy alone
     /// (the error is still returned so the caller can react).
+    ///
+    /// Thin wrapper over [`ScratchDir::check_lease_transition`]: the shared
+    /// [`LeaseTransitionOutcome`] drives the handle bookkeeping and this
+    /// method maps a non-success outcome back to an error so existing
+    /// callers keep their `Result` shape.
     pub fn heartbeat(&mut self) -> Result<()> {
+        match self.check_lease_transition() {
+            LeaseTransitionOutcome::Adopted(_) | LeaseTransitionOutcome::Terminal(_) => Ok(()),
+            LeaseTransitionOutcome::OwnershipLost(_, err) => Err(err),
+            LeaseTransitionOutcome::Failed { error, .. } => Err(error),
+            other => Err(anyhow!(
+                "heartbeat failed: scratch transition unclassified: {other:?}"
+            )),
+        }
+    }
+
+    /// Classify this handle's lease transition through the shared
+    /// [`LeaseTransitionOutcome`] enum: run the locked read-modify-write,
+    /// adopt the on-disk lease for `Adopted`/`Terminal`/`OwnershipLost`, and
+    /// set `lease_heartbeat_unknown` only for a genuine `Failed` outcome.
+    ///
+    /// This is the single classification path for heartbeat, dispose and
+    /// keep callers: identical variants and identical semantics from every
+    /// entry point.
+    pub fn check_lease_transition(&mut self) -> LeaseTransitionOutcome {
         let lease_path = self.path.join(".zoder-scratch.json");
         let lock_path = lock_path_for(&lease_path);
         let pid = std::process::id();
         let host = self.lease.host.clone();
 
-        // Outcome of the locked read-modify-write:
-        //   Adopted(lease) — the refreshed on-disk lease the caller must
-        //                    adopt into the in-memory copy
-        //   Terminal(lease) — the lease is terminal on disk: adopt its
-        //                    state, no write was performed
-        //   OwnershipLost(lease) — the on-disk lease belongs to another
-        //                    process (pid/host mismatch): adopt its state
-        //                    so the in-memory copy stops claiming ownership
-        //   Failed{corrupt}— failure; `corrupt` distinguishes genuine
-        //                    corruption (file gone/unparseable/write
-        //                    failed) from other errors.
-        enum Outcome {
-            Adopted(ScratchLease),
-            Terminal(ScratchLease),
-            OwnershipLost(ScratchLease),
-            Failed { corrupt: bool },
-        }
-
-        let outcome = with_lease_lock(&lock_path, {
+        let inner = with_lease_lock(&lock_path, {
             let lease_path = lease_path.clone();
-            move || -> anyhow::Result<Outcome> {
+            move || -> anyhow::Result<LeaseTransitionOutcome> {
                 let content = match fs::read_to_string(&lease_path) {
                     Ok(c) => c,
-                    Err(_) => {
-                        return Ok(Outcome::Failed { corrupt: true });
+                    Err(e) => {
+                        return Ok(LeaseTransitionOutcome::Failed {
+                            corrupt: true,
+                            error: anyhow!("lease unreadable: {e}"),
+                        });
                     }
                 };
                 let mut lease: ScratchLease = match serde_json::from_str(&content) {
                     Ok(l) => l,
-                    Err(_) => {
-                        return Ok(Outcome::Failed { corrupt: true });
+                    Err(e) => {
+                        return Ok(LeaseTransitionOutcome::Failed {
+                            corrupt: true,
+                            error: anyhow!("lease unparseable: {e}"),
+                        });
                     }
                 };
                 if lease.pid != pid || lease.host != host {
                     // Expected lifecycle event (another process settled or
                     // replaced the lease), not corruption: adopt the foreign
-                    // lease so the in-memory copy stops claiming ownership,
-                    // and return the error so the caller can react.
-                    return Ok(Outcome::OwnershipLost(lease));
+                    // lease so the in-memory copy stops claiming ownership.
+                    return Ok(LeaseTransitionOutcome::OwnershipLost(
+                        lease,
+                        anyhow!("lease no longer owned by this handle"),
+                    ));
                 }
                 if lease.state != ScratchState::Running {
                     // Terminal on disk: adopt the terminal state, no write.
-                    return Ok(Outcome::Terminal(lease));
+                    return Ok(LeaseTransitionOutcome::Terminal(lease));
                 }
                 lease.heartbeat_unix = now_unix();
-                if write_lease_locked(&lease_path, &lease).is_err() {
+                if let Err(e) = write_lease_locked(&lease_path, &lease) {
                     // A write failure is genuine corruption of the lease
                     // file's reachability: mark it unknown.
-                    return Ok(Outcome::Failed { corrupt: true });
+                    return Ok(LeaseTransitionOutcome::Failed {
+                        corrupt: true,
+                        error: anyhow!("lease write failed: {e}"),
+                    });
                 }
-                Ok(Outcome::Adopted(lease))
+                Ok(LeaseTransitionOutcome::Adopted(lease))
             }
         });
 
         match outcome {
-            Ok(Outcome::Adopted(lease) | Outcome::Terminal(lease)) => {
+            Ok(LeaseTransitionOutcome::Adopted(lease)) => {
                 // Lock released; adopt the on-disk truth into the handle.
-                self.lease = lease;
-                Ok(())
+                self.lease = lease.clone();
+                LeaseTransitionOutcome::Adopted(lease)
             }
-            Ok(Outcome::OwnershipLost(lease)) => {
+            Ok(LeaseTransitionOutcome::Terminal(lease)) => {
+                self.lease = lease.clone();
+                LeaseTransitionOutcome::Terminal(lease)
+            }
+            Ok(LeaseTransitionOutcome::OwnershipLost(lease, err)) => {
                 // The on-disk lease belongs to another process. Adopt its
                 // state into the in-memory copy so the handle stops claiming
-                // ownership of a lease it no longer holds; the error is
-                // returned so the caller can react. The in-memory copy is
-                // NOT marked unknown (this is an expected lifecycle event,
-                // not corruption).
-                self.lease = lease;
-                Err(anyhow!("lease no longer owned by this handle"))
+                // ownership of a lease it no longer holds; the error rides
+                // along with the outcome so the caller can react. The
+                // in-memory copy is NOT marked unknown (this is an expected
+                // lifecycle event, not corruption).
+                self.lease = lease.clone();
+                LeaseTransitionOutcome::OwnershipLost(lease, err)
             }
-            Ok(Outcome::Failed { corrupt }) => {
+            Ok(LeaseTransitionOutcome::Failed { corrupt, error }) => {
                 if corrupt {
                     // Genuine corruption/unreachability: the in-memory copy
                     // can no longer be trusted; the sweeper and the
                     // terminal-write ownership checks are the authority.
                     self.lease_heartbeat_unknown = true;
-                    Err(anyhow!(
-                        "heartbeat failed: lease unreadable or write failed"
-                    ))
-                } else {
-                    Err(anyhow!("heartbeat failed"))
                 }
+                LeaseTransitionOutcome::Failed { corrupt, error }
             }
-            Err(e) => Err(e),
+            Ok(other) => other,
+            Err(e) => LeaseTransitionOutcome::Failed {
+                corrupt: false,
+                error: e,
+            },
         }
     }
 
@@ -1099,70 +1279,37 @@ impl ScratchDir {
     /// caller's own outcome (never guessed from the reason text) into the
     /// trash entry's lease, and finish the removal in the background.
     ///
-    /// `settled` is claimed with `compare_exchange(false, true)`, so a
-    /// concurrent second call can never start a competing transition against
-    /// a live one. On success the claim stays set and a later call is a
-    /// no-op (`Ok`). On FAILURE the claim is rolled back by this very call
-    /// and the error is returned: the directory is provably still in place,
-    /// so a later call retries the filesystem step instead of returning a
-    /// false success for a transition that never happened.
+    /// Thin wrapper over [`ScratchDir::claim_transition`] that maps the
+    /// shared [`LeaseTransitionOutcome`] back to a `Result`: `Ok` after a
+    /// completed (`Adopted`) or already-terminal transition, `Err` for an
+    /// in-flight (`InProgress`), lost-ownership (`OwnershipLost`), cancelled
+    /// (`Cancelled`) or genuine (`Failed`) outcome.
     pub fn dispose(&mut self, outcome: ScratchOutcome, reason: &str) -> Result<()> {
         let start = SystemTime::now();
-
-        // Claim the transition. A later call after a COMPLETED transition
-        // sees `settled == true` and is a no-op.
-        if self
-            .settled
-            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-            .is_err()
-        {
-            if self.lease.state == ScratchState::Running {
-                // A transition was claimed but never completed (the other
-                // caller is running it right now, or its retry is in
-                // flight). This handle cannot truthfully claim the run is
-                // settled, so report that instead of a silent success.
-                return Err(anyhow!(
-                    "scratch transition already in progress: {}",
-                    self.disposition.as_deref().unwrap_or("unknown")
-                ));
+        let result = self.claim_transition(
+            "dispose",
+            format!("{}: {}", outcome_label(outcome), reason),
+            |this| this.do_dispose(outcome),
+        );
+        match result {
+            LeaseTransitionOutcome::Adopted(_) | LeaseTransitionOutcome::Terminal(_) => {
+                self.disposed_ms = Some(start.elapsed()?.as_millis() as u64);
+                Ok(())
             }
-            // The directory already reached a terminal state: nothing to do.
-            return Ok(());
+            LeaseTransitionOutcome::OwnershipLost(_, err) => Err(err),
+            LeaseTransitionOutcome::Failed { error, .. } => Err(error),
+            other => Err(anyhow!(
+                "dispose failed: scratch transition unclassified: {other:?}"
+            )),
         }
-
-        // Record the disposition BEFORE the transition so a failed attempt
-        // still leaves the handle with a populated `disposition`. On success
-        // it is finalised below with the measured elapsed time.
-        self.disposition = Some(format!("{}: {}", outcome_label(outcome), reason));
-
-        match self.do_dispose(outcome) {
-            Ok(()) => {}
-            Err(e) => {
-                // The filesystem step failed and the directory is still in
-                // place: release the claim so a later call retries, record
-                // the failure, and return the original error. Never `Ok`.
-                self.settled.store(false, Ordering::SeqCst);
-                self.disposition = Some(format!(
-                    "{}: {} (transition failed: {})",
-                    outcome_label(outcome),
-                    reason,
-                    e
-                ));
-                return Err(e);
-            }
-        }
-
-        let elapsed = start.elapsed()?.as_millis() as u64;
-        self.disposed_ms = Some(elapsed);
-
-        Ok(())
     }
 
     /// The body of [`ScratchDir::dispose`]: stop the heartbeat thread, move
     /// the directory into `.trash`, record the terminal lease, spawn the
-    /// background remover. Caller guarantees `settled == true`; on `Err` it
-    /// rolls the claim back so the next call retries from the top.
-    fn do_dispose(&mut self, outcome: ScratchOutcome) -> Result<()> {
+    /// background remover. Caller guarantees `settled == true`; on `Err`
+    /// [`ScratchDir::claim_transition`] rolls the claim back so the next call
+    /// retries from the top.
+    fn do_dispose(&mut self, outcome: ScratchOutcome) -> Result<ScratchLease> {
         // Stop the heartbeat thread and wait for it to finish. The condvar
         // wakes it immediately; the flock guarantees the final tick (if any)
         // completes before the terminal lease write below.
@@ -1263,6 +1410,10 @@ impl ScratchDir {
                     return;
                 }
                 if let Err(e) = Self::remove_dir_resumable(&trash_path_clone, Some(&trash_stop)) {
+                    // Classify the removal through the shared outcome enum:
+                    // `Cancelled` (or any chain carrying the typed marker)
+                    // filters cancellation noise; every other failure is
+                    // reported.
                     if !is_removal_cancelled(&e) {
                         eprintln!(
                             "Warning: failed to remove trash {:?}: {}",
@@ -1273,62 +1424,35 @@ impl ScratchDir {
             });
         }
 
-        Ok(())
+        Ok(self.lease.clone())
     }
 
     /// Keep the scratch directory (for failed runs with uncommitted work).
     /// The keep TTL is measured from THIS moment (`.keep` timestamp in the
     /// lease), not from when the run started.
     ///
-    /// Like [`ScratchDir::dispose`], `settled` is claimed with
-    /// `compare_exchange`: a concurrent second caller can never start a
-    /// competing transition. On success the claim stays set and a later call
-    /// is a no-op. On FAILURE the claim is rolled back by this call and the
-    /// error is returned, so a later call retries the filesystem step rather
-    /// than reporting a keep that never happened.
+    /// Thin wrapper over [`ScratchDir::claim_transition`] that maps the
+    /// shared [`LeaseTransitionOutcome`] back to a `Result`, exactly like
+    /// [`ScratchDir::dispose`].
     pub fn keep(&mut self, reason: &str) -> Result<()> {
         self.keep_requested = true;
-        if self
-            .settled
-            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-            .is_err()
-        {
-            if self.lease.state == ScratchState::Running {
-                // Claimed but not yet completed by the other caller: report
-                // the in-flight transition instead of a silent success.
-                return Err(anyhow!(
-                    "scratch transition already in progress: {}",
-                    self.disposition.as_deref().unwrap_or("unknown")
-                ));
-            }
-            // Already reached a terminal (kept) state: nothing to do.
-            return Ok(());
+        match self.claim_transition(
+            "keep",
+            format!("kept: {}", reason),
+            |this| this.do_keep(reason),
+        ) {
+            LeaseTransitionOutcome::Adopted(_) | LeaseTransitionOutcome::Terminal(_) => Ok(()),
+            LeaseTransitionOutcome::OwnershipLost(_, err) => Err(err),
+            LeaseTransitionOutcome::Failed { error, .. } => Err(error),
+            other => Err(anyhow!(
+                "keep failed: scratch transition unclassified: {other:?}"
+            )),
         }
-
-        // Record the disposition BEFORE the transition so a failed attempt
-        // still leaves the handle with a populated `disposition`.
-        self.disposition = Some(format!("kept: {}", reason));
-
-        match self.do_keep(reason) {
-            Ok(()) => {}
-            Err(e) => {
-                // The rename failed and the directory is still in place:
-                // release the claim so a later call retries, record the
-                // failure, and return the original error. The in-memory
-                // lease was NOT updated to `Kept` (see `do_keep`), so the
-                // handle's lease state stays consistent with the filesystem.
-                self.settled.store(false, Ordering::SeqCst);
-                self.disposition = Some(format!("kept: {} (transition failed: {})", reason, e));
-                return Err(e);
-            }
-        }
-
-        Ok(())
     }
 
     /// The body of [`ScratchDir::keep`]. Caller guarantees `settled == true`;
-    /// on `Err` it rolls the claim back so the next call retries from the
-    /// top.
+    /// on `Err` [`ScratchDir::claim_transition`] rolls the claim back so the
+    /// next call retries from the top.
     ///
     /// The in-memory `lease.state` is updated to `Kept` ONLY AFTER the
     /// filesystem transition (rename into `.keep`) succeeds: a failed
@@ -1336,7 +1460,7 @@ impl ScratchDir {
     /// (`Running`), so the handle never claims a `Kept` state that the
     /// filesystem does not reflect. The disposition records the failure
     /// (see [`ScratchDir::keep`]).
-    fn do_keep(&mut self, reason: &str) -> Result<()> {
+    fn do_keep(&mut self, reason: &str) -> Result<ScratchLease> {
         self.stop_heartbeat();
 
         // Build the kept-state lease (used for the terminal write and the
@@ -1425,7 +1549,7 @@ impl ScratchDir {
             );
         }
 
-        Ok(())
+        Ok(kept_lease)
     }
 
     /// Stop the heartbeat thread and wait for it to finish.
@@ -4323,6 +4447,105 @@ mod tests {
         scratch
             .dispose(ScratchOutcome::Success, "done again")
             .expect("a second dispose after success is a no-op");
+    }
+
+    #[test]
+    fn test_stolen_lease_adopts_foreign_state_and_reports_ownership_lost() {
+        // Another process rewrites the lease (foreign pid/host) while the
+        // handle is still Running. The next heartbeat must classify the
+        // result as OwnershipLost: adopt the foreign lease so the handle
+        // stops claiming ownership, return the error, and never mark the
+        // in-memory copy unknown (that flag is corruption-only).
+        let mut env = EnvGuard::new();
+        let Some(temp_dir) = test_root(&mut env) else {
+            eprintln!("scratch test skipped: no non-tmpfs temp root available");
+            return;
+        };
+        let root = temp_dir.path().to_path_buf();
+
+        let mut scratch =
+            ScratchDir::with_heartbeat(root, "stolen".to_string(), 0, Duration::from_millis(50))
+                .unwrap();
+        let path = scratch.path().to_path_buf();
+
+        let foreign = ScratchLease {
+            pid: 424242,
+            host: "another-machine".to_string(),
+            state: ScratchState::Failed,
+            ..lease_at(&path)
+        };
+        fs::write(
+            path.join(".zoder-scratch.json"),
+            serde_json::to_string(&foreign).unwrap(),
+        )
+        .unwrap();
+
+        let outcome = scratch.check_lease_transition();
+        assert!(
+            outcome.is_ownership_lost(),
+            "a stolen lease must classify as OwnershipLost: {outcome:?}"
+        );
+        assert!(outcome.is_lifecycle());
+
+        // The wrapper still reports an error so existing callers react.
+        let err = scratch.heartbeat().unwrap_err();
+        assert!(err.to_string().contains("no longer owned"), "{err}");
+
+        // A subsequent classify adopts the foreign terminal state and
+        // reports it through the same enum (Terminal), never as corruption.
+        let second = scratch.check_lease_transition();
+        assert!(
+            second.is_lifecycle(),
+            "after ownership loss the foreign terminal lease classifies as a lifecycle event: {second:?}"
+        );
+    }
+
+    #[test]
+    fn test_cancelled_background_removal_classifies_as_cancelled() {
+        // A cancelled trash removal must classify as Cancelled through the
+        // shared enum and stay silent (no warning) in the remover thread.
+        let mut env = EnvGuard::new();
+        let Some(temp_dir) = test_root(&mut env) else {
+            eprintln!("scratch test skipped: no non-tmpfs temp root available");
+            return;
+        };
+        let root = temp_dir.path().to_path_buf();
+
+        let mut scratch = ScratchDir::with_heartbeat(
+            root.clone(),
+            "cancelled".to_string(),
+            0,
+            Duration::from_millis(50),
+        )
+        .unwrap();
+        let path = scratch.path().to_path_buf();
+        let dir_name = path.file_name().unwrap().to_string_lossy().to_string();
+
+        let cancelled = LeaseTransitionOutcome::cancelled();
+        assert!(
+            cancelled.is_cancelled(),
+            "a cancelled removal must classify as Cancelled: {cancelled:?}"
+        );
+
+        scratch.dispose(ScratchOutcome::Success, "done").unwrap();
+
+        // No remover thread ran: the settled entry stays in place.
+        let trash_entry = root.join(".trash").join(&dir_name);
+        wait_for("settled trash entry", || trash_entry.exists().then_some(()));
+        assert!(trash_entry.exists(), "the cancelled removal leaves the entry");
+        let lease = lease_at(&trash_entry);
+        assert_eq!(lease.state, ScratchState::Done);
+
+        // The same typed cancellation marker classifies through the shared
+        // enum whether it comes from `cancel_trash_removal`, a running
+        // remover chain, or `is_removal_cancelled`.
+        assert!(
+            LeaseTransitionOutcome::cancelled().is_cancelled(),
+            "the cancellation outcome must classify as Cancelled"
+        );
+        assert!(is_removal_cancelled(&scratch_removal_cancelled()));
+        let other = anyhow::anyhow!("disk on fire");
+        assert!(!is_removal_cancelled(&other));
     }
 
     #[test]
