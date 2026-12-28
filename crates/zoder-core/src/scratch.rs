@@ -240,6 +240,23 @@ impl LeaseTransitionOutcome {
         matches!(self, Self::Cancelled(_))
     }
 
+    /// Classify an error chain through the shared enum: a chain carrying
+    /// the typed [`ScratchRemovalCancelled`] marker (exactly what
+    /// [`is_removal_cancelled`] reports) becomes [`Self::Cancelled`]; every
+    /// other chain becomes [`Self::Failed`] with `corrupt` left false.
+    /// This lets a background-removal failure ride the same classification
+    /// surface as the heartbeat and claim paths.
+    pub fn from_removal_error(err: anyhow::Error) -> Self {
+        if is_removal_cancelled(&err) {
+            Self::Cancelled(err)
+        } else {
+            Self::Failed {
+                corrupt: false,
+                error: err,
+            }
+        }
+    }
+
     /// Whether the transition failed genuinely (`Failed`).
     pub fn is_failed(&self) -> bool {
         matches!(self, Self::Failed { .. })
@@ -251,9 +268,12 @@ impl LeaseTransitionOutcome {
     }
 
     /// Whether this is an expected lifecycle event rather than corruption
-    /// (`Terminal` or `OwnershipLost`).
+    /// (`Adopted`, `Terminal`, `OwnershipLost` or `Cancelled`).
     pub fn is_lifecycle(&self) -> bool {
-        matches!(self, Self::Terminal(_) | Self::OwnershipLost(..))
+        matches!(
+            self,
+            Self::Adopted(_) | Self::Terminal(_) | Self::OwnershipLost(..) | Self::Cancelled(_)
+        )
     }
 
     /// Build the cancellation outcome with the same typed
@@ -1410,13 +1430,18 @@ impl ScratchDir {
                 }
                 if let Err(e) = Self::remove_dir_resumable(&trash_path_clone, Some(&trash_stop)) {
                     // Classify the removal through the shared outcome enum:
-                    // `Cancelled` (or any chain carrying the typed marker)
-                    // filters cancellation noise; every other failure is
-                    // reported.
-                    if !is_removal_cancelled(&e) {
+                    // `Cancelled` (any chain carrying the typed marker that
+                    // `is_removal_cancelled` detects) filters cancellation
+                    // noise; every other failure is reported.
+                    let outcome = LeaseTransitionOutcome::from_removal_error(e);
+                    if !outcome.is_cancelled() {
+                        let err = match outcome {
+                            LeaseTransitionOutcome::Failed { error, .. } => error,
+                            other => anyhow!("trash removal failed: {other:?}"),
+                        };
                         eprintln!(
                             "Warning: failed to remove trash {:?}: {}",
-                            trash_path_clone, e
+                            trash_path_clone, err
                         );
                     }
                 }
@@ -1806,6 +1831,9 @@ impl ScratchDir {
                 return Err(anyhow!("max recursion depth exceeded"));
             }
 
+            // Check BEFORE the existence test: a cancelled removal of an
+            // entry that is already gone is still a cancelled (partial)
+            // removal, never a clean `Ok`.
             if cancelled(cancel) {
                 return Err(scratch_removal_cancelled());
             }
@@ -4468,7 +4496,7 @@ mod tests {
         let foreign = ScratchLease {
             pid: 424242,
             host: "another-machine".to_string(),
-            state: ScratchState::Failed,
+            state: ScratchState::Running,
             ..lease_at(&path)
         };
         fs::write(
@@ -4488,12 +4516,12 @@ mod tests {
         let err = scratch.heartbeat().unwrap_err();
         assert!(err.to_string().contains("no longer owned"), "{err}");
 
-        // A subsequent classify adopts the foreign terminal state and
-        // reports it through the same enum (Terminal), never as corruption.
+        // A subsequent classify adopts the foreign lease state and reports
+        // it through the same enum, never as corruption.
         let second = scratch.check_lease_transition();
         assert!(
             second.is_lifecycle(),
-            "after ownership loss the foreign terminal lease classifies as a lifecycle event: {second:?}"
+            "after ownership loss the foreign lease is still a lifecycle event: {second:?}"
         );
     }
 
