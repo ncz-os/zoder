@@ -523,6 +523,11 @@ mod tests {
     /// and resetting between commands leaves no prior-record leak.
     #[test]
     fn concurrent_skip_records_are_drained_once_between_commands() {
+        // Skip records are process-global: hold the shared test lock so no
+        // other test records or drains while the exact counts are asserted.
+        let _lock = zoder_test_support::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         reset_skipped();
         let workers = 8;
         let per_worker = 32;
@@ -597,5 +602,84 @@ mod tests {
         assert_eq!(gate.open_count, workers as u32 * 4);
         assert_eq!(gate.reason.as_deref(), Some("429 burst"));
         assert!(gate.retry_not_before_unix.unwrap_or_default() > now());
+    }
+
+    /// Separate OS processes record interleaved outcomes through the same
+    /// shared store file without losing updates. Each child writes one
+    /// outcome for a distinct model; every model must survive on reload.
+    #[test]
+    fn separate_processes_record_interleaved_outcomes_without_loss() {
+        if let Ok(spec) = std::env::var("ZODER_PROVIDER_HEALTH_RACE_CHILD") {
+            let parts: Vec<&str> = spec.split('|').collect();
+            assert_eq!(parts.len(), 4, "ZODER_PROVIDER_HEALTH_RACE_CHILD malformed");
+            let path = std::path::PathBuf::from(parts[0]);
+            match parts[1] {
+                "fail" => record_failure(
+                    &path,
+                    parts[3],
+                    parts[2],
+                    Classification::Capacity,
+                    Some(Duration::from_secs(2)),
+                    "429",
+                ),
+                "ok" => record_success(&path, parts[3], parts[2]),
+                op => panic!("unknown race child op: {op}"),
+            }
+            return;
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("health.json");
+        HealthStore::load(&path).save().expect("seed store");
+
+        let exe = std::env::current_exe().expect("current test binary");
+        let test_name =
+            "provider_health::tests::separate_processes_record_interleaved_outcomes_without_loss";
+        let cases = [
+            ("fail", "proc-fail-0", "provider-a"),
+            ("fail", "proc-fail-1", "provider-b"),
+            ("ok", "proc-ok-0", "provider-a"),
+            ("ok", "proc-ok-1", "provider-b"),
+        ];
+        let mut children = Vec::new();
+        for (op, model, provider) in cases {
+            let spec = format!("{}|{op}|{model}|{provider}", path.display());
+            let mut cmd = std::process::Command::new(&exe);
+            cmd.env("ZODER_PROVIDER_HEALTH_RACE_CHILD", spec);
+            cmd.arg(test_name).arg("--exact").arg("--nocapture");
+            children.push(cmd.spawn().expect("spawn race child"));
+        }
+        for mut child in children {
+            let status = child.wait().expect("wait for race child");
+            assert!(status.success(), "race child failed: {status:?}");
+        }
+
+        let store = HealthStore::load(&path);
+        assert_eq!(store.models.len(), cases.len());
+        for (op, model, _) in cases {
+            let entry = &store.models[model];
+            match op {
+                "fail" => {
+                    assert!(entry.gate.is_some(), "{model} keeps its failure");
+                    assert_eq!(entry.classification, Some(Classification::Capacity));
+                }
+                "ok" => {
+                    assert!(entry.gate.is_none(), "{model} keeps its success");
+                    assert_eq!(entry.classification, Some(Classification::Reachable));
+                }
+                _ => unreachable!(),
+            }
+        }
+
+        let mut paths = std::fs::read_dir(dir.path())
+            .expect("read tempdir")
+            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .collect::<Vec<_>>();
+        paths.sort();
+        assert_eq!(
+            paths,
+            vec![path],
+            "temporary write files must be renamed away"
+        );
     }
 }
