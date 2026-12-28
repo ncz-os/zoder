@@ -564,19 +564,13 @@ fn mark_unidentified_daemon(id: &str) -> bool {
         .insert(key.to_string())
 }
 
-/// How many of this run's sessions were left with an unidentified daemon:
-/// their cancel was never confirmed and nothing could be stopped by pid.
+/// How many sessions were left with an unidentified daemon: their cancel was
+/// never confirmed and nothing could be stopped by pid.
 fn unidentified_daemon_count() -> usize {
-    let unidentified: HashSet<String> = UNIDENTIFIED_DAEMON
+    UNIDENTIFIED_DAEMON
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .clone();
-    SESSIONS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .iter()
-        .filter(|id| unidentified.contains(session_key(id)))
-        .count()
+        .len()
 }
 
 /// Membership test, for the tests that assert a session was left with an
@@ -641,21 +635,12 @@ fn mark_unreachable(id: &str) -> bool {
         .insert(key.to_string())
 }
 
-/// How many of this run's sessions the engine was found unreachable for,
-/// whichever cancel phase (async or blocking) found it first. Read from the
-/// process-wide set, not from one phase's report, so the teardown's answer
-/// does not depend on which phase happened to hit the missing socket.
+/// How many sessions the engine was found unreachable for, whichever cancel
+/// phase (async or blocking) found them first. Read from the process-wide set,
+/// not from one phase's report, so the teardown's answer does not depend on
+/// which phase happened to hit the missing socket.
 fn unreachable_session_count() -> usize {
-    let unreachable: HashSet<String> = UNREACHABLE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone();
-    SESSIONS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .iter()
-        .filter(|id| unreachable.contains(session_key(id)))
-        .count()
+    UNREACHABLE.lock().unwrap_or_else(|e| e.into_inner()).len()
 }
 
 /// Membership test, for the tests that assert a session was retired. The
@@ -4756,19 +4741,27 @@ mod tests {
     /// Forget everything a test told the global registries, so one test's
     /// unreachable session cannot leak into the next one's teardown.
     fn forget_session(id: &str) {
+        let key = session_key(id);
         SESSIONS
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .retain(|s| s != id);
+            .retain(|s| s != key);
         CANCELLED
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .remove(id);
+            .remove(key);
         UNREACHABLE
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .remove(id);
-        SETTLED.lock().unwrap_or_else(|e| e.into_inner()).remove(id);
+            .remove(key);
+        SETTLED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(key);
+        UNIDENTIFIED_DAEMON
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(key);
     }
 
     /// Only a "no listener exists" errno proves the engine is gone. Every
@@ -5164,8 +5157,18 @@ mod tests {
             daemon_unidentified("unidentified-probe"),
             "a session with no identifiable daemon must be recorded as possibly still running"
         );
+        assert_eq!(
+            unidentified_daemon_count(),
+            1,
+            "count recorded marks directly rather than intersecting them with SESSIONS"
+        );
 
         forget_session("unidentified-probe");
+        assert_eq!(
+            unidentified_daemon_count(),
+            0,
+            "forget_session must clear the mark from the count"
+        );
         drop(server);
     }
 
@@ -7219,20 +7222,30 @@ mod tests {
             sessions.iter().any(|s| s == "normalise-me"),
             "SESSIONS must hold the trimmed id"
         );
+        assert_eq!(unreachable_session_count(), 1);
+        assert_eq!(unidentified_daemon_count(), 1);
 
         forget_session("normalise-me");
-        CANCELLED
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove("normalise-me");
-        UNREACHABLE
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove("normalise-me");
-        UNIDENTIFIED_DAEMON
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove("normalise-me");
+        assert!(
+            !session_settled("normalise-me"),
+            "and `forget_session` clears SETTLED"
+        );
+        assert!(
+            !daemon_unidentified("normalise-me"),
+            "and UNIDENTIFIED_DAEMON"
+        );
+        assert_eq!(unreachable_session_count(), 0);
+        assert_eq!(unidentified_daemon_count(), 0);
+        assert!(!engine_cancelled("normalise-me"), "and CANCELLED");
+        assert!(!engine_unreachable("normalise-me"), "and UNREACHABLE");
+        assert!(
+            !SESSIONS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .any(|s| s == "normalise-me"),
+            "and SESSIONS"
+        );
     }
 
     /// The async exit path's own snapshot excludes settled sessions.
