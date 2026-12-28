@@ -1212,7 +1212,7 @@ impl ScratchDir {
             }
         });
 
-        match outcome {
+        match inner {
             Ok(LeaseTransitionOutcome::Adopted(lease)) => {
                 // Lock released; adopt the on-disk truth into the handle.
                 self.lease = lease.clone();
