@@ -282,7 +282,7 @@ fn empty_diff_review_is_stable() {
         "stderr must start with the empty_diff marker, got: {stderr:?}"
     );
     let body = stdout_json(&output);
-    assert_eq!(body["review_complete"], true);
+    assert_eq!(body["complete"], true);
     assert_eq!(body["result"], "empty_diff");
     assert_eq!(body["verdict"], "request_changes");
     // The failure travels INSIDE the result document (the command did
@@ -316,7 +316,7 @@ fn no_reviewer_model_is_stable() {
         "stderr must carry the 0/N marker, got: {stderr:?}"
     );
     let body = stdout_json(&output);
-    assert_eq!(body["review_complete"], false);
+    assert_eq!(body["complete"], false);
     assert_eq!(body["verdict"], "request_changes");
     let summary = body["reviewers"][0]["summary"].as_str().unwrap_or("");
     assert!(
@@ -341,7 +341,7 @@ fn assert_zero_of_n(output: &std::process::Output) -> serde_json::Value {
         "stderr must carry the 0/N marker, got: {stderr:?}"
     );
     let body = stdout_json(output);
-    assert_eq!(body["review_complete"], false);
+    assert_eq!(body["complete"], false);
     assert_eq!(body["verdict"], "request_changes");
     assert_eq!(body["reviewers"][0]["model"], "(failed)");
     // The typed handle a fleet worker dispatches on, not just the exit
@@ -466,7 +466,7 @@ async fn blocking_review_verdict_is_stable() {
     );
     assert_ne!(output.status.code(), Some(0));
     let body = stdout_json(&output);
-    assert_eq!(body["review_complete"], true, "{body}");
+    assert_eq!(body["complete"], true, "{body}");
     assert_eq!(body["verdict"], "request_changes", "{body}");
     assert_eq!(body["ok_models"], 1, "{body}");
     // The failure travels INSIDE the result document, exactly like
@@ -567,7 +567,7 @@ async fn strict_bare_and_fenced_approve_is_stable() {
             "a strict {name} verdict must exit 0, stderr was: {stderr}"
         );
         let body = stdout_json(&output);
-        assert_eq!(body["review_complete"], true, "{body}");
+        assert_eq!(body["complete"], true, "{body}");
         assert_eq!(body["verdict"], "approve", "{body}");
         assert!(body["failure"].is_null(), "{body}");
     }
@@ -635,7 +635,7 @@ async fn provider_fails_then_recovers_is_stable() {
         "recovery must exit 0, stderr was: {stderr}"
     );
     let body = stdout_json(&output);
-    assert_eq!(body["review_complete"], true);
+    assert_eq!(body["complete"], true);
     assert_eq!(body["verdict"], "approve");
 }
 
