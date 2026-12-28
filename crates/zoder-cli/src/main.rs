@@ -27154,9 +27154,9 @@ mod budget_decline_exit_tests {
         );
     }
 
-    /// An empty slice yields a prefix with nothing after it (no stray spaces).
+    /// An empty slice yields a prefix with nothing after it (the separator space stays).
     #[test]
-    fn the_guard_formatter_with_no_tokens_has_no_trailing_space() {
+    fn the_guard_formatter_with_no_tokens_keeps_only_the_prefix() {
         assert_eq!(unsupported_cpu_message(&[]), "unsupported CPU: missing ");
     }
 
