@@ -2406,6 +2406,11 @@ pub struct DeploymentConfig {
 ///
 /// Fleet values are the current behaviour; changing them here would change a
 /// fleet deployment without its config saying so.
+///
+/// Unwired hooks (hook-only getters): `terse_io`, `fleet_pull_updates`,
+/// `cost_backstop_monthly_usd`, and `reviewer_pool_default` are accessors
+/// that no production path consults today; each hook-only getter's own doc
+/// comment states its status and intended wiring.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProfileDefaults {
     mode: DeploymentMode,
@@ -2656,6 +2661,16 @@ pub struct Config {
     /// (`RoutingConfig::active()`), preserving the legacy free-only behavior.
     #[serde(default)]
     pub routing: RoutingConfig,
+    /// `[route_knobs]` block: per-provider utilization defaults and
+    /// per-(provider, account_id, plan) overrides applied on top of
+    /// [`RouteKnobs::default`] inside `zoder-core::utilization`. An
+    /// absent block changes nothing. See
+    /// [`crate::utilization::RouteKnobSettings`].
+    #[serde(
+        default,
+        skip_serializing_if = "crate::utilization::RouteKnobSettings::is_empty"
+    )]
+    pub route_knobs: crate::utilization::RouteKnobSettings,
     /// `[pricing]` block: where the installed price/corpus data comes from.
     /// Absent => `auto` (today's behaviour: the daily auto-refresh may
     /// re-pull public data). `file` means the installed files are
@@ -4407,6 +4422,7 @@ impl Config {
             models: BTreeMap::new(),
             budget: crate::budget::Budget::default(),
             routing: RoutingConfig::default(),
+            route_knobs: crate::utilization::RouteKnobSettings::default(),
             pricing: PricingConfig::default(),
             exec_safety: ExecSafetyConfig::default(),
             review: ReviewConfig::default(),

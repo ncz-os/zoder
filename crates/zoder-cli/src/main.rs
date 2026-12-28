@@ -16862,7 +16862,6 @@ fn render_subscription_utilization_section(
             continue;
         }
         let (util_prov, plan_key) = agentic::utilization_key(p);
-        let knobs = RouteKnobs::for_triple(util_prov, &p.id, &plan_label(plan));
         // KNEMON per-account identity: thread the configured
         // `effective_account_id()` into the AccountView so two
         // accounts on the same `(provider, tier)` keep separate views.
@@ -16870,6 +16869,8 @@ fn render_subscription_utilization_section(
         // without `account_id` resolves to `DEFAULT_ACCOUNT_ID` and
         // produces a byte-identical view.
         let account_id = plan.effective_account_id();
+        let knobs =
+            RouteKnobs::for_triple(util_prov, &account_id, &plan_label(plan), &cfg.route_knobs);
         let view = build_account_view(
             util_prov,
             account_id,
@@ -27142,6 +27143,39 @@ mod budget_decline_exit_tests {
         let e = budget_declined_error("budget cap: month-to-date $12.00 > $10.00");
         let text = format!("{e:#}");
         assert!(text.contains("month-to-date"), "got {text:?}");
+    }
+
+    /// The formatter's exact output shape: prefix, space-joined tokens,
+    /// no trailing punctuation.
+    #[test]
+    fn the_guard_formatter_joins_tokens_with_single_spaces() {
+        assert_eq!(
+            unsupported_cpu_message(&["sse4.2", "popcnt", "avx"]),
+            "unsupported CPU: missing sse4.2 popcnt avx"
+        );
+    }
+
+    /// An empty slice yields a prefix with nothing after it (the separator space stays).
+    #[test]
+    fn the_guard_formatter_with_no_tokens_keeps_only_the_prefix() {
+        assert_eq!(unsupported_cpu_message(&[]), "unsupported CPU: missing ");
+    }
+
+    /// A single token produces no double-space or leading-space artifact.
+    #[test]
+    fn the_guard_formatter_with_one_token_has_no_extra_spaces() {
+        assert_eq!(
+            unsupported_cpu_message(&["avx"]),
+            "unsupported CPU: missing avx"
+        );
+    }
+
+    /// The non-x86 arm always returns empty, so the guard never fires
+    /// on platforms where CPUID detection is unavailable.
+    #[cfg(not(target_arch = "x86_64"))]
+    #[test]
+    fn the_non_x86_fallback_reports_no_missing_features() {
+        assert!(missing_cpu_features().is_empty());
     }
 }
 

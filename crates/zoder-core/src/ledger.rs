@@ -2976,7 +2976,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("ledger.jsonl");
         for magic in [0x6969, 0x69696969, 0xFF534D42] {
-            assert!(is_refused_remote_magic(magic), "0x{magic:x} must be refused");
+            assert!(
+                is_refused_remote_magic(magic),
+                "0x{magic:x} must be refused"
+            );
         }
         assert!(!is_refused_remote_magic(0x01021994), "tmpfs is local");
         assert!(!is_refused_remote_magic(0x91236838), "btrfs is local");

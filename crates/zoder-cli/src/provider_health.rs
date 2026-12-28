@@ -459,4 +459,227 @@ mod tests {
             &provider("provider-a", "https://api.example.invalid/v1")
         ));
     }
+
+    /// Exercise interleaved failure/success records from concurrent workers
+    /// through the shared JSON store. Distinct model keys keep the assertions
+    /// exact while still forcing every update through the same file lock.
+    #[test]
+    fn concurrent_failure_and_success_updates_reach_the_shared_store() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("health.json");
+        let workers: usize = 8;
+        let models_per_worker = 4;
+        let start = std::sync::Arc::new(std::sync::Barrier::new(workers));
+        let handles = (0..workers)
+            .map(|worker| {
+                let path = path.clone();
+                let start = std::sync::Arc::clone(&start);
+                std::thread::spawn(move || {
+                    start.wait();
+                    for model_index in 0..models_per_worker {
+                        let model = format!("model-{worker}-{model_index}");
+                        record_failure(
+                            &path,
+                            &format!("provider-{worker}"),
+                            &model,
+                            Classification::Capacity,
+                            Some(Duration::from_secs(2)),
+                            "429",
+                        );
+                        record_success(&path, &format!("provider-{worker}"), &model);
+                    }
+                })
+            })
+            .collect::<Vec<_>>();
+
+        for handle in handles {
+            handle.join().expect("recording thread");
+        }
+
+        let store = HealthStore::load(&path);
+        assert_eq!(store.models.len(), workers * models_per_worker);
+        for worker in 0..workers {
+            for model_index in 0..models_per_worker {
+                let model = &store.models[&format!("model-{worker}-{model_index}")];
+                assert!(model.gate.is_none());
+                assert_eq!(model.classification, Some(Classification::Reachable));
+                assert!(model.checked_at_unix.is_some());
+            }
+        }
+
+        let mut paths = std::fs::read_dir(dir.path())
+            .expect("read tempdir")
+            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .collect::<Vec<_>>();
+        paths.sort();
+        assert_eq!(
+            paths,
+            vec![path],
+            "temporary write files must be renamed away"
+        );
+    }
+
+    /// Skip accounting is process-local: concurrent skips are drained once,
+    /// and resetting between commands leaves no prior-record leak.
+    #[test]
+    fn concurrent_skip_records_are_drained_once_between_commands() {
+        // Skip records are process-global: hold the shared test lock so no
+        // other test records or drains while the exact counts are asserted.
+        let _lock = zoder_test_support::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        reset_skipped();
+        let workers = 8;
+        let per_worker = 32;
+        let start = std::sync::Arc::new(std::sync::Barrier::new(workers));
+        let handles = (0..workers)
+            .map(|worker| {
+                let start = std::sync::Arc::clone(&start);
+                std::thread::spawn(move || {
+                    start.wait();
+                    for index in 0..per_worker {
+                        note_skip_for_test(
+                            &format!("model-{worker}-{index}"),
+                            &format!("provider-{worker}"),
+                        );
+                    }
+                })
+            })
+            .collect::<Vec<_>>();
+        for handle in handles {
+            handle.join().expect("skip-recording thread");
+        }
+
+        let first = take_skipped();
+        assert_eq!(first.len(), workers * per_worker);
+        assert!(take_skipped().is_empty(), "take_skipped must drain records");
+
+        note_skip_for_test("stale-model", "provider-a");
+        assert_eq!(take_skipped().len(), 1);
+        reset_skipped();
+        assert!(take_skipped().is_empty());
+
+        note_skip_for_test("fresh-model", "provider-b");
+        let next = take_skipped();
+        assert_eq!(next.len(), 1);
+        assert_eq!(next[0]["model"], "fresh-model");
+        assert_eq!(next[0]["provider"], "provider-b");
+    }
+
+    /// Cover the module-header burst scenario: many 429s from concurrent
+    /// workers must account once each and preserve a live retry horizon.
+    #[test]
+    fn concurrent_burst_of_429s_keeps_the_shared_backoff_current() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("health.json");
+        let workers = 16;
+        let start = std::sync::Arc::new(std::sync::Barrier::new(workers));
+        let handles = (0..workers)
+            .map(|worker| {
+                let path = path.clone();
+                let start = std::sync::Arc::clone(&start);
+                std::thread::spawn(move || {
+                    start.wait();
+                    for _ in 0..4 {
+                        record_failure(
+                            &path,
+                            &format!("provider-{worker}"),
+                            "burst-model",
+                            Classification::Capacity,
+                            Some(Duration::from_secs(3)),
+                            "429 burst",
+                        );
+                    }
+                })
+            })
+            .collect::<Vec<_>>();
+        for handle in handles {
+            handle.join().expect("429-recording thread");
+        }
+
+        let model = &HealthStore::load(&path).models["burst-model"];
+        let gate = model.gate.as_ref().expect("429 burst opens the gate");
+        assert_eq!(gate.open_count, workers as u32 * 4);
+        assert_eq!(gate.reason.as_deref(), Some("429 burst"));
+        assert!(gate.retry_not_before_unix.unwrap_or_default() > now());
+    }
+
+    /// Separate OS processes record interleaved outcomes through the same
+    /// shared store file without losing updates. Each child writes one
+    /// outcome for a distinct model; every model must survive on reload.
+    #[test]
+    fn separate_processes_record_interleaved_outcomes_without_loss() {
+        if let Ok(spec) = std::env::var("ZODER_PROVIDER_HEALTH_RACE_CHILD") {
+            let parts: Vec<&str> = spec.split('|').collect();
+            assert_eq!(parts.len(), 4, "ZODER_PROVIDER_HEALTH_RACE_CHILD malformed");
+            let path = std::path::PathBuf::from(parts[0]);
+            match parts[1] {
+                "fail" => record_failure(
+                    &path,
+                    parts[3],
+                    parts[2],
+                    Classification::Capacity,
+                    Some(Duration::from_secs(2)),
+                    "429",
+                ),
+                "ok" => record_success(&path, parts[3], parts[2]),
+                op => panic!("unknown race child op: {op}"),
+            }
+            return;
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("health.json");
+        HealthStore::load(&path).save().expect("seed store");
+
+        let exe = std::env::current_exe().expect("current test binary");
+        let test_name =
+            "provider_health::tests::separate_processes_record_interleaved_outcomes_without_loss";
+        let cases = [
+            ("fail", "proc-fail-0", "provider-a"),
+            ("fail", "proc-fail-1", "provider-b"),
+            ("ok", "proc-ok-0", "provider-a"),
+            ("ok", "proc-ok-1", "provider-b"),
+        ];
+        let mut children = Vec::new();
+        for (op, model, provider) in cases {
+            let spec = format!("{}|{op}|{model}|{provider}", path.display());
+            let mut cmd = std::process::Command::new(&exe);
+            cmd.env("ZODER_PROVIDER_HEALTH_RACE_CHILD", spec);
+            cmd.arg(test_name).arg("--exact").arg("--nocapture");
+            children.push(cmd.spawn().expect("spawn race child"));
+        }
+        for mut child in children {
+            let status = child.wait().expect("wait for race child");
+            assert!(status.success(), "race child failed: {status:?}");
+        }
+
+        let store = HealthStore::load(&path);
+        assert_eq!(store.models.len(), cases.len());
+        for (op, model, _) in cases {
+            let entry = &store.models[model];
+            match op {
+                "fail" => {
+                    assert!(entry.gate.is_some(), "{model} keeps its failure");
+                    assert_eq!(entry.classification, Some(Classification::Capacity));
+                }
+                "ok" => {
+                    assert!(entry.gate.is_none(), "{model} keeps its success");
+                    assert_eq!(entry.classification, Some(Classification::Reachable));
+                }
+                _ => unreachable!(),
+            }
+        }
+
+        let mut paths = std::fs::read_dir(dir.path())
+            .expect("read tempdir")
+            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .collect::<Vec<_>>();
+        paths.sort();
+        assert_eq!(
+            paths,
+            vec![path],
+            "temporary write files must be renamed away"
+        );
+    }
 }

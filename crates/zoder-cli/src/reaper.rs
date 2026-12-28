@@ -500,20 +500,12 @@ static CLOSED: std::sync::LazyLock<Mutex<HashSet<String>>> =
 
 /// The one spelling of a session id inside this module.
 ///
-/// Every session set here (`SESSIONS`, `CANCELLED`, `UNREACHABLE`, `SETTLED`)
-/// keys on the SAME string, and the filters compare a raw id from `SESSIONS`
-/// against the other three. That only works if all four normalise identically,
-/// and they did not: `note_session` and `note_session_settled` trimmed while
-/// `mark_cancelled` and `mark_unreachable` stored the raw id. A padded id then
-/// occupied two entries, and a `contains` against the untrimmed one missed a
-/// session the other set considered settled -- so a turn that had already ended
-/// was asked to cancel anyway and cost the full settle budget, the 2026-11-05
-/// failure reached through a different door.
-///
-/// Normalising at every insert AND every comparison makes the invariant
-/// structural: it no longer depends on a caller having trimmed first, which is
-/// a guarantee no signature states. See [`note_session`] for the trimmed
-/// writer that made `SESSIONS` clean in practice.
+/// Every session set here (`SESSIONS`, `CANCELLED`, `SETTLED`, `UNREACHABLE`,
+/// `UNIDENTIFIED_DAEMON`) keys on the SAME trimmed string, and the membership
+/// filters (`session_settled`, `engine_unreachable`, `engine_cancelled`,
+/// `daemon_unidentified`) trim before comparing. Normalising at every insert
+/// AND every comparison makes the invariant structural: it no longer depends on
+/// a caller having trimmed first, which is a guarantee no signature states.
 fn session_key(id: &str) -> &str {
     id.trim()
 }
@@ -562,25 +554,23 @@ static UNIDENTIFIED_DAEMON: std::sync::LazyLock<Mutex<HashSet<String>>> =
 /// Record that a session's daemon could not be identified. Returns true the
 /// FIRST time, which is the only time the caller prints.
 fn mark_unidentified_daemon(id: &str) -> bool {
+    let key = session_key(id);
+    if key.is_empty() {
+        return false;
+    }
     UNIDENTIFIED_DAEMON
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .insert(id.to_string())
+        .insert(key.to_string())
 }
 
-/// How many of this run's sessions were left with an unidentified daemon:
-/// their cancel was never confirmed and nothing could be stopped by pid.
+/// How many sessions were left with an unidentified daemon: their cancel was
+/// never confirmed and nothing could be stopped by pid.
 fn unidentified_daemon_count() -> usize {
-    let unidentified: HashSet<String> = UNIDENTIFIED_DAEMON
+    UNIDENTIFIED_DAEMON
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .clone();
-    SESSIONS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .iter()
-        .filter(|id| unidentified.contains(*id))
-        .count()
+        .len()
 }
 
 /// Membership test, for the tests that assert a session was left with an
@@ -590,7 +580,7 @@ fn daemon_unidentified(id: &str) -> bool {
     UNIDENTIFIED_DAEMON
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .contains(id)
+        .contains(session_key(id))
 }
 
 /// Report how many owned scratch roots could not be removed after their
@@ -645,21 +635,12 @@ fn mark_unreachable(id: &str) -> bool {
         .insert(key.to_string())
 }
 
-/// How many of this run's sessions the engine was found unreachable for,
-/// whichever cancel phase (async or blocking) found it first. Read from the
-/// process-wide set, not from one phase's report, so the teardown's answer
-/// does not depend on which phase happened to hit the missing socket.
+/// How many sessions the engine was found unreachable for, whichever cancel
+/// phase (async or blocking) found them first. Read from the process-wide set,
+/// not from one phase's report, so the teardown's answer does not depend on
+/// which phase happened to hit the missing socket.
 fn unreachable_session_count() -> usize {
-    let unreachable: HashSet<String> = UNREACHABLE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone();
-    SESSIONS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .iter()
-        .filter(|id| unreachable.contains(*id))
-        .count()
+    UNREACHABLE.lock().unwrap_or_else(|e| e.into_inner()).len()
 }
 
 /// Membership test, for the tests that assert a session was retired. The
@@ -670,12 +651,14 @@ fn engine_unreachable(id: &str) -> bool {
     UNREACHABLE
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .contains(id)
+        .contains(session_key(id))
 }
 
 /// Record a session id the agent is driving. Fed by the acp-client session
 /// observer the moment the engine mints it; the exit path and the signal
-/// handler read it back.
+/// handler read it back. Both sides trim: `note_session` strips whitespace
+/// before storing, and every membership filter (`session_settled`,
+/// `engine_unreachable`, `engine_cancelled`) trims before comparing.
 ///
 /// The observer fires once per `session/new`, so seeing an id again means a
 /// NEW turn is starting on a resumed session. Any `SETTLED` or `CANCELLED`
@@ -2072,23 +2055,14 @@ fn mark_cancelled(id: &str) {
 /// `session/cancel` for a turn the daemon has already ended is never
 /// acknowledged, so it cost one settle budget per session and printed a
 /// `cancel not confirmed` line for a cancel that had in fact been confirmed.
+/// Record that a session's turn ended cleanly (`note_session_settled`) or was
+/// acknowledged cancelled (`note_session_cancelled`). Both trim first.
 pub(crate) fn note_session_cancelled(id: &str) {
     mark_cancelled(id);
 }
 
-/// The turn on `id` has ENDED: it returned, and its result was delivered.
-///
-/// A settled session is not cancelled at the exit path at all. The daemon
-/// acknowledges a cancel only for a turn it actually stopped, so asking about
-/// a finished turn guarantees a silent daemon, a spent settle budget and a
-/// `cancel not confirmed` line -- which is exactly how every finished Hive job
-/// came to exit non-zero on 2026-11-05. See [`SETTLED`].
-///
-/// Called wherever the loop learns a turn is over, whether it succeeded, timed
-/// out under the watchdog (the daemon already sends `turn_complete` for that
-/// turn) or failed after the daemon ended it. A turn this process CANCELLED
-/// does not settle: the loop cannot prove the daemon stopped it, which is what
-/// `note_session_cancelled` is for, and its session stays cancellable.
+/// The turn on `id` has ENDED: it returned, its result was delivered, and its
+/// settled mark is recorded (trimmed) in [`SETTLED`].
 pub(crate) fn note_session_settled(id: &str) {
     let key = session_key(id);
     if key.is_empty() {
@@ -2100,11 +2074,9 @@ pub(crate) fn note_session_settled(id: &str) {
         .insert(key.to_string());
 }
 
-/// Has `id`'s turn already ended, so that a cancel would have nothing to stop?
+/// Is `id` settled or cancelled? Same normalisation as [`session_key`]: callers
+/// pass raw ids and this boundary trims before it compares.
 fn session_settled(id: &str) -> bool {
-    // Normalised on the way IN, so every caller gets the right answer whether
-    // or not it trimmed: this helper is the boundary, and a caller should not
-    // have to know that padding matters.
     let key = session_key(id);
     SETTLED
         .lock()
@@ -2120,7 +2092,7 @@ fn engine_cancelled(id: &str) -> bool {
     CANCELLED
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .contains(id)
+        .contains(session_key(id))
 }
 
 /// Fire-and-forget `session/cancel` over a blocking socket, for the one exit
@@ -4769,19 +4741,27 @@ mod tests {
     /// Forget everything a test told the global registries, so one test's
     /// unreachable session cannot leak into the next one's teardown.
     fn forget_session(id: &str) {
+        let key = session_key(id);
         SESSIONS
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .retain(|s| s != id);
+            .retain(|s| s != key);
         CANCELLED
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .remove(id);
+            .remove(key);
         UNREACHABLE
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .remove(id);
-        SETTLED.lock().unwrap_or_else(|e| e.into_inner()).remove(id);
+            .remove(key);
+        SETTLED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(key);
+        UNIDENTIFIED_DAEMON
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(key);
     }
 
     /// Only a "no listener exists" errno proves the engine is gone. Every
@@ -5177,8 +5157,18 @@ mod tests {
             daemon_unidentified("unidentified-probe"),
             "a session with no identifiable daemon must be recorded as possibly still running"
         );
+        assert_eq!(
+            unidentified_daemon_count(),
+            1,
+            "count recorded marks directly rather than intersecting them with SESSIONS"
+        );
 
         forget_session("unidentified-probe");
+        assert_eq!(
+            unidentified_daemon_count(),
+            0,
+            "forget_session must clear the mark from the count"
+        );
         drop(server);
     }
 
@@ -7186,10 +7176,9 @@ mod tests {
         drop(server);
     }
 
-    /// The other three sets normalise on write, so one id has one spelling in
-    /// every set. `mark_cancelled` and `mark_unreachable` stored the raw id
-    /// while `note_session_settled` trimmed: the same session could occupy two
-    /// entries, and a later `contains` against the wrong one would miss.
+    /// The five sets (`SESSIONS`, `CANCELLED`, `SETTLED`, `UNREACHABLE`,
+    /// `UNIDENTIFIED_DAEMON`) all normalise the id the same way: trimmed before
+    /// insert, so one session has one spelling in every set.
     #[test]
     fn every_session_set_normalises_the_id_the_same_way() {
         let _lock = reap_test_lock();
@@ -7197,6 +7186,7 @@ mod tests {
         note_session_settled("  normalise-me \t");
         mark_cancelled("  normalise-me \t");
         assert!(mark_unreachable("  normalise-me \t"));
+        assert!(mark_unidentified_daemon("  normalise-me \t"));
 
         let cancelled = CANCELLED.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let unreachable = UNREACHABLE
@@ -7204,12 +7194,17 @@ mod tests {
             .unwrap_or_else(|e| e.into_inner())
             .clone();
         let settled = SETTLED.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let unidentified = UNIDENTIFIED_DAEMON
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         let sessions = SESSIONS.lock().unwrap_or_else(|e| e.into_inner()).clone();
 
         for (name, set) in [
             ("CANCELLED", &cancelled),
             ("UNREACHABLE", &unreachable),
             ("SETTLED", &settled),
+            ("UNIDENTIFIED_DAEMON", &unidentified),
         ] {
             assert!(
                 set.contains("normalise-me"),
@@ -7227,16 +7222,30 @@ mod tests {
             sessions.iter().any(|s| s == "normalise-me"),
             "SESSIONS must hold the trimmed id"
         );
+        assert_eq!(unreachable_session_count(), 1);
+        assert_eq!(unidentified_daemon_count(), 1);
 
         forget_session("normalise-me");
-        CANCELLED
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove("normalise-me");
-        UNREACHABLE
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove("normalise-me");
+        assert!(
+            !session_settled("normalise-me"),
+            "and `forget_session` clears SETTLED"
+        );
+        assert!(
+            !daemon_unidentified("normalise-me"),
+            "and UNIDENTIFIED_DAEMON"
+        );
+        assert_eq!(unreachable_session_count(), 0);
+        assert_eq!(unidentified_daemon_count(), 0);
+        assert!(!engine_cancelled("normalise-me"), "and CANCELLED");
+        assert!(!engine_unreachable("normalise-me"), "and UNREACHABLE");
+        assert!(
+            !SESSIONS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .any(|s| s == "normalise-me"),
+            "and SESSIONS"
+        );
     }
 
     /// The async exit path's own snapshot excludes settled sessions.
