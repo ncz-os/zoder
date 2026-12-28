@@ -663,17 +663,18 @@ fn engine_unreachable(id: &str) -> bool {
 /// The observer fires once per `session/new`, so seeing an id again means a
 /// NEW turn is starting on a resumed session. Any `SETTLED` or `CANCELLED`
 /// mark it carries described the turn before this one, so both are cleared
-/// here under one lock: otherwise a concurrent settle/cancel could land
-/// between the two clears and leave the session marked ended when a new
+/// here while both locks are held: otherwise a concurrent settle/cancel could
+/// land between the two clears and leave the session marked ended when a new
 /// turn is running (ZD-16).
 ///
 /// ## Lock ordering contract
 ///
-/// When a function holds more than one of `SESSIONS`, `CANCELLED`,
-/// `SETTLED`, `UNREACHABLE`, or `UNIDENTIFIED_DAEMON`, acquire them in
-/// this order: `CANCELLED`, `UNREACHABLE`, `SETTLED`, `SESSIONS`.
-/// `note_session` holds `CANCELLED`, then `SETTLED`, then `SESSIONS`.
-/// `pending_sessions` holds `CANCELLED`, `UNREACHABLE`, `SETTLED`,
+/// When a function holds more than one session set, acquire them in this
+/// order: `CLOSED`, `CANCELLED`, `UNREACHABLE`, `SETTLED`, `SESSIONS`.
+/// (`UNIDENTIFIED_DAEMON` is only ever held alone.) `note_session` holds
+/// `CANCELLED`, then `SETTLED`, then `SESSIONS`. The cancel pass and
+/// `pending_sessions` hold `CANCELLED`, `UNREACHABLE`, `SETTLED`,
+/// `SESSIONS`; the close snapshot holds `CLOSED`, `UNREACHABLE`,
 /// `SESSIONS`. Single-set helpers (`note_session_settled`,
 /// `mark_unreachable`, etc.) hold exactly one.
 pub(crate) fn note_session(session_id: &str) {
@@ -5181,66 +5182,142 @@ mod tests {
         drop(server);
     }
 
-    /// A session id observed again by `note_session` (resumed turn) must
-    /// clear SETTLED and CANCELLED atomically with respect to concurrent
-    /// observers and teardown marks, otherwise a concurrent settle/cancel
-    /// can land between the two clears and leave a live session marked ended.
-    /// The test seeds the session as settled and cancelled, then runs
-    /// `note_session` concurrently with a marker thread setting both marks
-    /// repeatedly. After both threads join, the final state must be
-    /// consistent: either pending (both cleared) or consistently marked
-    /// (both set). A stale mark from only one set would leave the two
-    /// sets disagreeing.
+    /// The cancel pass and the teardown snapshot read the mark sets while the
+    /// observer and the cancel notifiers keep writing them. Hammer all three
+    /// sides at once: a lock-order violation would deadlock here and hang the
+    /// suite instead of passing quietly.
+    ///
+    /// The assertions are deterministic, not probabilistic. The seeded live
+    /// sessions are never marked by any thread, so every teardown snapshot
+    /// taken during the race must still list them as pending, and
+    /// `teardown_is_quiet` must never call such a snapshot quiet: a live
+    /// session with no mark is work the teardown has not proven stopped.
     #[test]
-    #[allow(clippy::await_holding_lock)]
-    fn note_session_clears_marks_under_one_lock() {
+    fn live_unmarked_sessions_keep_teardown_from_going_quiet() {
         let _lock = reap_test_lock();
-        let id = "  concurrent-clear  ";
+        let seeds = ["quiet-race-0", "quiet-race-1", "quiet-race-2"];
+        for seed in seeds {
+            note_session(seed);
+        }
+        // A session the cancel phase retires while the teardown reads: it
+        // exercises the cancel/teardown interleaving without touching the
+        // seeds, so the seeds stay pending whatever the schedule is.
+        note_session("quiet-race-doomed");
+
+        // The engine keeps minting sessions while the teardown runs: fresh
+        // ids only, so this thread grows `SESSIONS` and never marks a seed.
+        let observer = std::thread::spawn(|| {
+            for round in 0..50 {
+                for slot in 0..4 {
+                    note_session(&format!("quiet-race-minted-{round}-{slot}"));
+                }
+                std::thread::yield_now();
+            }
+        });
+        // The cancel phase keeps recording outcomes for its own session:
+        // every mark set, so the teardown reads race every writer.
+        let canceller = std::thread::spawn(|| {
+            for _ in 0..200 {
+                note_session_settled("quiet-race-doomed");
+                note_session_cancelled("quiet-race-doomed");
+                mark_unreachable("quiet-race-doomed");
+                mark_unidentified_daemon("quiet-race-doomed");
+                std::thread::yield_now();
+            }
+        });
+
+        // The teardown side: snapshot and judge, the way the exit path does.
+        for _ in 0..200 {
+            let pending = pending_sessions();
+            for seed in seeds {
+                assert!(
+                    pending.iter().any(|id| id == seed),
+                    "a live unmarked session must stay pending under concurrent observers: {pending:?}"
+                );
+            }
+            assert!(
+                !teardown_is_quiet(
+                    pending.is_empty(),
+                    true,
+                    unreachable_session_count(),
+                    unidentified_daemon_count(),
+                    0
+                ),
+                "teardown must not report quiet while a live session is unmarked"
+            );
+            std::thread::yield_now();
+        }
+
+        observer.join().expect("observer");
+        canceller.join().expect("canceller");
+
+        for seed in seeds {
+            forget_session(seed);
+        }
+        forget_session("quiet-race-doomed");
+        for round in 0..50 {
+            for slot in 0..4 {
+                forget_session(&format!("quiet-race-minted-{round}-{slot}"));
+            }
+        }
+    }
+
+    /// A resumed observer callback clears the previous turn's marks even when
+    /// the cancel notifiers are writing them at the same time. The hammering
+    /// exercises the interleavings; the final `note_session` is the re-observe
+    /// itself, so afterwards the session must be pending and unmarked whatever
+    /// the schedule was.
+    #[test]
+    fn resumed_observer_drops_stale_turn_marks_under_concurrent_cancel() {
+        let _lock = reap_test_lock();
+        let id = "  resume-clear  ";
         let key = id.trim().to_string();
 
-        // Seed: turn ran, settled, cancelled, and recorded.
+        // Seed: turn ran, settled, was acknowledged cancelled, and recorded.
         note_session(&key);
         note_session_settled(&key);
-        mark_cancelled(&key);
+        note_session_cancelled(&key);
         assert!(session_settled(&key));
         assert!(engine_cancelled(&key));
 
         let observer = std::thread::spawn({
             let id = id.to_string();
             move || {
-                for _ in 0..20 {
+                for _ in 0..100 {
                     note_session(&id);
                     std::thread::yield_now();
                 }
             }
         });
-        let marker = std::thread::spawn({
+        let notifier = std::thread::spawn({
             let key = key.clone();
             move || {
-                for _ in 0..20 {
+                for _ in 0..100 {
                     note_session_settled(&key);
-                    mark_cancelled(&key);
+                    note_session_cancelled(&key);
                     std::thread::yield_now();
                 }
             }
         });
 
         observer.join().expect("observer");
-        marker.join().expect("marker");
+        notifier.join().expect("notifier");
 
-        // Final state must be consistent: either pending (both cleared)
-        // or consistently marked (both set). A stale mark from only one
-        // side would leave the sets disagreeing.
-        let settled = SETTLED.lock().unwrap_or_else(|e| e.into_inner());
-        let cancelled = CANCELLED.lock().unwrap_or_else(|e| e.into_inner());
-        let is_settled = settled.contains(&key);
-        let is_cancelled = cancelled.contains(&key);
+        // The re-observe that ends the race clears both stale marks: the new
+        // turn is running, so nothing about it is settled or cancelled yet.
+        note_session(&key);
         assert!(
-            is_settled == is_cancelled,
-            "SETTLED and CANCELLED must agree: settled={is_settled} cancelled={is_cancelled}"
+            pending_sessions().contains(&key),
+            "a resumed session must be pending after its marks are cleared"
         );
-        drop(settled);
-        drop(cancelled);
+        assert!(
+            !session_settled(&key),
+            "a resumed session must not stay settled"
+        );
+        assert!(
+            !engine_cancelled(&key),
+            "a resumed session must not stay cancelled"
+        );
 
         forget_session(&key);
     }
