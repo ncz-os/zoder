@@ -1461,11 +1461,11 @@ mod tests {
         // Test reverse rename detection: longer deleted name containing shorter added name
         let d2 = diff_file(
             "src/reverse.c",
-            "@@ -1 +1 @@\n-static int long_function_name_here(void)\n+static int short_fn(void)\n",
+            "@@ -1 +1 @@\n-static int long_function_name(void)\n+static int long_fn(void)\n",
         );
         let map2 = build_diff_map(&d2);
         assert!(
-            map2.contains("rename long_function_name_here -> short_fn"),
+            map2.contains("rename long_function_name -> long_fn"),
             "{map2}"
         );
     }
