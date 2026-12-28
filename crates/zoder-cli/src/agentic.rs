@@ -31814,6 +31814,31 @@ mod review_completeness_tests {
     use super::*;
 
     #[test]
+    fn test_review_output_completeness_serialization_roundtrip() {
+        let json = r#"{"verdict": "approve", "review_complete": false}"#;
+        let output: ReviewOutput = serde_json::from_str(json).unwrap();
+        assert!(!output.review_complete);
+
+        let json_complete = r#"{"verdict": "approve", "review_complete": true}"#;
+        let output_complete: ReviewOutput = serde_json::from_str(json_complete).unwrap();
+        assert!(output_complete.review_complete);
+
+        let serialized = serde_json::to_value(&output_complete).unwrap();
+        assert!(serialized
+            .get("review_complete")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false));
+
+        // Case: Absent key defaults to false
+        let json_absent = r#"{"verdict": "approve"}"#;
+        let output_absent: ReviewOutput = serde_json::from_str(json_absent).unwrap();
+        assert!(
+            !output_absent.review_complete,
+            "Missing key must default to false"
+        );
+    }
+
+    #[test]
     fn test_iteration_is_complete_logic() {
         let review = ReviewOutput {
             review_complete: true,
