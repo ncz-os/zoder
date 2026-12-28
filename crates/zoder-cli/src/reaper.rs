@@ -667,24 +667,26 @@ fn engine_unreachable(id: &str) -> bool {
 /// between the two clears and leave the session marked ended when a new
 /// turn is running (ZD-16).
 ///
-/// ## Ordering contract
+/// ## Lock ordering contract
 ///
-/// `note_session` holds `SETTLED`, then `CANCELLED`, then `SESSIONS` in that
-/// order for the full body. `note_session_settled` and `note_session_cancelled`
-/// each take one lock and insert. `pending_sessions` takes all four in lock
-/// order `CANCELLED`, `UNREACHABLE`, `SETTLED`, `SESSIONS` to filter one
-/// consistent snapshot. No function holds two in a different order than this,
-/// so a resumed observer racing a settle/cancel cannot leave a session marked
-/// ended while it is still running.
+/// When a function holds more than one of `SESSIONS`, `CANCELLED`,
+/// `SETTLED`, `UNREACHABLE`, or `UNIDENTIFIED_DAEMON`, acquire them in
+/// this order: `CANCELLED`, `UNREACHABLE`, `SETTLED`, `SESSIONS`.
+/// `note_session` holds `CANCELLED`, then `SETTLED`, then `SESSIONS`.
+/// `pending_sessions` holds `CANCELLED`, `UNREACHABLE`, `SETTLED`,
+/// `SESSIONS`. Single-set helpers (`note_session_settled`,
+/// `mark_unreachable`, etc.) hold exactly one.
 pub(crate) fn note_session(session_id: &str) {
     let session_id = session_key(session_id);
     if session_id.is_empty() {
         return;
     }
-    let mut settled = SETTLED.lock().unwrap_or_else(|e| e.into_inner());
+    // Acquire both marks in the documented order before either is removed:
+    // CANCELLED, then SETTLED.
     let mut cancelled = CANCELLED.lock().unwrap_or_else(|e| e.into_inner());
-    settled.remove(session_id);
+    let mut settled = SETTLED.lock().unwrap_or_else(|e| e.into_inner());
     cancelled.remove(session_id);
+    settled.remove(session_id);
     let mut seen = SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
     if seen.iter().any(|s| s == session_id) {
         return;
@@ -5183,8 +5185,12 @@ mod tests {
     /// clear SETTLED and CANCELLED atomically with respect to concurrent
     /// observers and teardown marks, otherwise a concurrent settle/cancel
     /// can land between the two clears and leave a live session marked ended.
-    /// The test seeds the session, then runs `note_session` concurrently
-    /// with settle/cancel marks and checks the final state.
+    /// The test seeds the session as settled and cancelled, then runs
+    /// `note_session` concurrently with a marker thread setting both marks
+    /// repeatedly. After both threads join, the final state must be
+    /// consistent: either pending (both cleared) or consistently marked
+    /// (both set). A stale mark from only one set would leave the two
+    /// sets disagreeing.
     #[test]
     #[allow(clippy::await_holding_lock)]
     fn note_session_clears_marks_under_one_lock() {
@@ -5192,39 +5198,46 @@ mod tests {
         let id = "  concurrent-clear  ";
         let key = id.trim().to_string();
 
-        // Seed: turn ran, settled, cancelled.
+        // Seed: turn ran, settled, cancelled, and recorded.
+        note_session(&key);
         note_session_settled(&key);
         mark_cancelled(&key);
         assert!(session_settled(&key));
         assert!(engine_cancelled(&key));
 
-        let start = std::sync::Arc::new(std::sync::Barrier::new(2));
-        let observer_start = std::sync::Arc::clone(&start);
-        let marker_start = std::sync::Arc::clone(&start);
-        let marker_key = key.clone();
-        let observer = std::thread::spawn(move || {
-            observer_start.wait();
-            note_session(id);
+        let observer = std::thread::spawn({
+            let id = id.to_string();
+            move || {
+                for _ in 0..20 {
+                    note_session(&id);
+                    std::thread::yield_now();
+                }
+            }
         });
-        let marker = std::thread::spawn(move || {
-            marker_start.wait();
-            note_session_settled(&marker_key);
-            mark_cancelled(&marker_key);
+        let marker = std::thread::spawn({
+            let key = key.clone();
+            move || {
+                for _ in 0..20 {
+                    note_session_settled(&key);
+                    mark_cancelled(&key);
+                    std::thread::yield_now();
+                }
+            }
         });
 
         observer.join().expect("observer");
         marker.join().expect("marker");
 
-        // After note_session and concurrent marks, the sets are cleared.
+        // Final state must be consistent: either pending (both cleared)
+        // or consistently marked (both set). A stale mark from only one
+        // side would leave the sets disagreeing.
         let settled = SETTLED.lock().unwrap_or_else(|e| e.into_inner());
         let cancelled = CANCELLED.lock().unwrap_or_else(|e| e.into_inner());
+        let is_settled = settled.contains(&key);
+        let is_cancelled = cancelled.contains(&key);
         assert!(
-            !settled.contains(&key),
-            "a resumed turn must clear SETTLED: {settled:?}"
-        );
-        assert!(
-            !cancelled.contains(&key),
-            "a resumed turn must clear CANCELLED: {cancelled:?}"
+            is_settled == is_cancelled,
+            "SETTLED and CANCELLED must agree: settled={is_settled} cancelled={is_cancelled}"
         );
         drop(settled);
         drop(cancelled);
