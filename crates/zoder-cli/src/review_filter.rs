@@ -1081,6 +1081,10 @@ fn is_import_line(line: &str) -> bool {
     ]
     .iter()
     .any(|p| t.starts_with(p))
+        // A JS re-export (`export { a } from './m'`, `export * from './m'`)
+        // carries the names of another module. A plain `export ...`
+        // declares locals instead, so only the `from` form counts.
+        || (t.starts_with("export ") && t.contains(" from "))
 }
 
 fn parent_dir(path: &str) -> &str {
@@ -1101,6 +1105,32 @@ fn with_source_extensions(base: String, out: &mut Vec<String>) {
     }
     for index in ["__init__.py", "mod.rs", "index.ts", "index.js"] {
         out.push(format!("{base}/{index}"));
+    }
+}
+
+/// Candidate files for a relative module: one dot stays in the importing
+/// file's own directory, each further dot climbs one level
+/// (`from ..mod import *` in `pkg/sub/run.py` reads `pkg/mod.py`). A bare
+/// dot (`from . import *`) names the file's own package, whose
+/// `__init__.py` the extension list covers.
+fn push_relative_module(dir: &str, module: &str, dots: usize, out: &mut Vec<String>) {
+    let mut base = dir.to_string();
+    for _ in 1..dots {
+        base = parent_dir(&base).to_string();
+    }
+    let module = module
+        .trim()
+        .trim_start_matches('.')
+        .trim_start_matches('/')
+        .replace("::", "/")
+        .replace('.', "/");
+    let base = if module.is_empty() {
+        base
+    } else {
+        join(&base, &module)
+    };
+    if !base.is_empty() {
+        with_source_extensions(base, out);
     }
 }
 
@@ -1130,8 +1160,12 @@ fn import_paths(path: &str, line: &str) -> Vec<String> {
     };
     if let Some(rest) = t.strip_prefix("from ") {
         let module = rest.split(" import ").next().unwrap_or(rest);
-        let relative = module.starts_with('.');
-        push_module(module.trim_start_matches('.'), relative);
+        let dots = module.chars().take_while(|c| *c == '.').count();
+        if dots > 0 {
+            push_relative_module(dir, module, dots, &mut out);
+        } else {
+            push_module(module, false);
+        }
     } else if let Some(rest) = t.strip_prefix("import ") {
         let module = rest.split(" as ").next().unwrap_or(rest).trim();
         let (module, _) = module.split_once(" from ").unwrap_or((module, ""));
@@ -1140,6 +1174,21 @@ fn import_paths(path: &str, line: &str) -> Vec<String> {
             module.trim_start_matches('.').trim_matches(['{', '}']),
             relative,
         );
+    } else if let Some(rest) = t.strip_prefix("export ") {
+        // `export ... from '<path>'` re-exports a sibling module. Only a
+        // star re-export searches the target: a named list carries exactly
+        // the names it spells, and the line itself is their evidence.
+        if rest.contains('*') {
+            if let Some((_, target)) = rest.split_once(" from ") {
+                let target = target.trim().trim_matches(['\'', '"', ';']).trim();
+                let dots = target.chars().take_while(|c| *c == '.').count();
+                if dots > 0 {
+                    push_relative_module(dir, target, dots, &mut out);
+                } else if !target.is_empty() {
+                    push_module(target, false);
+                }
+            }
+        }
     } else if let Some(rest) = t
         .strip_prefix("pub use ")
         .or_else(|| t.strip_prefix("use "))
@@ -1191,6 +1240,9 @@ fn import_mentions(line: &str, symbol: &str) -> bool {
     imported_names(line).iter().any(|name| name == symbol)
         || line.contains('*')
         || line.contains('{')
+        // `#include` pastes the whole header into the file, so every name
+        // the header defines is in scope and worth looking up there.
+        || line.trim_start().starts_with("#include")
 }
 
 /// Look for `symbol` in the file itself, then in modules the file imports.
@@ -3526,5 +3578,192 @@ pub(crate) mod tests {
     fn a_go_import_line_is_recognized() {
         let got = crate::review_context::imported_names("import \"fmt\"");
         assert_eq!(got, vec!["\"fmt\""]);
+    }
+
+    /// A JS default import binds its name; the quoted module path after
+    /// `from` is not part of the binding.
+    #[test]
+    fn a_default_import_disproves_the_claim() {
+        let source = "import toolkit from './toolkit';\n\nexport function run() { return toolkit.build(); }\n";
+        let read = read_from(vec![("src/run.js", source)]);
+        let record = false_undefined_record(
+            "Undefined variable toolkit",
+            "`toolkit` is used but not defined or imported in this chunk.",
+            "src/run.js",
+            &read,
+        )
+        .expect("the default import binds toolkit");
+        assert_eq!(record["symbol"], "toolkit");
+        assert!(record["evidence"]
+            .as_str()
+            .unwrap()
+            .contains("import toolkit from"));
+    }
+
+    /// A JS namespace import binds its namespace.
+    #[test]
+    fn a_namespace_import_disproves_the_claim() {
+        let source = "import * as toolkit from './toolkit';\n\nexport function run() { return toolkit.build(); }\n";
+        let read = read_from(vec![("src/run.js", source)]);
+        let record = false_undefined_record(
+            "Undefined variable toolkit",
+            "`toolkit` is used but not defined or imported in this chunk.",
+            "src/run.js",
+            &read,
+        )
+        .expect("the namespace import binds toolkit");
+        assert_eq!(record["symbol"], "toolkit");
+        assert!(record["evidence"]
+            .as_str()
+            .unwrap()
+            .contains("import * as toolkit"));
+    }
+
+    /// A JS named re-export carries the names it spells.
+    #[test]
+    fn a_named_reexport_disproves_the_claim() {
+        let source = "export { build_report } from './helpers';\n";
+        let read = read_from(vec![("src/barrel.js", source)]);
+        let record = false_undefined_record(
+            "Undefined function build_report",
+            "build_report is not defined or imported in this file.",
+            "src/barrel.js",
+            &read,
+        )
+        .expect("the re-export line carries build_report");
+        assert_eq!(record["symbol"], "build_report");
+        assert!(record["evidence"]
+            .as_str()
+            .unwrap()
+            .contains("export { build_report }"));
+    }
+
+    /// A star re-export searches the target module for the name.
+    #[test]
+    fn a_star_reexport_chain_resolves_the_target_module() {
+        let barrel = "export * from './inner';\n";
+        let inner = "export function build_inner() { return 1; }\n";
+        let read = read_from(vec![("src/barrel.ts", barrel), ("src/inner.ts", inner)]);
+        let record = false_undefined_record(
+            "Undefined function build_inner",
+            "`build_inner` is not defined or imported in this file.",
+            "src/barrel.ts",
+            &read,
+        )
+        .expect("the re-exported module defines it");
+        assert!(
+            record["evidence"]
+                .as_str()
+                .unwrap()
+                .starts_with("src/inner.ts:1:"),
+            "{record}"
+        );
+        assert!(record["reason"]
+            .as_str()
+            .unwrap()
+            .contains("module the file imports"));
+    }
+
+    /// A Rust `pub use` in an imported module carries the name through a
+    /// wildcard import.
+    #[test]
+    fn a_pub_use_chain_through_an_imported_module_disproves_the_claim() {
+        let main = "use crate::middle::*;\n\nfn run() -> usize { THING }\n";
+        let middle = "pub use inner::THING;\n";
+        let read = read_from(vec![("src/main.rs", main), ("src/middle.rs", middle)]);
+        let record = false_undefined_record(
+            "undefined constant",
+            "`THING` is not imported into this chunk.",
+            "src/main.rs",
+            &read,
+        )
+        .expect("the imported module re-exports it");
+        assert_eq!(record["symbol"], "THING");
+        assert!(
+            record["evidence"]
+                .as_str()
+                .unwrap()
+                .contains("pub use inner::THING"),
+            "{record}"
+        );
+    }
+
+    /// A parent-relative star import resolves against the parent package,
+    /// not the importing file's own directory.
+    #[test]
+    fn a_parent_relative_star_import_resolves_to_the_parent_package() {
+        let run = "from ..mod import *\n\n\ndef run():\n    return SHARED\n";
+        let parent = "SHARED = 1\n";
+        let read = read_from(vec![("pkg/sub/run.py", run), ("pkg/mod.py", parent)]);
+        let record = false_undefined_record(
+            "SHARED is undefined",
+            "The chunk does not define `SHARED`.",
+            "pkg/sub/run.py",
+            &read,
+        )
+        .expect("the parent package defines it");
+        assert!(
+            record["evidence"]
+                .as_str()
+                .unwrap()
+                .starts_with("pkg/mod.py:1:"),
+            "{record}"
+        );
+    }
+
+    /// `#include` pastes the whole header into the file, so a name the
+    /// header defines is in scope.
+    #[test]
+    fn an_included_header_is_searched_for_the_symbol() {
+        let main = "#include \"limits.h\"\n\nint main(void) { return MAX_RETRIES; }\n";
+        let header = "#define MAX_RETRIES 3\n";
+        let read = read_from(vec![("src/main.c", main), ("src/limits.h", header)]);
+        let record = false_undefined_record(
+            "Undefined constant MAX_RETRIES",
+            "`MAX_RETRIES` is not defined or imported in this file.",
+            "src/main.c",
+            &read,
+        )
+        .expect("the included header defines it");
+        assert!(
+            record["evidence"]
+                .as_str()
+                .unwrap()
+                .starts_with("src/limits.h:1:"),
+            "{record}"
+        );
+    }
+
+    /// A named import carries only the names it spells: a sibling name from
+    /// the same module that is not imported stays reported.
+    #[test]
+    fn a_named_import_does_not_disprove_an_unimported_sibling_name() {
+        let run =
+            "import { alpha } from './x';\n\nexport function go() { return alpha() + beta(); }\n";
+        let x = "export function alpha() { return 1; }\nexport function beta() { return 2; }\n";
+        let read = read_from(vec![("src/run.js", run), ("src/x.js", x)]);
+        assert!(false_undefined_record(
+            "Undefined function beta",
+            "beta is called but not defined or imported in this chunk.",
+            "src/run.js",
+            &read,
+        )
+        .is_none());
+    }
+
+    /// A named re-export carries only the names it spells: only a star
+    /// re-export searches the target module.
+    #[test]
+    fn a_named_reexport_does_not_disprove_an_unexported_sibling_name() {
+        let barrel = "export { alpha } from './x';\n";
+        let x = "export function alpha() { return 1; }\nexport function beta() { return 2; }\n";
+        let read = read_from(vec![("src/barrel.js", barrel), ("src/x.js", x)]);
+        assert!(false_undefined_record(
+            "Undefined function beta",
+            "beta is not defined or imported in this file.",
+            "src/barrel.js",
+            &read,
+        )
+        .is_none());
     }
 }
