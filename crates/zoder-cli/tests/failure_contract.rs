@@ -80,6 +80,7 @@ fn seed_repo(dir: &Path) -> PathBuf {
     seed_repo_with(dir, false)
 }
 
+#[allow(dead_code)]
 fn seed_repo_with_generated_file(dir: &Path) -> PathBuf {
     seed_repo_with(dir, true)
 }

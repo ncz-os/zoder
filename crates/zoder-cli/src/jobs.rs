@@ -547,14 +547,15 @@ fn build_rows(jobs: &[JobMeta], now: DateTime<Utc>) -> Vec<JobListRow> {
     jobs.iter()
         .map(|m| {
             let age = now.signed_duration_since(m.started);
+            let status = JobStatus::from_str(&m.status);
             JobListRow {
                 id: m.id.clone(),
-                status: JobStatus::from_str(&m.status).as_ref_name().to_string(),
+                status: status.as_ref_name().to_string(),
                 started: m.started.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
                 age: human_age(age),
                 cwd: m.cwd.clone(),
                 pid: m.pid,
-                running: JobStatus::from_str(&m.status) == JobStatus::Running,
+                running: status == JobStatus::Running,
             }
         })
         .collect()
@@ -1343,7 +1344,7 @@ mod tests {
         let dir = parent.join(id);
         fs::create_dir_all(&dir).unwrap();
         let started = Utc::now() - age;
-        let finished = (raw_status.trim().to_lowercase() != "running").then(Utc::now);
+        let finished = (JobStatus::from_str(raw_status) != JobStatus::Running).then(Utc::now);
         let meta = JobMeta {
             id: id.to_string(),
             kind: "test".to_string(),
