@@ -10218,16 +10218,16 @@ fn is_line_spec(tail: &str) -> bool {
 /// when there is reviewer evidence and every reviewer verdict is complete.
 /// Empty evidence (review errored or never ran) is absent data, and absent
 /// data stays incomplete.
-    fn iteration_review_complete(
-        reviewer_verdicts: &[serde_json::Value],
-        review: &ReviewOutput,
-    ) -> bool {
-        !reviewer_verdicts.is_empty()
-            && review.review_complete
-            && reviewer_verdicts
-                .iter()
-                .all(|v| v.get("complete").and_then(serde_json::Value::as_bool) == Some(true))
-    }
+pub(crate) fn iteration_review_complete(
+    reviewer_verdicts: &[serde_json::Value],
+    review: &ReviewOutput,
+) -> bool {
+    !reviewer_verdicts.is_empty()
+        && review.review_complete
+        && reviewer_verdicts
+            .iter()
+            .all(|v| v.get("complete").and_then(serde_json::Value::as_bool) == Some(true))
+}
 
 /// Do not expose an approving verdict when the recorded review is incomplete.
 fn enforce_loop_review_complete(
@@ -20000,7 +20000,10 @@ mod loop_resolution_tests {
             verdict: "approve".into(),
             ..Default::default()
         };
-        assert!(enforce_loop_review_complete(&mut complete, &[json!({"complete": true})]));
+        assert!(enforce_loop_review_complete(
+            &mut complete,
+            &[json!({"complete": true})]
+        ));
         assert_eq!(complete.verdict, "approve");
     }
 
@@ -26927,14 +26930,23 @@ data: [DONE]\n\n";
         };
         assert!(!iteration_review_complete(&[], &review));
         assert!(iteration_review_complete(
-            &[json!({"model": "a", "complete": true}), json!({"model": "b", "complete": true})],
+            &[
+                json!({"model": "a", "complete": true}),
+                json!({"model": "b", "complete": true})
+            ],
             &review
         ));
         assert!(!iteration_review_complete(
-            &[json!({"model": "a", "complete": true}), json!({"model": "b", "complete": false})],
+            &[
+                json!({"model": "a", "complete": true}),
+                json!({"model": "b", "complete": false})
+            ],
             &review
         ));
-        assert!(!iteration_review_complete(&[json!({"model": "a"})], &review));
+        assert!(!iteration_review_complete(
+            &[json!({"model": "a"})],
+            &review
+        ));
     }
 
     #[test]
