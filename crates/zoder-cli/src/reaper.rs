@@ -5229,6 +5229,8 @@ mod tests {
         // The teardown side: snapshot and judge, the way the exit path does.
         for _ in 0..200 {
             let pending = pending_sessions();
+            let unreachable = unreachable_session_count();
+            let unidentified = unidentified_daemon_count();
             for seed in seeds {
                 assert!(
                     pending.iter().any(|id| id == seed),
@@ -5236,13 +5238,7 @@ mod tests {
                 );
             }
             assert!(
-                !teardown_is_quiet(
-                    pending.is_empty(),
-                    true,
-                    unreachable_session_count(),
-                    unidentified_daemon_count(),
-                    0
-                ),
+                !teardown_is_quiet(pending.is_empty(), true, unreachable, unidentified, 0),
                 "teardown must not report quiet while a live session is unmarked"
             );
             std::thread::yield_now();
