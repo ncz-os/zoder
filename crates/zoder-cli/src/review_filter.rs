@@ -3481,4 +3481,50 @@ pub(crate) mod tests {
             .iter()
             .any(|s| s == "json_module"));
     }
+
+    /// A Rust `pub use` re-export in the file disproves an undefined-symbol claim.
+    #[test]
+    fn a_pub_use_reexport_disproves_the_claim() {
+        let source = "pub use crate::limits::MAX_RETRIES;\n\nfn run() -> usize { MAX_RETRIES }\n";
+        let read = read_from(vec![("src/run.rs", source)]);
+        let record = false_undefined_record(
+            "undefined constant MAX_RETRIES",
+            "`MAX_RETRIES` is not imported or defined in this file.",
+            "src/run.rs",
+            &read,
+        )
+        .expect("the pub use line re-exports it");
+        assert_eq!(record["symbol"], "MAX_RETRIES");
+        assert!(record["evidence"]
+            .as_str()
+            .unwrap()
+            .contains("pub use crate::limits"));
+    }
+
+    /// A TypeScript `import { ... } from` cross-chunk binding disproves the claim.
+    #[test]
+    fn a_typescript_import_disproves_the_claim() {
+        let source = "import { build_report } from './helpers';\n\nexport function run() { return build_report(); }\n";
+        let read = read_from(vec![("src/run.ts", source)]);
+        let record = false_undefined_record(
+            "Undefined function build_report",
+            "build_report is called but not defined or imported in this chunk.",
+            "src/run.ts",
+            &read,
+        )
+        .expect("the import binds build_report");
+        assert_eq!(record["symbol"], "build_report");
+        assert!(record["evidence"]
+            .as_str()
+            .unwrap()
+            .contains("import { build_report }"));
+    }
+
+    /// A Go `import "fmt"` line is recognized; `imported_names` returns the
+    /// quoted path as a single token rather than the bare package name.
+    #[test]
+    fn a_go_import_line_is_recognized() {
+        let got = crate::review_context::imported_names("import \"fmt\"");
+        assert_eq!(got, vec!["\"fmt\""]);
+    }
 }
