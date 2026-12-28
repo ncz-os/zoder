@@ -650,6 +650,13 @@ async fn a_missing_response_model_does_not_approve() {
     );
     let doc = single_json_document(&output);
     assert_ne!(doc["verdict"], "approve", "{doc}");
+    assert!(
+        doc["reviewers"][0]["summary"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("provenance missing"),
+        "{doc}"
+    );
 }
 
 /// A successful review must NOT carry a `failure` field: the field is
