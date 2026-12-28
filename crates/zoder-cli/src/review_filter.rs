@@ -15,7 +15,10 @@
 
 use serde_json::{json, Value};
 
-use crate::review_context::{bindings_in, const_name, imported_names, is_def_line, params_of};
+use crate::review_context::{
+    bindings_in, const_name, go_import_bindings, imported_names, is_def_line,
+    is_go_import_block_start, params_of,
+};
 
 /// Phrases that make a finding a claim about a missing definition/import.
 const CLAIM_PHRASES: &[&str] = &[
@@ -1033,8 +1036,35 @@ fn line_evidence(
     // assignments are only evidence when the finding supplies a line and the
     // assignment is in that line's enclosing definition; a same-named local
     // in another function must not disprove an undefined-name claim.
+    let is_go = path.ends_with(".go");
+    let mut in_go_import = false;
     for (idx, line) in lines.iter().enumerate() {
+        if in_go_import {
+            let t = line.trim();
+            if t.starts_with(')') {
+                in_go_import = false;
+                continue;
+            }
+            if go_import_bindings(line).is_some_and(|names| names.iter().any(|name| name == symbol))
+            {
+                return Some(format!("{path}:{}: {}", idx + 1, line.trim()));
+            }
+            continue;
+        }
+        if is_go && is_go_import_block_start(line) {
+            in_go_import = true;
+            continue;
+        }
         if is_import_line(line) && imported_names(line).iter().any(|name| name == symbol) {
+            // A Go-shaped single import outside a Go file is a JS side-effect
+            // import, which binds nothing.
+            if !is_go {
+                if let Some(rest) = line.trim_start().strip_prefix("import ") {
+                    if go_import_bindings(rest).is_some() {
+                        continue;
+                    }
+                }
+            }
             return Some(format!("{path}:{}: {}", idx + 1, line.trim()));
         }
         if line.trim_start() == *line && !line.trim().is_empty() {
@@ -1077,7 +1107,14 @@ fn line_evidence(
 fn is_import_line(line: &str) -> bool {
     let t = line.trim_start();
     [
-        "use ", "pub use ", "import ", "from ", "#include", "require ", "using ",
+        "use ",
+        "pub use ",
+        "import ",
+        "import(",
+        "from ",
+        "#include",
+        "require ",
+        "using ",
     ]
     .iter()
     .any(|p| t.starts_with(p))
@@ -1167,13 +1204,17 @@ fn import_paths(path: &str, line: &str) -> Vec<String> {
             push_module(module, false);
         }
     } else if let Some(rest) = t.strip_prefix("import ") {
-        let module = rest.split(" as ").next().unwrap_or(rest).trim();
-        let (module, _) = module.split_once(" from ").unwrap_or((module, ""));
-        let relative = module.starts_with('.');
-        push_module(
-            module.trim_start_matches('.').trim_matches(['{', '}']),
-            relative,
-        );
+        // A Go import names a package, not a sibling file: the line itself is
+        // the evidence and there are no candidates to search.
+        if go_import_bindings(rest).is_none() {
+            let module = rest.split(" as ").next().unwrap_or(rest).trim();
+            let (module, _) = module.split_once(" from ").unwrap_or((module, ""));
+            let relative = module.starts_with('.');
+            push_module(
+                module.trim_start_matches('.').trim_matches(['{', '}']),
+                relative,
+            );
+        }
     } else if let Some(rest) = t.strip_prefix("export ") {
         // `export ... from '<path>'` re-exports a sibling module. Only a
         // star re-export searches the target: a named list carries exactly
@@ -3572,12 +3613,11 @@ pub(crate) mod tests {
             .contains("import { build_report }"));
     }
 
-    /// A Go `import "fmt"` line is recognized; `imported_names` returns the
-    /// quoted path as a single token rather than the bare package name.
+    /// A Go `import "fmt"` line binds the bare package name.
     #[test]
     fn a_go_import_line_is_recognized() {
         let got = crate::review_context::imported_names("import \"fmt\"");
-        assert_eq!(got, vec!["\"fmt\""]);
+        assert_eq!(got, vec!["fmt"]);
     }
 
     /// A JS default import binds its name; the quoted module path after
@@ -3762,6 +3802,101 @@ pub(crate) mod tests {
             "Undefined function beta",
             "beta is not defined or imported in this file.",
             "src/barrel.js",
+            &read,
+        )
+        .is_none());
+    }
+
+    /// A Go single-line import binds its package; a claim about `fmt` is
+    /// disproved by the import at the head of the file.
+    #[test]
+    fn a_go_single_line_import_disproves_the_claim() {
+        let source = "package main\n\nimport \"fmt\"\n\nfunc run() { fmt.Println(\"hi\") }\n";
+        let read = read_from(vec![("cmd/run.go", source)]);
+        let record = false_undefined_record(
+            "Undefined package fmt",
+            "`fmt` is used but not defined or imported in this chunk.",
+            "cmd/run.go",
+            &read,
+        )
+        .expect("the import binds fmt");
+        assert_eq!(record["symbol"], "fmt");
+        assert!(
+            record["evidence"]
+                .as_str()
+                .unwrap()
+                .contains("import \"fmt\""),
+            "{record}"
+        );
+    }
+
+    /// A Go grouped import binds every package it lists.
+    #[test]
+    fn a_go_grouped_import_disproves_the_claim() {
+        let source =
+            "package main\n\nimport (\n\t\"fmt\"\n\t\"os\"\n)\n\nfunc run() { fmt.Println(os.Args) }\n";
+        let read = read_from(vec![("cmd/run.go", source)]);
+        let record = false_undefined_record(
+            "Undefined package os",
+            "`os` is used but not defined or imported in this chunk.",
+            "cmd/run.go",
+            &read,
+        )
+        .expect("the grouped import binds os");
+        assert_eq!(record["symbol"], "os");
+        assert!(
+            record["evidence"].as_str().unwrap().contains("\"os\""),
+            "{record}"
+        );
+    }
+
+    /// A Go aliased import binds its alias.
+    #[test]
+    fn a_go_aliased_import_disproves_the_claim() {
+        let source =
+            "package main\n\nimport myfmt \"fmt\"\n\nfunc run() { myfmt.Println(\"hi\") }\n";
+        let read = read_from(vec![("cmd/run.go", source)]);
+        let record = false_undefined_record(
+            "Undefined package myfmt",
+            "`myfmt` is used but not defined or imported in this chunk.",
+            "cmd/run.go",
+            &read,
+        )
+        .expect("the import binds myfmt");
+        assert_eq!(record["symbol"], "myfmt");
+        assert!(
+            record["evidence"]
+                .as_str()
+                .unwrap()
+                .contains("import myfmt"),
+            "{record}"
+        );
+    }
+
+    /// A Go import binds only what it spells: an unimported package stays
+    /// reported.
+    #[test]
+    fn a_go_import_does_not_disprove_an_unimported_sibling_name() {
+        let source = "package main\n\nimport \"fmt\"\n\nfunc run() { fmt.Println(os.Args) }\n";
+        let read = read_from(vec![("cmd/run.go", source)]);
+        assert!(false_undefined_record(
+            "Undefined package os",
+            "`os` is used but not defined or imported in this chunk.",
+            "cmd/run.go",
+            &read,
+        )
+        .is_none());
+    }
+
+    /// A JS side-effect import binds nothing: the quoted path is not evidence.
+    #[test]
+    fn a_js_side_effect_import_does_not_disprove_the_claim() {
+        let source = "import \"./helpers\";\n\nexport function run() { return helpers.build(); }\n";
+        let read = read_from(vec![("src/run.js", source)]);
+        assert!(false_undefined_record(
+            "Undefined variable helpers",
+            "`helpers` is used but not defined or imported in this chunk.",
+            "src/run.js",
             &read,
         )
         .is_none());
