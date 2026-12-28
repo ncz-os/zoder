@@ -942,7 +942,10 @@ fn run_config_editor(edit: bool, cfg_path: &std::path::Path) -> anyhow::Result<O
         .status()
         .with_context(|| format!("launching editor {editor}"))?;
     if !status.success() {
-        return Err(anyhow::anyhow!("editor exited with {}", status.code().unwrap_or(-1)));
+        return Err(anyhow::anyhow!(
+            "editor exited with {}",
+            status.code().unwrap_or(-1)
+        ));
     }
     Ok(Some(status.code().unwrap_or(0)))
 }
