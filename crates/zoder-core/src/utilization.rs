@@ -726,11 +726,31 @@ impl RouteKnobSettings {
         self.provider.is_empty() && self.account.is_empty()
     }
 
+    fn normalized_account_key(
+        &self,
+        provider: Provider,
+        account_id: &str,
+        plan: &str,
+    ) -> Option<String> {
+        if account_id.trim().is_empty() || plan.trim().is_empty() {
+            return None;
+        }
+        Some(format!(
+            "{}:{}:{}",
+            provider_config_key(provider),
+            account_id.trim(),
+            plan.trim()
+        ))
+    }
+
     /// Resolve the provider defaults for `provider`.
     pub fn provider_defaults(&self, provider: Provider) -> ProviderKnobDefaults {
+        // Trim the key as well so a hand-edited `provider.openai_codex  `
+        // entry resolves like the canonical key.
         self.provider
-            .get(provider_config_key(provider))
-            .cloned()
+            .iter()
+            .find(|(key, _)| key.trim() == provider_config_key(provider))
+            .map(|(_, value)| value.clone())
             .unwrap_or_default()
     }
 
@@ -742,7 +762,7 @@ impl RouteKnobSettings {
         account_id: &str,
         plan: &str,
     ) -> Option<RouteKnobOverride> {
-        let key = format!("{}:{}:{}", provider_config_key(provider), account_id, plan);
+        let key = self.normalized_account_key(provider, account_id, plan)?;
         self.account.get(&key).cloned()
     }
 
@@ -1647,7 +1667,9 @@ pub fn build_account_view(
                 // window_minutes (e.g. legacy Anthropic no-suffix shape)
                 // are matched by name-ish: primary -> first declared
                 // window, secondary -> second declared window, by
-                // position.
+                // position. This lookup remains tolerant of existing
+                // aliases; the regression test below pins that a
+                // primary-only sighting never fills the weekly view.
                 (Some(p), _) if cw.name == "primary" || cw.name == "5h" => {
                     Some((p.used_percent, r.last_updated))
                 }
@@ -5347,10 +5369,9 @@ mod tests {
         assert_eq!(s.account.len(), 1);
         assert!(RouteKnobSettings::default().is_empty());
         assert!(!s.is_empty());
-        assert!(parse_route_knob_key("  :acct:plan").is_some());
         assert_eq!(
-            parse_route_knob_key("openai_codex:acct:plan").map(|(p, ..)| p),
-            Some(Provider::OpenaiCodex)
+            parse_route_knob_key("  :acct:plan").map(|(p, ..)| p),
+            Some(Provider::Other)
         );
         assert_eq!(
             parse_route_knob_key("anthropic:acct:plan").map(|(p, ..)| p),
@@ -5492,8 +5513,8 @@ mod tests {
     #[test]
     fn provider_default_threshold_changes_decide_account_relaxation() {
         // Wire the configured threshold into `decide_account`: a 5h window
-        // at 95% used resetting in 9% of its cycle relaxes under the
-        // Anthropic default (10%) but not under an Openai override (0%).
+        // at 95% used resetting in 9% of its cycle does not relax under
+        // the built-in OpenAI default (0%), but does under a 10% override.
         let now = Utc.with_ymd_and_hms(2026, 7, 4, 12, 0, 0).unwrap();
         let reset_at = now + chrono::Duration::seconds(1500);
         let hot = WindowView {
@@ -5511,9 +5532,9 @@ mod tests {
             has_credits: None,
             windows: vec![hot],
         };
-        let relaxed =
+        let disabled =
             RouteKnobs::for_triple(Provider::Openai, "a", "p", &RouteKnobSettings::default());
-        let ad = decide_account(&acct, &relaxed, now, None);
+        let ad = decide_account(&acct, &disabled, now, None);
         assert_eq!(ad.decision, RouteDecision::FallBackToFree);
         let settings = RouteKnobSettings {
             provider: std::collections::BTreeMap::from([(
@@ -5567,6 +5588,111 @@ mod tests {
         }))
         .unwrap_err();
         assert!(err.to_string().contains("plan"), "{err}");
+    }
+
+    #[test]
+    fn build_account_view_keeps_generic_window_names_disjoint() {
+        let mut store = UtilizationStore::default();
+        let now = Utc.with_ymd_and_hms(2026, 7, 4, 12, 0, 0).unwrap();
+        let snap = RateLimitSnapshot {
+            provider: Provider::Anthropic,
+            account_id: "acct".into(),
+            plan: "plan".into(),
+            primary: Some(WindowSnapshot {
+                used_percent: Some(20.0),
+                window_minutes: None,
+                reset_at_epoch: Some(now.timestamp() + 60),
+                label: Some("primary".into()),
+            }),
+            secondary: None,
+            has_credits: None,
+            observed_at: Some(now),
+        };
+        store.upsert(&snap, now);
+
+        let windows = vec![
+            crate::config::QuotaWindow {
+                name: "5h".into(),
+                hours: 5,
+                unit: crate::config::QuotaUnit::Tokens,
+                cap: None,
+                models: None,
+                observability: crate::config::Observability::Header,
+                reset: crate::config::ResetKind::default(),
+            },
+            crate::config::QuotaWindow {
+                name: "weekly".into(),
+                hours: 168,
+                unit: crate::config::QuotaUnit::Tokens,
+                cap: None,
+                models: None,
+                observability: crate::config::Observability::Header,
+                reset: crate::config::ResetKind::default(),
+            },
+        ];
+        let view = build_account_view(Provider::Anthropic, "acct", "plan", &windows, &store, now);
+
+        assert_eq!(view.windows[0].used_percent, Some(20.0));
+        assert_eq!(
+            view.windows[0].reset_at,
+            Some(now + chrono::Duration::seconds(60))
+        );
+        assert_eq!(view.windows[1].used_percent, None);
+        assert_eq!(view.windows[1].reset_at, None);
+    }
+
+    #[test]
+    fn route_knob_lookup_ignores_padding_and_rejects_empty_identity() {
+        let settings = RouteKnobSettings {
+            provider: std::collections::BTreeMap::from([(
+                " openai_codex ".to_string(),
+                ProviderKnobDefaults {
+                    cap_guard: Some(90.0),
+                    ..ProviderKnobDefaults::default()
+                },
+            )]),
+            account: std::collections::BTreeMap::from([(
+                "openai_codex:acct-1:pro".to_string(),
+                RouteKnobOverride {
+                    provider: "openai_codex".into(),
+                    account_id: "acct-1".into(),
+                    plan: "pro".into(),
+                    use_target: Some(65.0),
+                    ..route_knob_value_defaults()
+                },
+            )]),
+        };
+
+        assert!(matches!(
+            settings.provider_defaults(Provider::OpenaiCodex),
+            ProviderKnobDefaults {
+                cap_guard: Some(90.0),
+                ..
+            }
+        ));
+        let knobs = RouteKnobs::for_triple(Provider::OpenaiCodex, "acct-1", "pro", &settings);
+        assert!((knobs.cap_guard - 90.0).abs() < 1e-9);
+        assert!((knobs.use_target - 65.0).abs() < 1e-9);
+
+        let empty_provider = RouteKnobSettings {
+            provider: std::collections::BTreeMap::new(),
+            account: std::collections::BTreeMap::from([(
+                "  :  :  ".to_string(),
+                RouteKnobOverride {
+                    provider: "other".into(),
+                    account_id: String::new(),
+                    plan: String::new(),
+                    cap_guard: Some(99.0),
+                    ..route_knob_value_defaults()
+                },
+            )]),
+        };
+        assert!(empty_provider
+            .account_override(Provider::Other, "  ", "  ")
+            .is_none());
+        assert!(empty_provider
+            .override_for_triple(Provider::Other, "  ", "  ")
+            .is_none());
     }
 
     #[test]
