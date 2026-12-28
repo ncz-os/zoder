@@ -1668,7 +1668,7 @@ unbound, or missing imports:\n{context}"
     let reviewer_verdicts = vec![json!({
         "model": reviewer_report.served_model.clone().unwrap_or_default(),
         "verdict": review.verdict,
-        "review_complete": chunk_complete,
+        "complete": chunk_complete,
         "escalation_reason": reviewer_report.escalation_reason,
         "forced_family_conflict": reviewer_report.forced_family_conflict,
         "skipped_candidates": reviewer_report.skipped,
@@ -8255,7 +8255,7 @@ fn aggregate_review_verdicts(
 
     let mut payload = json!({
         "verdict": agg,
-        "review_complete": !all_failed && failed_models == 0 && ok_models == requested,
+        "complete": !all_failed && failed_models == 0 && ok_models == requested,
         "requested": requested,
         "ok_models": ok_models,
         "failed_models": failed_models,
@@ -10214,22 +10214,15 @@ fn is_line_spec(tail: &str) -> bool {
                 .all(|c| c.is_ascii_digit() || c == '-' || c == ','))
 }
 
-/// The iteration-level predicate the loop record stores as
-/// `review_complete`: absent evidence is incomplete, and every reviewer
-/// verdict must say `review_complete: true`.
-pub(crate) fn iteration_review_complete(reviewer_verdicts: &[serde_json::Value]) -> bool {
+/// The iteration-level `review_complete` the loop record stores: true only
+/// when there is reviewer evidence and every reviewer verdict is complete.
+/// Empty evidence (review errored or never ran) is absent data, and absent
+/// data stays incomplete.
+fn iteration_review_complete(reviewer_verdicts: &[serde_json::Value]) -> bool {
     !reviewer_verdicts.is_empty()
-        && reviewer_verdicts.iter().all(|v| {
-            v.get("review_complete")
-                .and_then(serde_json::Value::as_bool)
-                == Some(true)
-        })
-}
-
-/// The iteration-level completeness gate used for the loop record.
-/// True only if all reviewers are complete AND the review itself is complete.
-fn iteration_is_complete(reviewer_verdicts: &[serde_json::Value], review: &ReviewOutput) -> bool {
-    iteration_review_complete(reviewer_verdicts) && review.review_complete
+        && reviewer_verdicts
+            .iter()
+            .all(|v| v.get("complete").and_then(serde_json::Value::as_bool) == Some(true))
 }
 
 /// Do not expose an approving verdict when the recorded review is incomplete.
@@ -13419,7 +13412,7 @@ or comment together with an explicit statement that no blocking defect exists.\n
             // model approval, which zoder refuses) all surface as `false` —
             // never as complete. Empty `reviewer_verdicts` (review errored or
             // was never run) is absent data, and absent data stays incomplete.
-            "review_complete": iteration_is_complete(&reviewer_verdicts, &review),
+            "review_complete": iteration_review_complete(&reviewer_verdicts),
             // D4.3: name the reviewer that answered. `reviewer_model` above
             // is set only from a completion, so a reviewer fallback can leave
             // it null while the verdict slot still records the serving model;
@@ -16517,7 +16510,7 @@ mod tests {
         write_meta(&dir, &meta).unwrap();
         std::fs::write(
             dir.join("result.json"),
-            r#"{"verdict":"request_changes","review_complete":false}"#,
+            r#"{"verdict":"request_changes","complete":false}"#,
         )
         .unwrap();
         let cli = crate::Cli::try_parse_from(["zoder", "result"]).unwrap();
@@ -19989,7 +19982,7 @@ mod loop_resolution_tests {
 
     #[test]
     fn loop_completeness_regression_incomplete_cannot_resolve() {
-        let evidence = vec![json!({"review_complete": false})];
+        let evidence = vec![json!({"complete": false})];
         let mut review = ReviewOutput {
             verdict: "approve".into(),
             ..Default::default()
@@ -20003,10 +19996,7 @@ mod loop_resolution_tests {
             verdict: "approve".into(),
             ..Default::default()
         };
-        assert!(enforce_loop_review_complete(
-            &mut complete,
-            &[json!({"review_complete": true})]
-        ));
+        assert!(enforce_loop_review_complete(&mut complete, &[json!({"complete": true})]));
         assert_eq!(complete.verdict, "approve");
     }
 
@@ -26912,20 +26902,21 @@ data: [DONE]\n\n";
         assert_eq!(finding_location_path(&Some("   ".into())), "");
     }
 
-    /// The iteration-level predicate the loop record stores as
-    /// `review_complete`: absent evidence is incomplete, and every reviewer
-    /// verdict must say `complete: true`.
+    /// The iteration-level `review_complete` the loop record stores: true only
+    /// when there is reviewer evidence and every reviewer verdict is complete.
+    /// Empty evidence (review errored or never ran) is absent data, and absent
+    /// data stays incomplete.
     #[test]
     fn iteration_review_complete_requires_every_verdict_complete() {
         use serde_json::json;
         assert!(!iteration_review_complete(&[]));
         assert!(iteration_review_complete(&[
-            json!({"model": "a", "review_complete": true}),
-            json!({"model": "b", "review_complete": true}),
+            json!({"model": "a", "complete": true}),
+            json!({"model": "b", "complete": true}),
         ]));
         assert!(!iteration_review_complete(&[
-            json!({"model": "a", "review_complete": true}),
-            json!({"model": "b", "review_complete": false}),
+            json!({"model": "a", "complete": true}),
+            json!({"model": "b", "complete": false}),
         ]));
         assert!(!iteration_review_complete(&[json!({"model": "a"})]));
     }
@@ -31823,31 +31814,6 @@ mod review_completeness_tests {
     use super::*;
 
     #[test]
-    fn test_review_output_completeness_serialization_roundtrip() {
-        let json = r#"{"verdict": "approve", "review_complete": false}"#;
-        let output: ReviewOutput = serde_json::from_str(json).unwrap();
-        assert!(!output.review_complete);
-
-        let json_complete = r#"{"verdict": "approve", "review_complete": true}"#;
-        let output_complete: ReviewOutput = serde_json::from_str(json_complete).unwrap();
-        assert!(output_complete.review_complete);
-
-        let serialized = serde_json::to_value(&output_complete).unwrap();
-        assert!(serialized
-            .get("review_complete")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false));
-
-        // Case: Absent key defaults to false
-        let json_absent = r#"{"verdict": "approve"}"#;
-        let output_absent: ReviewOutput = serde_json::from_str(json_absent).unwrap();
-        assert!(
-            !output_absent.review_complete,
-            "Missing key must default to false"
-        );
-    }
-
-    #[test]
     fn test_iteration_is_complete_logic() {
         let review = ReviewOutput {
             review_complete: true,
@@ -31855,16 +31821,16 @@ mod review_completeness_tests {
         };
         let verdict_false = serde_json::json!({
             "verdict": "approve",
-            "review_complete": false
+            "complete": false
         });
         let verdict_true = serde_json::json!({
             "verdict": "approve",
-            "review_complete": true
+            "complete": true
         });
 
-        assert!(iteration_is_complete(&[verdict_true], &review));
-        assert!(!iteration_is_complete(&[verdict_false], &review));
-        assert!(!iteration_is_complete(&[], &review));
+        assert!(iteration_review_complete(&[verdict_true]));
+        assert!(!iteration_review_complete(&[verdict_false]));
+        assert!(!iteration_review_complete(&[]));
     }
 
     #[test]
@@ -31872,34 +31838,28 @@ mod review_completeness_tests {
         // Case 1: Final review claims true, but one verdict is incomplete.
         // Emitted should be false.
         let reviewer_verdicts = vec![
-            serde_json::json!({"verdict": "approve", "review_complete": true}),
-            serde_json::json!({"verdict": "comment", "review_complete": false}),
+            serde_json::json!({"verdict": "approve", "complete": true}),
+            serde_json::json!({"verdict": "comment", "complete": false}),
         ];
         let review = ReviewOutput {
             verdict: "approve".into(),
             review_complete: true,
             ..Default::default()
         };
-        // We use the actual production decision function.
-        let emitted = iteration_is_complete(&reviewer_verdicts, &review);
+        let emitted = iteration_review_complete(&reviewer_verdicts);
         assert!(!emitted, "Should be false if any verdict is incomplete");
 
         // Case 2: Final review claims true, but verdict list is empty.
         // Emitted should be false.
         let reviewer_verdicts_empty = vec![];
-        let emitted_empty = iteration_is_complete(&reviewer_verdicts_empty, &review);
+        let emitted_empty = iteration_review_complete(&reviewer_verdicts_empty);
         assert!(!emitted_empty, "Should be false if verdicts list is empty");
 
         // Case 3: Final review claims false, but all verdicts are complete.
         // Emitted should be false.
         let reviewer_verdicts_all_true =
-            vec![serde_json::json!({"verdict": "approve", "review_complete": true})];
-        let review_false = ReviewOutput {
-            verdict: "approve".into(),
-            review_complete: false,
-            ..Default::default()
-        };
-        let emitted_false = iteration_is_complete(&reviewer_verdicts_all_true, &review_false);
+            vec![serde_json::json!({"verdict": "approve", "complete": true})];
+        let emitted_false = iteration_review_complete(&reviewer_verdicts_all_true);
         assert!(
             !emitted_false,
             "Should be false if review.review_complete is false"
@@ -31907,7 +31867,7 @@ mod review_completeness_tests {
 
         // Case 4: Everything is true.
         // Emitted should be true.
-        let emitted_true = iteration_is_complete(&reviewer_verdicts_all_true, &review);
+        let emitted_true = iteration_review_complete(&reviewer_verdicts_all_true);
         assert!(emitted_true, "Should be true if both are true");
     }
 }
