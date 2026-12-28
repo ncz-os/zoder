@@ -215,6 +215,26 @@ no fleet addresses, no keys.
   the secondary pool must contain neither the primary nor any author
   route (`agentic.rs` reviewer-pool setup).
 
+## Unwired hooks
+
+`ProfileDefaults` (`crates/zoder-core/src/config.rs`) carries profile-dependent
+accessors that are intentionally unwired: no production path consults them
+today. Each entry names the accessor so a future wiring change has a documented
+baseline to update.
+
+- `fleet_pull_updates` (`config.rs:ProfileDefaults::fleet_pull_updates`) —
+  fleet-driven update pulling. The release check runs on every profile
+  regardless; the accessor is hook-only.
+- `terse_io` (`config.rs:ProfileDefaults::terse_io`) — terse agent I/O.
+  Hook-only; fleet output token bounding and standalone fuller output are the
+  intended behavior when a path is wired to it.
+- `cost_backstop_monthly_usd` (`config.rs:ProfileDefaults::cost_backstop_monthly_usd`) —
+  suggested monthly spend backstop for a fresh standalone install. Hook-only;
+  the shipped standalone template carries the matching `[budget]` value.
+- `reviewer_pool_default` (`config.rs:ProfileDefaults::reviewer_pool_default`) —
+  secondary reviewer pool as a fleet default. Hook-only; the pool is opt-in via
+  `--reviewer-pool-routes` on both profiles.
+
 ## Scratch Management
 
 Automatic scratch directory management prevents leaked work directories from completed runs.
@@ -224,7 +244,10 @@ Automatic scratch directory management prevents leaked work directories from com
 ```toml
 [scratch]
 # Root directory for scratch spaces (default: ~/.zoder/scratch)
-# Must not be on tmpfs or inside a git work tree
+# Must be an absolute path (or start with ~), resolve on disk, and
+# canonicalize: symlinked ancestors are resolved before the root is
+# recorded. Relative paths, '.', '..', '/', and missing paths are refused.
+# Must not be on tmpfs or inside a git work tree.
 root = "~/.zoder/scratch"
 
 # Maximum bytes per run before abort (0 = unlimited, default: 0)
@@ -246,7 +269,8 @@ sweep_budget_s = 30
 
 ### Environment Variables
 
-- `ZODER_SCRATCH_ROOT`: Override scratch root directory
+- `ZODER_SCRATCH_ROOT`: Override scratch root directory (same absolute-path
+  and canonicalization rules as `[scratch] root`)
 - `HIVE_JOB_ID` or `ZODER_JOB_ID`: Job identifier for lease tracking
 
 ### CLI Commands
@@ -258,18 +282,32 @@ zoder scratch ls [--json]
 # Show usage statistics
 zoder scratch usage
 
+# Show scratch status (volume tracking, runs, last operations)
+zoder scratch status [--json]
+
 # Reap old scratch directories
-zoder scratch reap [--dry-run] [--older-than DUR] [--root PATH]
+zoder scratch reap [--dry-run] [--older-than DUR] [--root PATH] [--leases-only]
+
+# Reap scratch space at a given intensity level (Hive protocol v1)
+zoder scratch reap-command --level <normal|preemptive|emergency> \
+    [--target-free-pct N] [--older-than DUR] [--command-id ID]
 ```
 
 ### Behavior
 
-> **Scope note (round 2):** the `zoder scratch` CLI (`ls`/`usage`/`reap`), the `[scratch]` config
-> block, and the `ScratchDir`/`ScratchManager` library are implemented and covered by the tests
-> listed below. Wiring creation and disposal into the `loop`/`exec` run entry points, and writing
-> the scratch block into the run ledger, is delivered by a later job. Until then no production run
-> path constructs a `ScratchDir`; only the tests and the `reap` CLI exercise the module. The
-> bullets below describe the implemented library behavior, not yet a live run-completion hook.
+> **Scope note (round 2):** the `zoder scratch` CLI (`ls`/`usage`/`status`/`reap`/`reap-command`)
+> is wired end to end: each subcommand dispatches from
+> `crates/zoder-cli/src/main.rs` (`Some(Cmd::Scratch { cmd })`) to
+> `zoder-cli/src/scratch_cli.rs::run_scratch_command` against the `[scratch]` config block and the
+> `ScratchDir`/`ScratchManager` library, with unit tests in `scratch_cli.rs`.
+>
+> What remains is run-path integration, not CLI behavior: scratch construction/disposal is not
+> hooked into the `loop`/`exec` run entry points, and the scratch block is not written to the run
+> ledger. Follow-up wiring work is (1) construct a `ScratchDir` for each run, (2) dispose it at run
+> end, and (3) record the scratch block in the ledger so `status`/`reap-command` can attribute
+> directories to runs in production. Until then no production run path constructs a `ScratchDir`,
+> so only the CLI subcommands and tests exercise the module. The bullets below describe the
+> implemented library behavior, not yet a live run-completion hook.
 
 1. **Automatic Cleanup (library)**: A `ScratchDir` handle renames its directory into `.trash` when
    `dispose` is called; the removal finishes in the background. The run entry points are not wired

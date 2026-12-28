@@ -415,15 +415,14 @@ impl Shared {
     /// already-empty directory, never agent output. Called from
     /// [`finish_ok_path`], so a command that errored or exited via a signal
     /// leaves the scratch alone.
-    pub fn cleanup_reap_scratch_on_normal_exit(&self) {
+    pub fn cleanup_reap_scratch_on_normal_exit(&self) -> usize {
         let mut guard = self
             .reap_plan
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        if let Some(plan) = guard.as_mut() {
-            plan.cleanup_owned_roots();
-        }
+        let left_roots = guard.as_mut().map_or(0, |plan| plan.cleanup_owned_roots());
         *guard = None;
+        left_roots
     }
 
     /// Record provider I/O, a tool call, or a file write. This resets only the
@@ -973,7 +972,8 @@ async fn finish_ok_path<T>(
     // already-empty directory, never agent output. Without this the scratch
     // directory leaks on EVERY successful run — the loop/review bodies never
     // reach `ReapGuard::finish` because the watchdog opened the plan directly.
-    watchdog.cleanup_reap_scratch_on_normal_exit();
+    let cleanup_left_roots = watchdog.cleanup_reap_scratch_on_normal_exit();
+    crate::reaper::report_cleanup_left_roots(cleanup_left_roots);
     restore_current(previous);
     // The command finished normally, so no diagnostic is owed any more: a
     // SIGTERM that lands after this must not wait for a dump that never comes.
@@ -1182,6 +1182,60 @@ mod tests {
         let config = config_from_sources(None, Some(9), Some("3"), None);
         assert_eq!(config.max_runtime, Some(Duration::from_secs(3)));
         assert_eq!(config.max_idle, Some(Duration::from_secs(9)));
+    }
+
+    #[test]
+    fn config_precedence_matrix() {
+        // Both unset/zero -> disabled
+        let config = config_from_sources(None, None, None, None);
+        assert_eq!(config, WatchdogConfig::default());
+        assert!(!config.is_enabled());
+
+        let config = config_from_sources(Some(0), Some(0), Some("0"), Some("0"));
+        assert_eq!(config, WatchdogConfig::default());
+        assert!(!config.is_enabled());
+
+        // Max Runtime Precedence
+        // 1. Flag wins over Env
+        let config = config_from_sources(Some(10), None, Some("20"), None);
+        assert_eq!(config.max_runtime, Some(Duration::from_secs(10)));
+        assert_eq!(config.max_idle, None);
+
+        // 2. Env wins if Flag is unset
+        let config = config_from_sources(None, None, Some("20"), None);
+        assert_eq!(config.max_runtime, Some(Duration::from_secs(20)));
+        assert_eq!(config.max_idle, None);
+
+        // 3. Flag wins if Env is invalid/unset
+        let config = config_from_sources(Some(10), None, Some("invalid"), None);
+        assert_eq!(config.max_runtime, Some(Duration::from_secs(10)));
+        assert_eq!(config.max_idle, None);
+
+        // 4. Invalid Env without Flag
+        let config = config_from_sources(None, None, Some("invalid"), None);
+        assert_eq!(config.max_runtime, None);
+        assert_eq!(config.max_idle, None);
+
+        // Max Idle Precedence
+        // 1. Flag wins over Env
+        let config = config_from_sources(None, Some(10), None, Some("20"));
+        assert_eq!(config.max_idle, Some(Duration::from_secs(10)));
+        assert_eq!(config.max_runtime, None);
+
+        // 2. Env wins if Flag is unset
+        let config = config_from_sources(None, None, None, Some("20"));
+        assert_eq!(config.max_idle, Some(Duration::from_secs(20)));
+        assert_eq!(config.max_runtime, None);
+
+        // 3. Flag wins if Env is invalid/unset
+        let config = config_from_sources(None, Some(10), None, Some("invalid"));
+        assert_eq!(config.max_idle, Some(Duration::from_secs(10)));
+        assert_eq!(config.max_runtime, None);
+
+        // 4. Invalid Env without Flag
+        let config = config_from_sources(None, None, None, Some("invalid"));
+        assert_eq!(config.max_idle, None);
+        assert_eq!(config.max_runtime, None);
     }
 
     #[tokio::test]

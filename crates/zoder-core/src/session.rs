@@ -278,8 +278,8 @@ impl Session {
     ///
     /// **DEPRECATED for concurrent writers.** `save()` is a lock-free
     /// "atomic file write" primitive; it does NOT take the per-session
-    /// `flock(2)` that [`Session::mutate_locked`] takes. The pre-C11
-    /// load -> append -> save race (DEFECT 1) was a call sequence of
+    /// lockfile guard that [`Session::mutate_locked`] takes. The
+    /// pre-C11 load -> append -> save race (DEFECT 1) was a call sequence of
     /// `load_or_new` + `save()` from two concurrent processes: each
     /// loaded the same snapshot, each appended a different turn to its
     /// in-memory copy, each called `save()` — and the second `save()`
@@ -294,8 +294,8 @@ impl Session {
     /// grepping for `save(` sees the warning.
     #[deprecated(
         note = "use Session::mutate_locked for concurrent-safe append-and-save; \
-                bare save() does NOT take the per-session flock and re-introduces \
-                the lost-update race (C11-S1) when two processes call \
+                bare save() does NOT take the per-session lockfile guard and \
+                re-introduces the lost-update race (C11-S1) when two processes call \
                 load_or_new + save() on the same session id"
     )]
     pub fn save(&mut self, dir: &Path) -> anyhow::Result<()> {
@@ -305,10 +305,10 @@ impl Session {
     /// The actual write path, shared by [`Session::save`] and
     /// [`Session::mutate_locked`]. Takes `&mut Session` and runs the
     /// same unique-temp + fsync + rename dance as the original
-    /// `save()`; the lock-aware wrapper holds an exclusive `flock(2)`
-    /// on the sidecar `<id>.json.lock` for the WHOLE
-    /// load -> apply(f) -> save critical section so two processes
-    /// serialize instead of racing (DEFECT 1 fix).
+    /// `save()`; the lock-aware wrapper holds the per-session
+    /// lockfile guard for the WHOLE load -> apply(f) -> save critical
+    /// section so two processes serialize instead of racing
+    /// (DEFECT 1 fix).
     fn save_locked(sess: &mut Session, dir: &Path) -> anyhow::Result<()> {
         sess.updated = now();
         std::fs::create_dir_all(dir)?;

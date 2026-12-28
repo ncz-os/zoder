@@ -8,7 +8,9 @@
 //!    `Iterator<Item = (&str, &str)>`) into a [`RateLimitSnapshot`] for the
 //!    known vendors (OpenAI Codex `x-codex-*`, Anthropic
 //!    `anthropic-ratelimit-unified-*`, plus the older `anthropic-ratelimit-*`
-//!    request/token variants).
+//!    request/token variants). Scalar header parsers are covered by explicit
+//!    accepted/rejected tables, so malformed or out-of-range values remain
+//!    absent instead of becoming a defaulted number.
 //! 2. [`RouteDecision`] + [`decide`] — pure routing function that consumes a
 //!    snapshot and a [`RouteKnobs`] and returns `PreferSub` / `FallBackToFree`
 //!    / `Chargeback` so the router can maximize paid-subscription usage
@@ -18,6 +20,16 @@
 //!    feed it fresh snapshots; the store resolves "reset_at passed" by
 //!    reading the persisted `reset_at_epoch` at lookup time, so callers do
 //!    not have to keep a clock.
+//!
+//! ## Reset windows
+//!
+//! Header reset fields are parsed first as RFC3339 timestamps, then as bare
+//! ASCII epoch seconds. Negative timestamps remain `None` rather than being
+//! coerced into a future reset. When `reset_at_epoch` is present and less
+//! than or equal to `now`, `effective_used` treats that window's percent as
+//! `0.0`; an absent reset timestamp leaves the published reading unchanged.
+//! The per-account reset-imminence check separately refuses past resets, so
+//! a stale header cannot look imminent.
 //!
 //! Network is intentionally **not** in here. The library is pure parse +
 //! decide + persist; the CLI / engine layer is responsible for pulling
@@ -515,6 +527,164 @@ impl RouteKnobs {
 // Header parsing.
 // ---------------------------------------------------------------------------
 
+/// One accepted or rejected input and its canonical expected scalar value.
+/// The tables live beside the parsers so header-shape tolerance is explicit
+/// and does not leak across parser families.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy)]
+struct HeaderParseCase {
+    raw: &'static str,
+    expected: Option<&'static str>,
+}
+
+#[cfg(test)]
+const PCT_CASES: &[HeaderParseCase] = &[
+    HeaderParseCase {
+        raw: " 42.5 ",
+        expected: Some("42.5"),
+    },
+    HeaderParseCase {
+        raw: "100%",
+        expected: Some("100"),
+    },
+    HeaderParseCase {
+        raw: "0",
+        expected: Some("0"),
+    },
+    HeaderParseCase {
+        raw: "-1",
+        expected: None,
+    },
+    HeaderParseCase {
+        raw: "NaN",
+        expected: None,
+    },
+    HeaderParseCase {
+        raw: "inf",
+        expected: None,
+    },
+    HeaderParseCase {
+        raw: "",
+        expected: None,
+    },
+];
+
+#[cfg(test)]
+const U32_CASES: &[HeaderParseCase] = &[
+    HeaderParseCase {
+        raw: " 300 ",
+        expected: Some("300"),
+    },
+    HeaderParseCase {
+        raw: "0",
+        expected: Some("0"),
+    },
+    HeaderParseCase {
+        raw: "4294967295",
+        expected: Some("4294967295"),
+    },
+    HeaderParseCase {
+        raw: "-1",
+        expected: None,
+    },
+    HeaderParseCase {
+        raw: "1.5",
+        expected: None,
+    },
+    HeaderParseCase {
+        raw: "4294967296",
+        expected: None,
+    },
+    HeaderParseCase {
+        raw: "NaN",
+        expected: None,
+    },
+];
+
+#[cfg(test)]
+const I64_CASES: &[HeaderParseCase] = &[
+    HeaderParseCase {
+        raw: " -120 ",
+        expected: Some("-120"),
+    },
+    HeaderParseCase {
+        raw: "0",
+        expected: Some("0"),
+    },
+    HeaderParseCase {
+        raw: "9223372036854775807",
+        expected: Some("9223372036854775807"),
+    },
+    HeaderParseCase {
+        raw: "-9223372036854775808",
+        expected: Some("-9223372036854775808"),
+    },
+    HeaderParseCase {
+        raw: "1.5",
+        expected: None,
+    },
+    HeaderParseCase {
+        raw: "NaN",
+        expected: None,
+    },
+    HeaderParseCase {
+        raw: "9223372036854775808",
+        expected: None,
+    },
+];
+
+#[cfg(test)]
+const BOOL_CASES: &[HeaderParseCase] = &[
+    HeaderParseCase {
+        raw: "true",
+        expected: Some("true"),
+    },
+    HeaderParseCase {
+        raw: "1",
+        expected: Some("true"),
+    },
+    HeaderParseCase {
+        raw: "yes",
+        expected: Some("true"),
+    },
+    HeaderParseCase {
+        raw: "on",
+        expected: Some("true"),
+    },
+    HeaderParseCase {
+        raw: "false",
+        expected: Some("false"),
+    },
+    HeaderParseCase {
+        raw: "0",
+        expected: Some("false"),
+    },
+    HeaderParseCase {
+        raw: "no",
+        expected: Some("false"),
+    },
+    HeaderParseCase {
+        raw: "off",
+        expected: Some("false"),
+    },
+    HeaderParseCase {
+        raw: "maybe",
+        expected: None,
+    },
+    HeaderParseCase {
+        raw: "-1",
+        expected: None,
+    },
+    HeaderParseCase {
+        raw: "",
+        expected: None,
+    },
+];
+
+/// Header parsers remain direct scalar parses: percentages tolerate
+/// surrounding whitespace and one trailing `%`; booleans accept the fixed
+/// lowercase aliases in `BOOL_CASES`. Non-numeric, negative-percent, NaN,
+/// infinity, fractional-integer, and out-of-range values stay `None`.
 fn parse_pct(raw: &str) -> Option<f64> {
     raw.trim()
         .trim_end_matches('%')
@@ -539,9 +709,9 @@ fn parse_bool_loose(raw: &str) -> Option<bool> {
     }
 }
 
-/// Parse an ISO-8601 / RFC3339 timestamp string into epoch seconds. We
-/// tolerate `Z` and explicit offsets by going through chrono's parser.
-/// Returns `None` for unparseable values.
+/// Parse an ISO-8601 / RFC3339 timestamp string into epoch seconds, or a
+/// bare unsigned epoch-seconds value within the `i64` range. Invalid
+/// values remain `None`; they are never clamped into a plausible range.
 fn parse_epoch_seconds(raw: &str) -> Option<i64> {
     let s = raw.trim();
     if s.is_empty() {
@@ -551,8 +721,9 @@ fn parse_epoch_seconds(raw: &str) -> Option<i64> {
         return Some(dt.timestamp());
     }
     // Some Codex headers ship a bare epoch-seconds string instead of an
-    // RFC3339 timestamp; detect that by length + digit-only.
-    if s.chars().all(|c| c.is_ascii_digit()) {
+    // RFC3339 timestamp. Use an explicit ASCII check so Unicode digits
+    // or signed values cannot be interpreted as epoch seconds.
+    if s.bytes().all(|b| b.is_ascii_digit()) {
         return s.parse::<i64>().ok();
     }
     None
@@ -2717,6 +2888,78 @@ mod tests {
             m.insert(k.to_string(), v.to_string());
         }
         m
+    }
+
+    // -------- header parsing tables ----------------------------------
+
+    #[test]
+    fn percent_header_cases_are_table_driven() {
+        for case in PCT_CASES {
+            let got = parse_pct(case.raw);
+            let expected = case.expected.and_then(|v| v.parse::<f64>().ok());
+            assert_eq!(got, expected, "parse_pct({:?})", case.raw);
+        }
+    }
+
+    #[test]
+    fn unsigned_header_cases_are_table_driven() {
+        for case in U32_CASES {
+            let got = parse_u32(case.raw);
+            let expected = case.expected.and_then(|v| v.parse::<u32>().ok());
+            assert_eq!(got, expected, "parse_u32({:?})", case.raw);
+        }
+    }
+
+    #[test]
+    fn signed_header_cases_are_table_driven() {
+        for case in I64_CASES {
+            let got = parse_i64(case.raw);
+            let expected = case.expected.and_then(|v| v.parse::<i64>().ok());
+            assert_eq!(got, expected, "parse_i64({:?})", case.raw);
+        }
+    }
+
+    #[test]
+    fn bool_header_cases_are_table_driven() {
+        for case in BOOL_CASES {
+            let got = parse_bool_loose(case.raw);
+            let expected = case.expected.map(|v| v == "true");
+            assert_eq!(got, expected, "parse_bool_loose({:?})", case.raw);
+        }
+    }
+
+    #[test]
+    fn epoch_header_cases_are_table_driven() {
+        let cases = [
+            ("2026-07-04T10:00:00Z", Some(1783159200)),
+            ("2026-07-04T10:00:00+00:00", Some(1783159200)),
+            ("1783159200", Some(1783159200)),
+            ("0", Some(0)),
+            ("-1", None),
+            ("NaN", None),
+            ("2026-07-04", None),
+            ("123456789012345678901234567890", None),
+        ];
+        for (raw, expected) in cases {
+            assert_eq!(
+                parse_epoch_seconds(raw),
+                expected,
+                "parse_epoch_seconds({raw})"
+            );
+        }
+    }
+
+    #[test]
+    fn codex_reset_headers_are_parsed_from_each_window() {
+        let h = hm([
+            ("x-codex-primary-used-percent", "42"),
+            ("x-codex-primary-reset-at", "1783159200"),
+            ("x-codex-secondary-used-percent", "12"),
+            ("x-codex-secondary-reset-at", "1783245600"),
+        ]);
+        let snap = parse_codex(&h, "acct", "pro");
+        assert_eq!(snap.primary.unwrap().reset_at_epoch, Some(1783159200));
+        assert_eq!(snap.secondary.unwrap().reset_at_epoch, Some(1783245600));
     }
 
     // -------- header parsing ----------------------------------------

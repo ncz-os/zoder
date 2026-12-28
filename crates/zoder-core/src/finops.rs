@@ -367,25 +367,25 @@ fn cache_savings_from_entries<'a>(
             Some(p) => p,
             None => continue,
         };
-        let cache_rate = p.cache_read_usd_per_mtok;
-        let input_rate = if p.input_usd_per_mtok > 0.0 {
+        let cache_rate = if p.input_usd_per_mtok > 0.0 {
             p.input_usd_per_mtok
         } else {
             p.usd_per_mtok
         };
-        if input_rate <= 0.0 || cache_rate >= input_rate {
+        let effective_cache_rate = p.cache_read_usd_per_mtok.unwrap_or(cache_rate);
+        if cache_rate <= 0.0 || effective_cache_rate >= cache_rate {
             continue;
         }
         let cached_tokens = (e.tokens_in as f64) * hit;
-        let savings = ((input_rate - cache_rate) * cached_tokens) / 1_000_000.0;
+        let savings = ((cache_rate - effective_cache_rate) * cached_tokens) / 1_000_000.0;
         let r = rows.entry(e.model.clone()).or_insert(CacheSavingsRow {
             model: e.model.clone(),
             calls: 0,
             tokens_in: 0,
             est_cached_tokens: 0.0,
             est_savings_usd: 0.0,
-            input_usd_per_mtok: input_rate,
-            cache_read_usd_per_mtok: cache_rate,
+            input_usd_per_mtok: cache_rate,
+            cache_read_usd_per_mtok: effective_cache_rate,
         });
         r.calls = r.calls.saturating_add(e.calls);
         r.tokens_in = r.tokens_in.saturating_add(e.tokens_in);
@@ -885,6 +885,7 @@ mod tests {
             estimated_cost_usd: None,
             served_model_claimed: None,
             provider_identity_verified: false,
+            fallback_chain: None,
         })
         .unwrap();
     }
@@ -981,6 +982,7 @@ mod tests {
             estimated_cost_usd: None,
             served_model_claimed: None,
             provider_identity_verified: false,
+            fallback_chain: None,
         };
         entry.tags.caller = Some("ci".into());
         entry.tags.task = Some("review".into());
@@ -1073,6 +1075,7 @@ mod tests {
             estimated_cost_usd: None,
             served_model_claimed: None,
             provider_identity_verified: false,
+            fallback_chain: None,
         };
         led.record(&unknown).unwrap();
         let since = chrono::NaiveDate::from_ymd_opt(2026, 6, 1)
@@ -1243,6 +1246,7 @@ mod tests {
             estimated_cost_usd: None,
             served_model_claimed: None,
             provider_identity_verified: false,
+            fallback_chain: None,
         };
         led.record(&compacted).unwrap();
         compacted.calls = u64::MAX;

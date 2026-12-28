@@ -8,7 +8,9 @@
 //! therefore live on a LOCAL filesystem. The default `~/.zoder/` is local; a
 //! future config that points the ledger at an NFS mount (for example a shared
 //! release volume) would weaken the reserve->commit serialization and must be
-//! avoided.
+//! avoided. Every ledger entry point probes the ledger path with `statfs` and
+//! refuses NFS/NFS4/CIFS filesystems unless
+//! `ZODER_LEDGER_ALLOW_REMOTE=1` opts out.
 
 use anyhow::Context;
 use chrono::{DateTime, Datelike, IsoWeek, Utc};
@@ -210,6 +212,36 @@ pub struct Entry {
     /// actually verified. `#[serde(default)]` keeps legacy rows parsing.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub provider_identity_verified: bool,
+    /// The ordered fallback chain actually walked for this call: the
+    /// configured head model first, then every fallback model in attempt
+    /// order, ending with the model that served it. `None` for rows written
+    /// before this field existed and for call sites that record a single
+    /// resolved call without a fallback walk (`#[serde(default)]` keeps
+    /// those rows deserializable).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_chain: Option<Vec<String>>,
+}
+
+impl Entry {
+    /// Record the ordered fallback chain that served this entry, when the
+    /// call site knows it.
+    pub fn with_fallback_chain(mut self, chain: Vec<String>) -> Self {
+        self.fallback_chain = Some(chain);
+        self
+    }
+
+    /// The ordered fallback chain recorded for this entry, defaulting to an
+    /// empty slice when the row predates the field or the call site did not
+    /// record one.
+    pub fn fallback_chain(&self) -> &[String] {
+        self.fallback_chain.as_deref().unwrap_or(&[])
+    }
+
+    /// True when this row records an actual fallback: the chain reached a
+    /// link after the configured head before serving the call.
+    pub fn served_via_fallback(&self) -> bool {
+        self.fallback_chain().len() > 1
+    }
 }
 
 fn one_call() -> u64 {
@@ -961,6 +993,7 @@ impl BillableReservation {
             estimated_cost_usd: None,
             served_model_claimed: None,
             provider_identity_verified: false,
+            fallback_chain: None,
         }
     }
 
@@ -1176,10 +1209,14 @@ const LOCK_BACKOFF_START: Duration = Duration::from_millis(5);
 const LOCK_BACKOFF_MAX: Duration = Duration::from_millis(100);
 
 /// Return the effective lock budget for a caller-bounded ledger operation.
-/// The caller's deadline remains a hard ceiling even when the configured
-/// ledger lock budget opts out of its own bound.
+/// A configured positive budget caps the caller's deadline; an explicit zero
+/// budget preserves the caller's deadline rather than turning its hard
+/// upper bound into an indefinite wait.
 pub fn bounded_ledger_lock_timeout(caller_bound: Duration) -> Duration {
-    ledger_lock_budget().map_or(caller_bound, |configured| configured.min(caller_bound))
+    match ledger_lock_budget() {
+        None => caller_bound,
+        Some(configured) => configured.min(caller_bound),
+    }
 }
 
 /// The configured ledger lock budget. `None` means unbounded.
@@ -1374,6 +1411,108 @@ fn open_lock_file(path: &Path) -> anyhow::Result<File> {
         .with_context(|| format!("opening ledger lock at {}", path.display()))
 }
 
+/// True when `ZODER_LEDGER_ALLOW_REMOTE` is set to `1` (mirroring
+/// `ZODER_SCRATCH_ALLOW_TMP`).
+fn ledger_remote_fs_allowed() -> bool {
+    std::env::var(LEDGER_ALLOW_REMOTE_ENV).ok().as_deref() == Some("1")
+}
+
+/// Opt out of the network-filesystem startup probe:
+/// `ZODER_LEDGER_ALLOW_REMOTE=1` bypasses the statfs probe in
+/// [`refuse_remote_ledger_path`].
+pub const LEDGER_ALLOW_REMOTE_ENV: &str = "ZODER_LEDGER_ALLOW_REMOTE";
+
+/// The nearest existing ancestor of `path` (`path` itself when it exists).
+/// Lets the probe inspect a not-yet-created ledger path without creating it:
+/// the ancestor is on the same filesystem.
+fn existing_ancestor(path: &Path) -> Option<PathBuf> {
+    let mut current = path.to_path_buf();
+    loop {
+        if current.exists() {
+            return Some(current);
+        }
+        if !current.pop() {
+            return None;
+        }
+    }
+}
+
+/// Statfs filesystem magic of `path`, via `statfs`. `None` when statfs is
+/// unavailable or fails.
+///
+/// Same FFI pattern as `scratch.rs`: the struct is initialised with
+/// `MaybeUninit` (statfs writes the whole struct on success) and is only
+/// read after a zero return code.
+#[cfg(unix)]
+fn statfs_magic(path: &Path) -> Option<i64> {
+    use std::ffi::CString;
+    use std::mem::MaybeUninit;
+    use std::os::unix::ffi::OsStrExt;
+
+    let path_cstr = CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut stat = MaybeUninit::<libc::statfs>::uninit();
+    let result = unsafe { libc::statfs(path_cstr.as_ptr(), stat.as_mut_ptr()) };
+    if result == 0 {
+        // `f_type` is i64 on Linux but u32 on macOS; widen it to i64
+        // explicitly. The cast is a no-op on Linux.
+        #[allow(clippy::unnecessary_cast)]
+        let magic = unsafe { stat.assume_init().f_type } as i64;
+        Some(magic)
+    } else {
+        None
+    }
+}
+
+/// True when `magic` is one of the refused network-filesystem magics:
+/// NFS (0x6969), NFS4 (0x69696969), or CIFS/SMB (0xFF534D42).
+#[cfg(unix)]
+fn is_refused_remote_magic(magic: i64) -> bool {
+    const NFS_SUPER_MAGIC: i64 = 0x6969;
+    const NFS4_SUPER_MAGIC: i64 = 0x69696969;
+    const CIFS_SUPER_MAGIC: i64 = 0xFF534D42;
+    magic == NFS_SUPER_MAGIC || magic == NFS4_SUPER_MAGIC || magic == CIFS_SUPER_MAGIC
+}
+
+/// Startup guard for every ledger operation that opens or creates files:
+/// refuse a ledger path that resolves to a network filesystem whose
+/// `flock(2)` semantics this module documents as unreliable.
+///
+/// Probes the nearest existing ancestor via `statfs`, so a not-yet-created
+/// path validates correctly without creating anything. Best effort: when
+/// statfs is unavailable, fails, or runs elsewhere than Unix, the probe
+/// passes rather than blocking ledger I/O; set `ZODER_LEDGER_ALLOW_REMOTE=1`
+/// to bypass it.
+#[cfg(unix)]
+fn refuse_remote_ledger_path(path: &Path) -> anyhow::Result<()> {
+    if ledger_remote_fs_allowed() {
+        return Ok(());
+    }
+    let probe = existing_ancestor(path).unwrap_or_else(|| path.to_path_buf());
+    match statfs_magic(&probe) {
+        Some(magic) if is_refused_remote_magic(magic) => {
+            let fs_name = match magic {
+                0x6969 => "NFS",
+                0x69696969 => "NFS4",
+                _ => "CIFS/SMB",
+            };
+            anyhow::bail!(
+                "ledger path {0} resolves to a {fs_name} filesystem; the ledger lock \
+                 relies on flock(2), which is unreliable over network filesystems -- \
+                 point ZODER_LEDGER_PATH at a local filesystem, or set \
+                 {LEDGER_ALLOW_REMOTE_ENV}=1 to accept the weaker serialization",
+                path.display()
+            );
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Non-Unix stand-in: the guard passes (statfs-style probing is Unix-only).
+#[cfg(not(unix))]
+fn refuse_remote_ledger_path(_path: &Path) -> anyhow::Result<()> {
+    Ok(())
+}
+
 /// Serialize a final entry so it fits a `slot_bytes` slot (with its newline):
 /// an over-long `violation` note is truncated rather than failing the
 /// reconciliation and leaving the call recorded as unknown spend.
@@ -1504,6 +1643,7 @@ impl Ledger {
         if !entry_numbers_valid(e) {
             anyhow::bail!("ledger entry contains invalid cost, calls, or cache-hit telemetry");
         }
+        refuse_remote_ledger_path(&self.path)?;
         if let Some(parent) = self.path.parent() {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("creating ledger directory {}", parent.display()))?;
@@ -1547,6 +1687,7 @@ impl Ledger {
         &self,
         lock_timeout: Option<Duration>,
     ) -> anyhow::Result<BillableReservation> {
+        refuse_remote_ledger_path(&self.path)?;
         if let Some(parent) = self.path.parent() {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("creating ledger directory {}", parent.display()))?;
@@ -1598,6 +1739,7 @@ impl Ledger {
             estimated_cost_usd: None,
             served_model_claimed: None,
             provider_identity_verified: false,
+            fallback_chain: None,
         };
         let json = serde_json::to_vec(&pending)?;
         debug_assert!(json.len() < BILLABLE_RESERVATION_BYTES);
@@ -1811,6 +1953,7 @@ impl Ledger {
                 estimated_cost_usd: None,
                 served_model_claimed: None,
                 provider_identity_verified: false,
+                fallback_chain: None,
             };
             let json = fit_entry_json(&entry, bytes)?;
             if json.len() + 1 > bytes {
@@ -2041,6 +2184,7 @@ impl Ledger {
     /// [`lock_exclusive_bounded`]) keeps the shared read shared while
     /// giving it the same deadline.
     fn open_shared(&self) -> anyhow::Result<Option<(File, File)>> {
+        refuse_remote_ledger_path(&self.path)?;
         if let Some(parent) = self.path.parent() {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("creating ledger directory {}", parent.display()))?;
@@ -2174,6 +2318,7 @@ impl Ledger {
         &self,
         on_malformed: impl FnMut(usize, &str),
     ) -> anyhow::Result<Vec<Entry>> {
+        refuse_remote_ledger_path(&self.path)?;
         if let Some(parent) = self.path.parent() {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("creating ledger directory {}", parent.display()))?;
@@ -2205,7 +2350,12 @@ impl Ledger {
     /// Read every valid entry and reject the ledger if any non-empty row is
     /// malformed. Quota and budget decisions must use this stricter view: a
     /// skipped row may contain spend, so continuing would be fail-open.
+    /// Prefer the window helpers ([`Self::day_to_date_usd`],
+    /// [`Self::week_to_date_usd`], [`Self::month_to_date_usd`]) for budget
+    /// checks: this full scan is the documented cross-check oracle, not the
+    /// fast production path.
     pub fn entries_strict(&self) -> anyhow::Result<Vec<Entry>> {
+        refuse_remote_ledger_path(&self.path)?;
         if let Some(parent) = self.path.parent() {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("creating ledger directory {}", parent.display()))?;
@@ -2229,6 +2379,7 @@ impl Ledger {
     /// where the ledger is read but no usage is recorded — the lock file
     /// need not be created or opened for writing.
     pub fn entries_readonly(&self) -> anyhow::Result<Vec<Entry>> {
+        refuse_remote_ledger_path(&self.path)?;
         let mut file = match File::open(&self.path) {
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -2314,6 +2465,11 @@ impl Ledger {
     /// checkpoint. Recovery does not run here, so a prepared reservation whose
     /// owner is gone -- one recovery would blank -- is left out of the total,
     /// as it would be after recovery.
+    ///
+    /// Budget callers should prefer this checkpoint-backed family over
+    /// recomputing from [`Self::entries_strict`]: same fail-closed contract,
+    /// lower per-read cost, and fixture tests pin the two paths to the same
+    /// answer.
     pub fn month_to_date_usd(&self) -> anyhow::Result<f64> {
         self.month_to_date_usd_at(Utc::now())
     }
@@ -2600,7 +2756,10 @@ fn reservation_owner_lock_path(ledger_path: &Path, marker: &str) -> PathBuf {
 ///
 /// This full scan is the oracle the checkpointed totals must reproduce; the
 /// production read is [`Fold::month_to_date`], whose [`MonthTotal::add`]
-/// applies the same metered filter.
+/// applies the same metered filter. Budget callers should prefer
+/// [`Ledger::month_to_date_usd`] over this scan: it is the production
+/// checkpoint-backed path and fails closed on unknown cost, overflow and
+/// malformed rows with the same contract.
 #[cfg(test)]
 fn month_to_date_from_entries(entries: &[Entry], now: DateTime<Utc>) -> anyhow::Result<f64> {
     let bucket = Period::Month.bucket(&now);
@@ -2615,6 +2774,43 @@ fn month_to_date_from_entries(entries: &[Entry], now: DateTime<Utc>) -> anyhow::
     if rollup.unknown_cost_calls > 0 {
         anyhow::bail!(
             "month-to-date spend contains {} call(s) with unknown cost",
+            rollup.unknown_cost_calls
+        );
+    }
+    Ok(rollup.cost_usd)
+}
+
+/// Strict full-scan oracle for any cap window (`Period::Day`, `Period::Week`
+/// or `Period::Month`): filter rows to the bucket containing `now`, keep only
+/// metered rows, and fold them exactly as the production reads fold them.
+/// Overflowed or unknown-cost buckets fail closed with the same wording as
+/// [`Ledger::day_to_date_usd_at`], [`Ledger::week_to_date_usd_at`] and
+/// [`Ledger::month_to_date_usd_at`], so a fixture can assert both read
+/// families agree on totals and on error class.
+#[cfg(test)]
+fn window_to_date_from_entries(
+    entries: &[Entry],
+    period: Period,
+    now: DateTime<Utc>,
+) -> anyhow::Result<f64> {
+    let window = match period {
+        Period::Day => "day",
+        Period::Week => "week",
+        Period::Month => "month",
+        Period::Year => "year",
+    };
+    let bucket = period.bucket(&now);
+    let mut rollup = Rollup::default();
+    for entry in entries
+        .iter()
+        .filter(|entry| period.bucket(&entry.ts_utc) == bucket)
+        .filter(|entry| entry.is_metered())
+    {
+        accumulate_rollup(&mut rollup, entry)?;
+    }
+    if rollup.unknown_cost_calls > 0 {
+        anyhow::bail!(
+            "{window}-to-date spend contains {} call(s) with unknown cost",
             rollup.unknown_cost_calls
         );
     }
@@ -2652,6 +2848,7 @@ mod tests {
             estimated_cost_usd: None,
             served_model_claimed: None,
             provider_identity_verified: false,
+            fallback_chain: None,
         }
     }
 
@@ -2770,6 +2967,37 @@ mod tests {
         );
     }
 
+    /// Startup probe: refused network magics are recognized; a local tempdir
+    /// passes; `ZODER_LEDGER_ALLOW_REMOTE=1` bypasses the probe.
+    #[cfg(unix)]
+    #[test]
+    fn ledger_guard_refuses_remote_magic_and_honors_opt_out() {
+        let mut guard = zoder_test_support::EnvGuard::new();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ledger.jsonl");
+        for magic in [0x6969, 0x69696969, 0xFF534D42] {
+            assert!(is_refused_remote_magic(magic), "0x{magic:x} must be refused");
+        }
+        assert!(!is_refused_remote_magic(0x01021994), "tmpfs is local");
+        assert!(!is_refused_remote_magic(0x91236838), "btrfs is local");
+        // A freshly created ancestor directory passes the probe.
+        let ancestor = tempfile::tempdir().unwrap();
+        let missing = ancestor.path().join("deep/ledger.jsonl");
+        assert!(
+            refuse_remote_ledger_path(&missing).is_ok(),
+            "a not-yet-created path under a local ancestor must pass the guard"
+        );
+        assert!(
+            refuse_remote_ledger_path(&path).is_ok(),
+            "a local tempdir must pass the guard"
+        );
+        guard.set(LEDGER_ALLOW_REMOTE_ENV, "1");
+        assert!(
+            refuse_remote_ledger_path(&path).is_ok(),
+            "the allow-remote opt-out must bypass the probe"
+        );
+    }
+
     /// Finding #10: a single invalid UTF-8 byte inside one line does NOT
     /// blank the whole ledger — the per-line parser recovers the rest
     /// and surfaces the bad line via `on_malformed`.
@@ -2876,6 +3104,7 @@ mod tests {
             estimated_cost_usd: None,
             served_model_claimed: None,
             provider_identity_verified: false,
+            fallback_chain: None,
         };
         led.record(&unknown).unwrap();
         assert!(led.month_to_date_usd_at(now).is_err());
@@ -2904,6 +3133,245 @@ mod tests {
         let err = led.month_to_date_usd().unwrap_err().to_string();
         assert!(err.contains("malformed"), "{err}");
         assert!(err.contains("line(s) 2"), "{err}");
+    }
+
+    /// Cross-check the checkpoint-backed window reads against
+    /// [`window_to_date_from_entries`], the strict full-scan oracle: for
+    /// every fixed fixture below both families must agree on Ok totals, on
+    /// overflow totals, and on the fail-closed error class. Each fixture is
+    /// read twice — cold (no checkpoint yet, full fold) and warm (checkpoint
+    /// published by the first read, fold resumes from the offset) — so a
+    /// checkpointed continuation cannot diverge from the strict scan.
+    fn check_window_paths_agree(fixture: &str, now: DateTime<Utc>, ledger: &Ledger) {
+        let entries = ledger.entries_strict().unwrap();
+        let context = |window: &str| format!("{fixture} ({window}, cold or warm)");
+        match ledger.day_to_date_usd_at(now) {
+            Ok(total) => {
+                let want = window_to_date_from_entries(&entries, Period::Day, now).unwrap();
+                assert_eq!(total.to_bits(), want.to_bits(), "{}", context("day"));
+            }
+            Err(error) => {
+                assert!(
+                    window_to_date_from_entries(&entries, Period::Day, now).is_err(),
+                    "{}: ledger read failed ({error}) but the full scan succeeded",
+                    context("day")
+                );
+            }
+        }
+        match ledger.week_to_date_usd_at(now) {
+            Ok(total) => {
+                let want = window_to_date_from_entries(&entries, Period::Week, now).unwrap();
+                assert_eq!(total.to_bits(), want.to_bits(), "{}", context("week"));
+            }
+            Err(error) => {
+                assert!(
+                    window_to_date_from_entries(&entries, Period::Week, now).is_err(),
+                    "{}: ledger read failed ({error}) but the full scan succeeded",
+                    context("week")
+                );
+            }
+        }
+        match ledger.month_to_date_usd_at(now) {
+            Ok(total) => {
+                let want = window_to_date_from_entries(&entries, Period::Month, now).unwrap();
+                assert_eq!(total.to_bits(), want.to_bits(), "{}", context("month"));
+            }
+            Err(error) => {
+                assert!(
+                    window_to_date_from_entries(&entries, Period::Month, now).is_err(),
+                    "{}: ledger read failed ({error}) but the full scan succeeded",
+                    context("month")
+                );
+            }
+        }
+    }
+
+    /// Mid-month, mid-week fixture: rows from a prior ISO week, from today,
+    /// from earlier this week, from last month, and from earlier this month.
+    #[test]
+    fn window_read_paths_agree_mid_month() {
+        let dir = tempfile::tempdir().unwrap();
+        let led = Ledger::new(&dir.path().join("ledger.jsonl"));
+        let row = |t: &str, cost: f64| entry(t, "cloud/m", cost, 10, 10, 1);
+        led.record(&row("2026-10-05 10:00:00", 9.0)).unwrap(); // last month
+        led.record(&row("2026-11-09 10:00:00", 7.0)).unwrap(); // last ISO week
+        led.record(&row("2026-11-17 10:00:00", 3.0)).unwrap(); // yesterday
+        led.record(&row("2026-11-18 10:00:00", 4.9)).unwrap(); // today
+        check_window_paths_agree("mid-month", ts("2026-11-18 12:00:00"), &led);
+    }
+
+    /// The read crosses midnight from a row-heavy yesterday into a fresh UTC
+    /// day: the day window is empty, the week and month windows carry over.
+    #[test]
+    fn window_read_paths_agree_crossing_midnight() {
+        let dir = tempfile::tempdir().unwrap();
+        let led = Ledger::new(&dir.path().join("ledger.jsonl"));
+        let row = |t: &str, cost: f64| entry(t, "cloud/m", cost, 10, 10, 1);
+        led.record(&row("2026-11-18 10:00:00", 4.9)).unwrap();
+        led.record(&row("2026-11-19 23:59:00", 2.5)).unwrap();
+        check_window_paths_agree("midnight", ts("2026-11-20 00:00:01"), &led);
+    }
+
+    /// The read crosses from December 31 into the next UTC calendar year:
+    /// year-end bucketing and ISO-week rollover in one fixture.
+    #[test]
+    fn window_read_paths_agree_crossing_year_boundary() {
+        let dir = tempfile::tempdir().unwrap();
+        let led = Ledger::new(&dir.path().join("ledger.jsonl"));
+        let row = |t: &str, cost: f64| entry(t, "cloud/m", cost, 10, 10, 1);
+        led.record(&row("2025-12-31 10:00:00", 8.0)).unwrap();
+        check_window_paths_agree("new-year", ts("2026-01-01 00:00:01"), &led);
+    }
+
+    /// The read crosses a US daylight-saving transition (America/New_York
+    /// springs forward 2026-03-08): bucket math is UTC-calendar based, so
+    /// rows dated in local time on either side of the transition still
+    /// bucket identically on both read paths.
+    #[test]
+    fn window_read_paths_agree_crossing_dst_spring_forward() {
+        let dir = tempfile::tempdir().unwrap();
+        let led = Ledger::new(&dir.path().join("ledger.jsonl"));
+        let row = |t: &str, cost: f64| entry(t, "cloud/m", cost, 10, 10, 1);
+        led.record(&row("2026-03-07 23:30:00", 1.25)).unwrap(); // ~19:30 EST
+        led.record(&row("2026-03-08 07:30:00", 2.75)).unwrap(); // ~03:30 EDT
+        check_window_paths_agree("dst-spring", ts("2026-03-08 12:00:00"), &led);
+    }
+
+    /// The read crosses a DST fall-back transition (America/New_York falls
+    /// back 2026-11-01): an hour that exists twice in local time still
+    /// resolves to one UTC bucket on both paths.
+    #[test]
+    fn window_read_paths_agree_crossing_dst_fall_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let led = Ledger::new(&dir.path().join("ledger.jsonl"));
+        let row = |t: &str, cost: f64| entry(t, "cloud/m", cost, 10, 10, 1);
+        led.record(&row("2026-10-31 23:00:00", 0.5)).unwrap();
+        led.record(&row("2026-11-01 06:00:00", 0.75)).unwrap();
+        check_window_paths_agree("dst-fall", ts("2026-11-01 12:00:00"), &led);
+    }
+
+    /// A malformed row after valid data must keep all three window reads and
+    /// the strict scan failing closed with the same integrity error class.
+    #[test]
+    fn window_read_paths_agree_on_malformed_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ledger.jsonl");
+        let led = Ledger::new(&path);
+        led.record(&entry("2026-11-18 10:00:00", "cloud/m", 1.0, 10, 10, 1))
+            .unwrap();
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        file.write_all(b"{\"ts_utc\":\"truncated\"\n").unwrap();
+
+        let now = ts("2026-11-18 12:00:00");
+        let expected = Ledger::new(&path).entries_strict().unwrap_err().to_string();
+        assert!(expected.contains("malformed"), "{expected}");
+        for (name, result) in [
+            ("day", led.day_to_date_usd_at(now)),
+            ("week", led.week_to_date_usd_at(now)),
+            ("month", led.month_to_date_usd_at(now)),
+        ] {
+            let err = result.expect_err(name).to_string();
+            assert!(err.contains("malformed"), "{name}: {err}");
+            assert!(err.contains("line(s) 2"), "{name}: {err}");
+        }
+    }
+
+    /// Recovery reruns the strict parse: a truncated row appended after valid
+    /// data must stay malformed across recovery rather than silently
+    /// disappearing from the totals or becoming a partial total.
+    #[test]
+    fn window_read_paths_agree_after_recovery_keeps_malformed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ledger.jsonl");
+        let led = Ledger::new(&path);
+        led.record(&entry("2026-11-18 10:00:00", "cloud/m", 1.0, 10, 10, 1))
+            .unwrap();
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        file.write_all(b"{\"ts_utc\":\"truncated\"\n").unwrap();
+
+        let now = ts("2026-11-18 12:00:00");
+        let mut recovered = File::open(&path).unwrap();
+        assert!(led.recover_abandoned_prepared(&mut recovered, None).is_ok());
+        let err = Ledger::new(&path).entries_strict().unwrap_err().to_string();
+        assert!(err.contains("malformed"), "{err}");
+        assert!(err.contains("line(s) 2"), "{err}");
+        for (name, result) in [
+            ("day", led.day_to_date_usd_at(now)),
+            ("week", led.week_to_date_usd_at(now)),
+            ("month", led.month_to_date_usd_at(now)),
+        ] {
+            let err = result.expect_err(name).to_string();
+            assert!(err.contains("malformed"), "{name}: {err}");
+            assert!(err.contains("line(s) 2"), "{name}: {err}");
+        }
+    }
+
+    /// Overflow guard: a bucket total past finite `f64` fails closed on both
+    /// read paths with the same overflow wording.
+    #[test]
+    fn window_read_paths_agree_on_overflow() {
+        let dir = tempfile::tempdir().unwrap();
+        let led = Ledger::new(&dir.path().join("ledger.jsonl"));
+        let now = ts("2026-11-18 12:00:00");
+        led.record(&entry(
+            "2026-11-18 10:00:00",
+            "cloud/m",
+            f64::MAX,
+            10,
+            10,
+            1,
+        ))
+        .unwrap();
+        led.record(&entry(
+            "2026-11-18 11:00:00",
+            "cloud/m",
+            f64::MAX,
+            10,
+            10,
+            1,
+        ))
+        .unwrap();
+        let fast = led.day_to_date_usd_at(now).unwrap_err().to_string();
+        let slow = window_to_date_from_entries(&led.entries_strict().unwrap(), Period::Day, now)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(fast, slow);
+        assert!(fast.contains("overflowed"), "{fast}");
+    }
+
+    /// Window-mixed fixture: metered rows across ISO week/month boundaries,
+    /// free/subscription rows (excluded from all windows) and unknown-cost
+    /// rows in today's day and month windows. All three windows must agree
+    /// between the checkpoint-backed read and the full scan.
+    #[test]
+    fn window_read_paths_agree_on_window_mixed_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let led = Ledger::new(&dir.path().join("ledger.jsonl"));
+        let row = |t: &str, cost: f64| entry(t, "cloud/m", cost, 10, 10, 1);
+        let mut unknown_row = entry("2026-11-18 09:00:00", "cloud/m", 0.0, 10, 10, 1);
+        unknown_row.cost_unknown = true;
+        let mut free_row = entry("2026-11-18 08:00:00", "free/m", 5.0, 10, 10, 1);
+        free_row.billing = Some("free".into());
+        let mut plan_row = entry("2026-11-18 07:00:00", "plan/m", 9.0, 10, 10, 1);
+        plan_row.billing = Some("subscription".into());
+        for e in [
+            &row("2026-10-30 10:00:00", 1.5),
+            &row("2026-11-09 10:00:00", 3.5),
+            &row("2026-11-16 10:00:00", 2.25),
+            &row("2026-11-18 10:00:00", 0.5),
+            &unknown_row,
+            &free_row,
+            &plan_row,
+        ] {
+            led.record(e).unwrap();
+        }
+        check_window_paths_agree("window-mixed", ts("2026-11-18 12:00:00"), &led);
     }
 
     // ---------------------------------------------------------------------
@@ -3313,6 +3781,7 @@ mod tests {
                 estimated_cost_usd: None,
                 served_model_claimed: None,
                 provider_identity_verified: false,
+                fallback_chain: None,
             };
             let json = serde_json::to_vec(&row).unwrap();
             let mut line = vec![b' '; LEGACY_RESERVATION_BYTES];
@@ -3387,6 +3856,7 @@ mod tests {
                 estimated_cost_usd: None,
                 served_model_claimed: None,
                 provider_identity_verified: false,
+                fallback_chain: None,
             };
             let json = serde_json::to_vec(&row).unwrap();
             let mut line = vec![b' '; slot];
@@ -3477,6 +3947,7 @@ mod tests {
             estimated_cost_usd: None,
             served_model_claimed: None,
             provider_identity_verified: false,
+            fallback_chain: None,
         };
         let json = serde_json::to_vec(&pending).unwrap();
         let mut line = vec![b' '; LEGACY_RESERVATION_BYTES];
@@ -3559,6 +4030,7 @@ mod tests {
             estimated_cost_usd: None,
             served_model_claimed: None,
             provider_identity_verified: false,
+            fallback_chain: None,
         }
     }
 
@@ -4303,6 +4775,103 @@ mod tests {
         drop(live);
         assert_eq!(ledger.month_to_date_usd().unwrap(), 1.0);
     }
+
+    /// An armed reservation whose owner exited after arming stays unknown-cost
+    /// spend: `fold_ledger` counts it until it goes stale, and the checkpoint
+    /// never advances past the unsettled slot.
+    #[test]
+    fn armed_row_with_missing_owner_is_folded_and_not_checkpointed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ledger.jsonl");
+        let ledger = Ledger::new(&path);
+        let mut reservation = ledger.reserve_billable().unwrap();
+        reservation.arm_for("provider-a", "model-a").unwrap();
+        let owner_path = reservation.owner_lock_path.clone();
+        drop(reservation.owner_lock.take());
+        std::mem::forget(reservation);
+        assert!(!owner_path.exists());
+
+        let settled_len = path.metadata().unwrap().len();
+        let err = ledger.month_to_date_usd().unwrap_err().to_string();
+        assert!(err.contains("1 call(s) with unknown cost"), "{err}");
+        assert_eq!(path.metadata().unwrap().len(), settled_len);
+
+        let (base, fold) = fold_from_checkpoint(&ledger);
+        assert!(fold.next.offset < settled_len);
+        assert!(base.is_none_or(|cp| cp.offset <= fold.next.offset));
+
+        // Recovery leaves a fresh armed row alone (its owner may still write
+        // its final entry) and only settles it once it is stale.
+        ledger.record(&entry(&now_ts(), "m", 1.0, 1, 1, 1)).unwrap();
+        let rows = ledger.entries_strict().unwrap();
+        let armed = rows
+            .iter()
+            .find(|row| row.provider == RESERVATION_PROVIDER)
+            .expect("the armed row is still in the ledger");
+        assert_eq!(armed.model, ARMED_RESERVATION_MODEL);
+        assert!(armed.cost_unknown);
+        assert_eq!(
+            rows.iter().filter(|row| row.cost_unknown).count(),
+            1,
+            "the fresh armed row was settled by recovery: {rows:?}"
+        );
+    }
+
+    /// the prepared slot on disk without an owner: the next writer recovers
+    /// it (blanking the slot and its owner sidecar), and totals keep the
+    /// rows around it.
+    #[test]
+    fn process_killed_between_reserve_and_arm_is_recovered() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ledger.jsonl");
+        let ledger = Ledger::new(&path);
+        ledger.record(&entry(&now_ts(), "m", 1.0, 1, 1, 1)).unwrap();
+
+        let mut orphan = ledger.reserve_billable().unwrap();
+        let owner_path = orphan.owner_lock_path.clone();
+        drop(orphan.owner_lock.take());
+        std::mem::forget(orphan);
+        assert!(owner_path.exists(), "the owner sidecar outlived its holder");
+
+        let rows = ledger.entries_strict().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].cost_usd, 1.0);
+        assert!(!owner_path.exists(), "recovery removed the owner sidecar");
+
+        ledger.record(&entry(&now_ts(), "m", 2.0, 1, 1, 1)).unwrap();
+        assert_eq!(ledger.month_to_date_usd().unwrap(), 3.0);
+    }
+
+    /// When a shared reader sees a prepared row whose owner is gone it skips
+    /// the row like recovery would, but never advances its settled prefix
+    /// past it, and never blanks it: only a writer under the exclusive lock
+    /// may rewrite the slot.
+    #[test]
+    fn shared_read_skips_abandoned_prepared_row_without_checkpointing_past_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ledger.jsonl");
+        let ledger = Ledger::new(&path);
+        ledger.record(&entry(&now_ts(), "m", 1.0, 1, 1, 1)).unwrap();
+
+        let mut orphan = ledger.reserve_billable().unwrap();
+        drop(orphan.owner_lock.take());
+        std::mem::forget(orphan);
+
+        let settled_len = path.metadata().unwrap().len();
+        assert_eq!(ledger.month_to_date_usd().unwrap(), 1.0);
+        assert_eq!(
+            path.metadata().unwrap().len(),
+            settled_len,
+            "a shared read wrote to the ledger"
+        );
+        let (base, fold) = fold_from_checkpoint(&ledger);
+        assert!(
+            fold.next.offset < settled_len,
+            "the unsettled row was folded into the settled prefix"
+        );
+        assert!(base.is_none_or(|cp| cp.offset <= fold.next.offset));
+    }
+
     /// FB80: month roll-over between fixture setup and the scan must not
     /// re-bucket a row. A row at 23:59:59 on the last day counts there and a
     /// row at 00:00:01 counts in the new month, and the scan instant decides
@@ -4722,7 +5291,51 @@ mod lock_deadline_tests {
             estimated_cost_usd: None,
             served_model_claimed: None,
             provider_identity_verified: false,
+            fallback_chain: None,
         }
+    }
+
+    /// A recorded fallback chain round-trips through a real ledger row in
+    /// attempt order, ending with the link that served the call.
+    #[test]
+    fn a_recorded_fallback_chain_round_trips_in_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ledger.jsonl");
+        let ledger = Ledger::new(&path);
+        ledger
+            .record(&row().with_fallback_chain(vec![
+                "head".to_string(),
+                "second".to_string(),
+                "served".to_string(),
+            ]))
+            .unwrap();
+        let rows = ledger.entries_strict().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0].fallback_chain(),
+            ["head", "second", "served"],
+            "the ordered chain must survive the round-trip"
+        );
+        assert!(rows[0].served_via_fallback());
+    }
+
+    /// Rows written before `fallback_chain` existed — or recorded by a call
+    /// site without one — still deserialize, and read back as an empty chain
+    /// with no fallback claim.
+    #[test]
+    fn a_legacy_row_without_fallback_chain_reads_as_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ledger.jsonl");
+        std::fs::write(
+            &path,
+            "{\"ts_utc\":\"2026-12-27T00:00:00Z\",\"provider\":\"p\",\"model\":\"m\",\"host\":\"\",\"tokens_in\":1,\"tokens_out\":1,\"cost_usd\":0.0,\"calls\":1}\n",
+        )
+        .unwrap();
+        let rows = Ledger::new(&path).entries_strict().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].fallback_chain.is_none());
+        assert!(rows[0].fallback_chain().is_empty());
+        assert!(!rows[0].served_via_fallback());
     }
 
     fn ledger_lock(ledger: &Ledger) -> File {
@@ -4739,20 +5352,69 @@ mod lock_deadline_tests {
         holder
     }
 
+    /// Assert that a ledger-lock timeout used the configured budget and
+    /// identified the competing holder.
+    fn assert_bounded_error(error: anyhow::Error, budget: &str) {
+        let message = format!("{error:#}");
+        assert!(
+            message.contains(&format!(
+                "timed out after {budget}s waiting for the ledger lock at"
+            )),
+            "the deadline error must use the shared budget: {message}"
+        );
+        assert!(
+            message.contains("another process holds it"),
+            "the deadline error must identify the competing holder: {message}"
+        );
+    }
+
     #[test]
-    fn billable_reservation_caller_timeout_overrides_unbounded_env_setting() {
-        with_budget(0.0, || {
+    fn billable_reservation_caller_timeout_overrides_default_env_setting() {
+        with_budget(30.0, || {
+            assert_eq!(
+                bounded_ledger_lock_timeout(Duration::from_millis(40)),
+                Duration::from_millis(40)
+            );
             let dir = tempfile::tempdir().unwrap();
             let ledger = Ledger::new(&dir.path().join("ledger.jsonl"));
             let holder = hold_from_another_open(&ledger.lock_path());
-            let started = std::time::Instant::now();
+            let started = Instant::now();
             let error = match ledger.reserve_billable_bounded(Duration::from_millis(40)) {
-                Ok(_) => panic!("caller bound must beat the unbounded env opt-out"),
+                Ok(_) => panic!("caller bound must beat the 30 s default env budget"),
                 Err(error) => error,
             };
             drop(holder);
-            assert!(started.elapsed() < Duration::from_secs(1));
-            assert!(error.to_string().contains("timed out"));
+            let elapsed = started.elapsed();
+            assert!(
+                elapsed < Duration::from_secs(1),
+                "reserve_billable_bounded took {elapsed:?}, not bounded by its 40 ms deadline"
+            );
+            assert_bounded_error(error, "0.04");
+        });
+    }
+
+    #[test]
+    fn billable_reservation_zero_env_setting_keeps_caller_hard_ceiling() {
+        with_budget(0.0, || {
+            assert_eq!(
+                bounded_ledger_lock_timeout(Duration::from_millis(40)),
+                Duration::from_millis(40)
+            );
+            let dir = tempfile::tempdir().unwrap();
+            let ledger = Ledger::new(&dir.path().join("ledger.jsonl"));
+            let holder = hold_from_another_open(&ledger.lock_path());
+            let started = Instant::now();
+            let error = match ledger.reserve_billable_bounded(Duration::from_millis(40)) {
+                Ok(_) => panic!("a zero env budget must not remove the caller's hard ceiling"),
+                Err(error) => error,
+            };
+            drop(holder);
+            let elapsed = started.elapsed();
+            assert!(
+                elapsed < Duration::from_secs(1),
+                "reserve_billable_bounded took {elapsed:?}, not bounded by its 40 ms ceiling"
+            );
+            assert_bounded_error(error, "0.04");
         });
     }
 
@@ -4765,13 +5427,23 @@ mod lock_deadline_tests {
             let dir = tempfile::tempdir().unwrap();
             let lock_path = dir.path().join("ledger.jsonl.lock.owner");
             let holder = hold_from_another_open(&lock_path);
+            let started = Instant::now();
 
             let file = open_lock_file(&lock_path).unwrap();
             let error = lock_owner_sidecar_bounded(&file, &lock_path)
                 .expect_err("a held sidecar must time out");
             drop(holder);
+            let elapsed = started.elapsed();
+            assert!(
+                elapsed < Duration::from_secs(1),
+                "the owner-sidecar helper took {elapsed:?}, not bounded by its 0.3 s budget"
+            );
 
             let message = format!("{error:#}");
+            assert!(
+                message.contains("timed out after 0.3s waiting for the ledger lock at"),
+                "the owner-sidecar helper must use the shared budget: {message}"
+            );
             assert!(
                 message.contains("another thread of this process holds it"),
                 "the owner-sidecar message must name the real holder: {message}"
@@ -4873,15 +5545,15 @@ mod lock_deadline_tests {
             let error = result.expect_err("the shared read must fail when the lock budget expires");
             let message = format!("{error:#}");
             assert!(
-                message.contains("timed out after 1s waiting for the ledger lock at")
-                    && message.contains("(shared lock"),
-                "the deadline error must name the timeout and the shared lock: {message}"
-            );
-            assert!(
                 // Bound close to the 1 s budget: a 10 s bound would pass even
                 // if the deadline arithmetic or backoff were wrong.
                 elapsed < Duration::from_secs(3),
                 "the shared read took {elapsed:?}, not bounded by its 1 s budget"
+            );
+            assert!(
+                message.contains("timed out after 1s waiting for the ledger lock at")
+                    && message.contains("(shared lock"),
+                "the deadline error must name the timeout and the shared lock: {message}"
             );
         });
     }
@@ -4945,7 +5617,7 @@ mod lock_deadline_tests {
             assert_eq!(
                 reservation.lock_timeout,
                 Some(caller_bound),
-                "ZODER_LEDGER_LOCK_TIMEOUT_S=0 must not make later reservation operations unbounded"
+                "ZODER_LEDGER_LOCK_TIMEOUT_S=0 must preserve the caller's hard ceiling for later reservation operations"
             );
             drop(reservation);
         });
@@ -5013,6 +5685,76 @@ mod lock_deadline_tests {
             result.expect("the unbounded acquisition must succeed after the release");
             worker.join().unwrap();
         });
+    }
+
+    /// The zero opt-out applies to every exclusive and shared acquisition
+    /// path: each operation stays blocked until its holder releases the lock,
+    /// then succeeds instead of falling back to the default timeout.
+    #[test]
+    fn zero_budget_keeps_every_bounded_operation_waiting_until_release() {
+        fn record_at(path: &Path, entry: &Entry) -> anyhow::Result<()> {
+            Ledger::new(path).record(entry)
+        }
+        fn entries_observed_at(path: &Path) -> anyhow::Result<()> {
+            Ledger::new(path).entries_observed(|_, _| {})?;
+            Ok(())
+        }
+        fn entries_strict_at(path: &Path) -> anyhow::Result<()> {
+            Ledger::new(path).entries_strict()?;
+            Ok(())
+        }
+        fn entries_shared_at(path: &Path) -> anyhow::Result<()> {
+            Ledger::new(path).entries_strict_shared()?;
+            Ok(())
+        }
+        type LedgerOperation = fn(&Path, &Entry) -> anyhow::Result<()>;
+        let operations: &[(&str, LedgerOperation)] = &[
+            ("record", |path: &Path, entry: &Entry| {
+                record_at(path, entry)
+            }),
+            ("entries_observed", |path: &Path, _: &Entry| {
+                entries_observed_at(path)
+            }),
+            ("entries_strict", |path: &Path, _: &Entry| {
+                entries_strict_at(path)
+            }),
+            ("open_shared", |path: &Path, _: &Entry| {
+                entries_shared_at(path)
+            }),
+        ];
+
+        for (operation, run) in operations {
+            with_budget(0.0, || {
+                let dir = tempfile::tempdir().unwrap();
+                let path = dir.path().join("ledger.jsonl");
+                let entry = row();
+                let holder = hold_from_another_open(&Ledger::new(&path).lock_path());
+                let (tx, rx) = mpsc::channel();
+                let worker = std::thread::spawn({
+                    let path = path.clone();
+                    move || {
+                        let result = run(&path, &entry);
+                        let _ = tx.send(result.is_ok());
+                    }
+                });
+
+                assert!(
+                    rx.recv_timeout(Duration::from_millis(150)).is_err(),
+                    "{operation} must keep waiting with the zero-budget opt-out"
+                );
+                drop(holder);
+                let result = rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap_or_else(|error| {
+                        panic!("{operation} must complete after the holder releases it: {error}")
+                    });
+                assert!(
+                    result,
+                    "{operation} must succeed with the zero-budget opt-out"
+                );
+                worker.join().unwrap();
+            });
+        }
     }
 
     /// The Drop path must never panic and must never block: an armed

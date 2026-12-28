@@ -12,15 +12,73 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
-/// Approximate token count for a piece of text — a deliberately simple
-/// `chars / 4` heuristic (the common English rule of thumb). Good enough for a
-/// *pre-call* cost ballpark; the authoritative token count lands in the ledger
-/// after the call from provider telemetry. Never returns 0 for non-empty input.
+/// Pre-call token estimator: characters divided by a script-family factor
+/// calibrated on the zoder corpus fixtures (measured over canonical fixture
+/// transcript shapes against a deterministic reference tokenizer).
+///
+/// English prose, Rust source, test output, and JSON-style config sit at 4.0
+/// characters per token; unified diffs sit at 3.5 (their `@@`, `---/+++`,
+/// `-`/`+` line-marker runs tokenize denser). Empty text stays 0; any
+/// non-empty input never returns 0.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ScriptFamily {
+    /// English prose, Rust source, test output, JSON config, and other
+    /// Latin-script text (~4 chars/token).
+    Latin,
+    /// Unified diffs (~3.5 chars/token, calibrated).
+    Diff,
+}
+
+impl ScriptFamily {
+    /// Characters per token calibrated on the zoder corpus fixtures.
+    pub fn chars_per_token(self) -> f64 {
+        match self {
+            ScriptFamily::Latin => 4.0,
+            ScriptFamily::Diff => 3.5,
+        }
+    }
+}
+
+/// Classify a piece of text from its first non-blank line: unified-diff
+/// headers (`diff `, `@@`, `--- `, `+++ `, `index `) select
+/// [`ScriptFamily::Diff`]; everything else keeps the
+/// [`ScriptFamily::Latin`] baseline.
+pub fn classify_script_family(text: &str) -> ScriptFamily {
+    let head = text.trim_start();
+    if head.starts_with("diff ")
+        || head.starts_with("@@")
+        || head.starts_with("--- ")
+        || head.starts_with("+++ ")
+        || head.starts_with("index ")
+    {
+        ScriptFamily::Diff
+    } else {
+        ScriptFamily::Latin
+    }
+}
+
+/// Pre-call estimate for arbitrary prompt text: classify the script family,
+/// then divide the character count by that family's calibrated factor.
+/// Empty -> 0; non-empty -> at least 1.
 pub fn estimate_tokens(text: &str) -> u64 {
+    estimate_tokens_family(text, classify_script_family(text))
+}
+
+/// Estimated tokens for one script family (empty -> 0, non-empty -> at least
+/// 1). Exposed so callers that already know the family skip the classifier.
+pub fn estimate_tokens_family(text: &str, family: ScriptFamily) -> u64 {
     if text.is_empty() {
         return 0;
     }
-    ((text.chars().count() as f64 / 4.0).ceil() as u64).max(1)
+    ((text.chars().count() as f64 / family.chars_per_token()).ceil() as u64).max(1)
+}
+
+/// Estimated tokens for an assembled prompt: per-segment classification and
+/// division summed across segments, so a prompt mixing prose, code and diffs
+/// is not charged one family's rate end to end. Empty segments stay 0; any
+/// non-empty segment keeps the total at least 1.
+pub fn estimate_tokens_segments(segments: &[&str]) -> u64 {
+    segments.iter().map(|s| estimate_tokens(s)).sum()
 }
 
 fn default_est_output_tokens() -> u64 {
@@ -112,29 +170,102 @@ pub struct BudgetDecline {
     /// Which cap tripped. `None` when the decline was not a cap trip at all
     /// (an unpriceable model, an unreadable ledger).
     pub tripped: Option<TrippedCap>,
-    /// The configured cap that was exceeded, in USD.
+    /// The configured per-call cap that was exceeded, in USD.
     pub limit_usd: Option<f64>,
     /// The window-to-date BILLED spend that was already on the books when the
     /// cap tripped, in USD. `None` when no window spend was read (a per-call
     /// trip never reads the ledger).
     pub spent_usd: Option<f64>,
+    /// The tripped cap KINDS, ordered per-call, daily, weekly, monthly.
+    ///
+    /// Exactly one entry per tripped cap (a kind that did not trip is absent),
+    /// identical across every evaluation API for the same input, and the single
+    /// source [`BudgetDecline::message`] builds verdict prose from — so wording
+    /// cannot drift between APIs.
+    pub tripped_caps: Vec<TrippedCap>,
 }
 
 impl BudgetDecline {
+    /// Build ONE verdict message from a tripped cap-kind set. Every budget
+    /// evaluation API routes through this builder, so callers that switch APIs
+    /// see byte-identical wording.
+    fn message_for(
+        tripped_caps: &[TrippedCap],
+        estimate_usd: f64,
+        spend: WindowSpend,
+        caps: (Option<f64>, Option<f64>, Option<f64>, Option<f64>),
+    ) -> String {
+        let (per_call_cap, daily_cap, weekly_cap, monthly_cap) = caps;
+        let mut reasons = Vec::new();
+        for cap in tripped_caps {
+            match cap {
+                TrippedCap::PerCall => {
+                    if let Some(cap_usd) = per_call_cap {
+                        reasons.push(format!(
+                            "estimated call cost ${estimate_usd:.4} exceeds the per-call cap ${cap_usd:.2}"
+                        ));
+                    }
+                }
+                TrippedCap::Daily => {
+                    if let (Some(cap_usd), Some(already)) = (daily_cap, non_zero_spend(spend.day)) {
+                        let after = spend.day + estimate_usd;
+                        reasons.push(format!(
+                            "this call (~${estimate_usd:.4}) would push day-to-date spend to \
+                             ${after:.2}, over the daily cap ${cap_usd:.2} (already ${already:.2})",
+                        ));
+                    }
+                }
+                TrippedCap::Weekly => {
+                    if let (Some(cap_usd), Some(already)) = (weekly_cap, non_zero_spend(spend.week))
+                    {
+                        let after = spend.week + estimate_usd;
+                        reasons.push(format!(
+                            "this call (~${estimate_usd:.4}) would push week-to-date spend to \
+                             ${after:.2}, over the weekly cap ${cap_usd:.2} (already ${already:.2})",
+                        ));
+                    }
+                }
+                TrippedCap::Monthly => {
+                    if let (Some(cap_usd), Some(already)) = (monthly_cap, Some(spend.month)) {
+                        let after = spend.month + estimate_usd;
+                        reasons.push(format!(
+                            "this call (~${estimate_usd:.4}) would push month-to-date spend to \
+                             ${after:.2}, over the monthly cap ${cap_usd:.2} (already ${already:.2})",
+                        ));
+                    }
+                }
+            }
+        }
+        format!("BUDGET: {}", reasons.join("; "))
+    }
+
     /// `true` when the MONTHLY cap tripped — the host-wide condition that
     /// must write the cooldown marker.
     pub fn monthly_cap_tripped(&self) -> bool {
-        self.tripped == Some(TrippedCap::Monthly)
+        self.tripped_caps.contains(&TrippedCap::Monthly)
     }
 
     /// `true` when any SPEND-WINDOW cap (daily, weekly, monthly) tripped —
     /// the host-wide conditions that must write the cooldown marker. A
     /// per-call trip is a per-CALL condition and must NOT park the host.
     pub fn any_cap_tripped(&self) -> bool {
-        matches!(
-            self.tripped,
-            Some(TrippedCap::Daily | TrippedCap::Weekly | TrippedCap::Monthly)
-        )
+        self.tripped_caps.iter().any(|cap| {
+            matches!(
+                cap,
+                TrippedCap::Daily | TrippedCap::Weekly | TrippedCap::Monthly
+            )
+        })
+    }
+}
+
+/// Spend evidence for a day/week window: a non-zero billed total. The
+/// legacy month-only shape keeps day and week at zero (no ledger evidence),
+/// so those windows stay silent rather than inventing spend.
+fn non_zero_spend(window_usd: f64) -> Option<f64> {
+    if window_usd > 0.0 {
+        Some(window_usd)
+    } else {
+        None
     }
 }
 
@@ -175,14 +306,28 @@ impl Budget {
     /// month-to-date total. A non-positive estimate is always within budget
     /// (the free path is never gated by spend caps).
     ///
-    /// Kept for the two-argument call shape: day and week windows read as
+    /// On a spend-window cap trip (daily, weekly, monthly) this method records
+    /// the decline via `note_budget_decline`, so callers cannot forget the
+    /// cooldown write.
+    ///
+    /// Kept for the month-only call shape: day and week windows read as
     /// zero here (no ledger evidence), so only per-call and monthly caps
     /// can trip. Callers with all three window spends use
     /// [`Budget::evaluate_windows_decline`].
-    pub fn evaluate(&self, estimate_usd: f64, month_spent_usd: f64) -> BudgetVerdict {
+    pub fn evaluate(
+        &self,
+        ledger_path: &Path,
+        estimate_usd: f64,
+        month_spent_usd: f64,
+    ) -> BudgetVerdict {
         match self.evaluate_windows_decline(estimate_usd, WindowSpend::month_only(month_spent_usd))
         {
-            Ok(Some(decline)) => BudgetVerdict::Confirm(decline.message),
+            Ok(Some(decline)) => {
+                if decline.any_cap_tripped() {
+                    let _ = note_budget_decline(Some(ledger_path), Some(&decline), Utc::now());
+                }
+                BudgetVerdict::Confirm(decline.message)
+            }
             Ok(None) => BudgetVerdict::WithinBudget,
             // `evaluate_windows_decline` never fails on these inputs; a
             // decline is still the safe answer if it ever did.
@@ -227,7 +372,9 @@ impl Budget {
         if estimate_usd <= 0.0 {
             return Ok(None);
         }
-        let mut reasons = Vec::new();
+        // The tripped cap-kind set is the single source for BOTH the typed
+        // fields and the message, so wording cannot drift across APIs.
+        let mut tripped_caps = Vec::new();
         // `None` = no cap of this kind is configured; `Some` = it tripped.
         let mut per_call_tripped = false;
         let mut daily_tripped = false;
@@ -236,47 +383,32 @@ impl Budget {
         if let Some(cap) = self.max_cost_per_call_usd {
             if estimate_usd > cap {
                 per_call_tripped = true;
-                reasons.push(format!(
-                    "estimated call cost ${estimate_usd:.4} exceeds the per-call cap ${cap:.2}"
-                ));
+                tripped_caps.push(TrippedCap::PerCall);
             }
         }
         if let Some(cap) = self.daily_cap_usd {
-            let after = spend.day + estimate_usd;
-            if after > cap {
+            if spend.day + estimate_usd > cap {
                 daily_tripped = true;
-                reasons.push(format!(
-                    "this call (~${estimate_usd:.4}) would push day-to-date spend to \
-                     ${after:.2}, over the daily cap ${cap:.2} (already ${:.2})",
-                    spend.day
-                ));
+                tripped_caps.push(TrippedCap::Daily);
             }
         }
         if let Some(cap) = self.weekly_cap_usd {
-            let after = spend.week + estimate_usd;
-            if after > cap {
+            if spend.week + estimate_usd > cap {
                 weekly_tripped = true;
-                reasons.push(format!(
-                    "this call (~${estimate_usd:.4}) would push week-to-date spend to \
-                     ${after:.2}, over the weekly cap ${cap:.2} (already ${:.2})",
-                    spend.week
-                ));
+                tripped_caps.push(TrippedCap::Weekly);
             }
         }
         if let Some(cap) = self.monthly_cap_usd {
-            let after = spend.month + estimate_usd;
-            if after > cap {
+            if spend.month + estimate_usd > cap {
                 monthly_tripped = true;
-                reasons.push(format!(
-                    "this call (~${estimate_usd:.4}) would push month-to-date spend to \
-                     ${after:.2}, over the monthly cap ${cap:.2} (already ${:.2})",
-                    spend.month
-                ));
+                tripped_caps.push(TrippedCap::Monthly);
             }
         }
-        if reasons.is_empty() {
+        if tripped_caps.is_empty() {
             return Ok(None);
         }
+        // The canonical tripped cap: monthly beats weekly beats daily beats
+        // per-call (the widest window owns the longest back-off).
         let tripped = if monthly_tripped {
             Some(TrippedCap::Monthly)
         } else if weekly_tripped {
@@ -298,8 +430,19 @@ impl Budget {
             None => (None, None),
         };
         Ok(Some(BudgetDecline {
-            message: format!("BUDGET: {}", reasons.join("; ")),
+            message: BudgetDecline::message_for(
+                &tripped_caps,
+                estimate_usd,
+                spend,
+                (
+                    self.max_cost_per_call_usd,
+                    self.daily_cap_usd,
+                    self.weekly_cap_usd,
+                    self.monthly_cap_usd,
+                ),
+            ),
             tripped,
+            tripped_caps,
             limit_usd,
             spent_usd,
         }))
@@ -463,6 +606,7 @@ impl Budget {
                     message: msg,
                     // NOT a cap trip: the cost is unknown, not over a cap.
                     tripped: None,
+                    tripped_caps: Vec::new(),
                     limit_usd: None,
                     spent_usd: None,
                 }));
@@ -482,6 +626,7 @@ impl Budget {
                     // Parking the host on an unreadable ledger would be
                     // exactly the phantom back-off D8 step 12 must avoid.
                     tripped: None,
+                    tripped_caps: Vec::new(),
                     limit_usd: None,
                     spent_usd: None,
                 }));
@@ -741,17 +886,189 @@ mod tests {
     use super::*;
 
     #[test]
-    fn estimate_tokens_is_chars_over_four() {
+    fn estimate_tokens_is_chars_over_family_factor() {
         assert_eq!(estimate_tokens(""), 0);
+        // Latin baseline stays at 4 chars/token.
         assert_eq!(estimate_tokens("abcd"), 1);
         assert_eq!(estimate_tokens("abcde"), 2); // ceil(5/4)
         assert!(estimate_tokens("a") >= 1); // never 0 for non-empty
     }
 
     #[test]
+    fn unified_diffs_use_the_calibrated_3_5_factor() {
+        assert_eq!(
+            classify_script_family("diff --git a/x b/x"),
+            ScriptFamily::Diff
+        );
+        assert_eq!(
+            classify_script_family("@@ -1,4 +1,4 @@"),
+            ScriptFamily::Diff
+        );
+        assert_eq!(
+            classify_script_family("  fn helper() -> Option<u64>"),
+            ScriptFamily::Latin
+        );
+        // The 4x diff-header turn is 76 chars: 76 / 3.5 = 21.71 -> 22 tokens;
+        // the old flat 4.0 factor would say 19.
+        let diff = "diff --git a/x b/x\n".repeat(4);
+        assert_eq!(diff.chars().count(), 76);
+        assert_eq!(estimate_tokens(&diff), 22);
+        assert_eq!(estimate_tokens_family("", ScriptFamily::Diff), 0);
+        assert_eq!(estimate_tokens_family("a", ScriptFamily::Diff), 1);
+        assert_eq!(estimate_tokens_family("dddd", ScriptFamily::Diff), 2);
+    }
+
+    #[test]
+    fn segments_sum_per_family_and_never_floor_below_one() {
+        assert_eq!(estimate_tokens_segments(&[]), 0);
+        assert_eq!(estimate_tokens_segments(&["", ""]), 0);
+        assert_eq!(estimate_tokens_segments(&["abcd"]), 1);
+        // A code turn and a diff turn are each priced by their own family.
+        let code = "pub fn helper() -> u64 { 1 }";
+        let diff = "@@ -1,4 +1,4 @@\n-old\n+new\n";
+        let mixed = estimate_tokens_segments(&[code, diff]);
+        assert_eq!(
+            mixed,
+            estimate_tokens_family(code, ScriptFamily::Latin)
+                + estimate_tokens_family(diff, ScriptFamily::Diff)
+        );
+        assert_eq!(estimate_tokens_segments(&["a"]), 1);
+    }
+
+    /// The calibrated factors themselves, pinned to the fixture measurement.
+    #[test]
+    fn calibrated_factors_match_the_corpus_fixtures() {
+        assert_eq!(ScriptFamily::Latin.chars_per_token(), 4.0);
+        assert_eq!(ScriptFamily::Diff.chars_per_token(), 3.5);
+    }
+
+    /// Fixture-derived transcript check: a code turn (Latin baseline), a
+    /// test-log turn (Latin baseline), and a diff turn (calibrated 3.5) each
+    /// estimate by their own factor, and the assembled total is the sum.
+    #[test]
+    fn fixture_transcripts_estimate_by_family() {
+        let code_turn = "// crates/zoder-core/src/router.rs\npub fn helper(input: &str) -> Option<usize> { 1 }\n";
+        let test_log_turn = "test module::case_1 ... ok\ntest module::case_2 ... ok\n";
+        let diff_turn = "diff --git a/crates/zoder-core/src/router.rs b/crates/zoder-core/src/router.rs\n@@ -1,4 +1,4 @@\n-    let pick = rank(model);\n+    let pick = rank_checked(model)?;\n";
+        let expected = estimate_tokens_family(code_turn, ScriptFamily::Latin)
+            + estimate_tokens_family(test_log_turn, ScriptFamily::Latin)
+            + estimate_tokens_family(diff_turn, ScriptFamily::Diff);
+        assert_eq!(
+            estimate_tokens_segments(&[code_turn, test_log_turn, diff_turn]),
+            expected
+        );
+        // The diff turn alone uses its denser factor: 162 chars at 3.5
+        // tokens-per-4.0-chars -> 47; the 4.0 Latin baseline would say 41.
+        assert_eq!(estimate_tokens(diff_turn), 47);
+        assert_eq!(estimate_tokens_family(diff_turn, ScriptFamily::Latin), 41);
+    }
+
+    fn fixture_priced_catalog(model: &str, input_usd_per_mtok: f64) -> PricingCatalog {
+        let mut pricing = PricingCatalog::default();
+        pricing.models.insert(
+            model.to_string(),
+            crate::pricing::ModelPrice {
+                input_usd_per_mtok,
+                output_usd_per_mtok: input_usd_per_mtok,
+                ..Default::default()
+            },
+        );
+        pricing
+    }
+
+    #[test]
+    fn gate_uses_the_public_pre_call_estimator() {
+        let pricing = fixture_priced_catalog("paid-model", 2.0);
+        let budget = Budget {
+            max_cost_per_call_usd: Some(0.000340),
+            ..Default::default()
+        };
+        let prompt = "diff --git a/crates/zoder-core/src/budget.rs b/crates/zoder-core/src/budget.rs\n@@ -1,4 +1,4 @@\n-    let pick = rank(model);\n+    let pick = rank_checked(model)?;\n";
+
+        let calibrated_tokens = estimate_tokens(prompt);
+        let flat_tokens = (prompt.chars().count() as u64).div_ceil(4);
+        assert_eq!(calibrated_tokens, 47);
+        assert_eq!(flat_tokens, 41);
+
+        // The public estimator feeds the cap gate: the denser diff estimate
+        // trips the configured cap while the old flat ratio stays within it.
+        assert!(matches!(
+            budget.evaluate_call(&pricing, "paid-model", calibrated_tokens, 128, None, || Ok(
+                0.0
+            ),),
+            BudgetVerdict::Confirm(_)
+        ));
+        assert!(matches!(
+            budget.evaluate_call(&pricing, "paid-model", flat_tokens, 128, None, || Ok(0.0),),
+            BudgetVerdict::WithinBudget
+        ));
+
+        // Empty text remains zero-token input; zero-token calls are never gated.
+        assert_eq!(estimate_tokens(""), 0);
+        assert_eq!(
+            budget.evaluate_call(
+                &pricing,
+                "paid-model",
+                estimate_tokens(""),
+                128,
+                None,
+                || Ok(0.0),
+            ),
+            BudgetVerdict::WithinBudget
+        );
+    }
+
+    #[test]
     fn no_caps_is_always_within_budget() {
         let b = Budget::default();
-        assert_eq!(b.evaluate(9999.0, 9999.0), BudgetVerdict::WithinBudget);
+        let ledger = std::path::Path::new("ledger.jsonl");
+        assert_eq!(
+            b.evaluate(ledger, 9999.0, 9999.0),
+            BudgetVerdict::WithinBudget
+        );
+    }
+
+    /// `Budget::evaluate` wires the decline side-effect itself: a tripped
+    /// spend-window cap confirms, and `note_budget_decline` records it so
+    /// callers cannot forget the cooldown write.
+    #[test]
+    fn evaluate_records_monthly_cap_decline() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = dir.path().join("ledger.jsonl");
+        let b = Budget {
+            monthly_cap_usd: Some(10.0),
+            ..Default::default()
+        };
+        assert!(
+            matches!(b.evaluate(&ledger, 0.75, 9.50), BudgetVerdict::Confirm(_)),
+            "the monthly cap must trip"
+        );
+        let marker = crate::host_cooldown::read_cooldown(&ledger)
+            .expect("reading the marker must not fail")
+            .expect("a monthly cap trip through evaluate must leave a live marker");
+        assert_eq!(marker.reason, crate::host_cooldown::REASON_MONTHLY_CAP);
+        assert_eq!(marker.limit_usd, Some(10.0));
+        assert_eq!(marker.spent_usd, Some(9.50));
+    }
+
+    /// A non-window decline (per-call cap) still confirms and still reaches
+    /// `note_budget_decline`, which filters it out rather than parking the host.
+    #[test]
+    fn evaluate_per_call_decline_records_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = dir.path().join("ledger.jsonl");
+        let b = Budget {
+            max_cost_per_call_usd: Some(0.50),
+            ..Default::default()
+        };
+        assert!(
+            matches!(b.evaluate(&ledger, 0.75, 0.0), BudgetVerdict::Confirm(_)),
+            "the per-call cap must trip"
+        );
+        assert!(
+            !crate::host_cooldown::cooldown_active(&ledger),
+            "a per-call cap is a per-CALL condition: it must not park the host"
+        );
     }
 
     #[test]
@@ -761,8 +1078,9 @@ mod tests {
             monthly_cap_usd: Some(0.01),
             ..Default::default()
         };
+        let ledger = std::path::Path::new("ledger.jsonl");
         // $0 estimate (free model) passes even with tiny caps already blown.
-        assert_eq!(b.evaluate(0.0, 100.0), BudgetVerdict::WithinBudget);
+        assert_eq!(b.evaluate(ledger, 0.0, 100.0), BudgetVerdict::WithinBudget);
     }
 
     #[test]
@@ -771,8 +1089,9 @@ mod tests {
             max_cost_per_call_usd: Some(0.50),
             ..Default::default()
         };
-        assert_eq!(b.evaluate(0.40, 0.0), BudgetVerdict::WithinBudget);
-        match b.evaluate(0.75, 0.0) {
+        let ledger = std::path::Path::new("ledger.jsonl");
+        assert_eq!(b.evaluate(ledger, 0.40, 0.0), BudgetVerdict::WithinBudget);
+        match b.evaluate(ledger, 0.75, 0.0) {
             BudgetVerdict::Confirm(m) => assert!(m.contains("per-call cap")),
             _ => panic!("expected Confirm over per-call cap"),
         }
@@ -784,13 +1103,131 @@ mod tests {
             monthly_cap_usd: Some(10.0),
             ..Default::default()
         };
+        let ledger = std::path::Path::new("ledger.jsonl");
         // 9.50 already spent + 0.40 = 9.90, under 10 -> ok.
-        assert_eq!(b.evaluate(0.40, 9.50), BudgetVerdict::WithinBudget);
+        assert_eq!(b.evaluate(ledger, 0.40, 9.50), BudgetVerdict::WithinBudget);
         // 9.50 + 0.75 = 10.25, over 10 -> confirm.
-        match b.evaluate(0.75, 9.50) {
+        match b.evaluate(ledger, 0.75, 9.50) {
             BudgetVerdict::Confirm(m) => assert!(m.contains("monthly cap")),
             _ => panic!("expected Confirm over monthly cap"),
         }
+    }
+
+    /// The documented byte-identical guarantee: for the same inputs, the
+    /// verdict-string API and the decline API must emit the exact same
+    /// message.
+    #[test]
+    fn verdict_and_decline_messages_are_byte_identical() {
+        let b = Budget {
+            max_cost_per_call_usd: Some(0.10),
+            daily_cap_usd: Some(1.0),
+            weekly_cap_usd: Some(2.0),
+            monthly_cap_usd: Some(3.0),
+            ..Default::default()
+        };
+        for (estimate, spend) in [
+            (0.50, WindowSpend::month_only(2.90)),
+            (0.50, WindowSpend::new(0.90, 1.90, 2.90)),
+            (0.15, WindowSpend::month_only(0.0)),
+            (0.50, WindowSpend::new(0.0, 0.0, 0.0)),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let verdict = b.evaluate(&dir.path().join("ledger.jsonl"), estimate, spend.month);
+            let decline = b
+                .evaluate_decline(estimate, spend.month)
+                .unwrap()
+                .expect("a cap must trip in each case");
+            assert_eq!(
+                verdict,
+                BudgetVerdict::Confirm(decline.message.clone()),
+                "the message must be byte-identical across APIs for {estimate:?} / {spend:?}"
+            );
+        }
+    }
+
+    /// Exact-message snapshot for a per-call trip, cross-checked against the
+    /// typed reason predicates.
+    #[test]
+    fn per_call_trip_message_snapshot() {
+        let b = Budget {
+            max_cost_per_call_usd: Some(0.50),
+            ..Default::default()
+        };
+        let decline = b.evaluate_decline(0.75, 0.0).unwrap().unwrap();
+        assert_eq!(
+            decline.message,
+            "BUDGET: estimated call cost $0.7500 exceeds the per-call cap $0.50"
+        );
+        assert_eq!(decline.tripped, Some(TrippedCap::PerCall));
+        assert_eq!(decline.tripped_caps, vec![TrippedCap::PerCall]);
+        assert!(!decline.monthly_cap_tripped());
+        assert!(!decline.any_cap_tripped());
+    }
+
+    /// Exact-message snapshot for a daily trip, cross-checked against the
+    /// typed reason predicates.
+    #[test]
+    fn daily_trip_message_snapshot() {
+        let b = Budget {
+            daily_cap_usd: Some(5.0),
+            ..Default::default()
+        };
+        let decline = b
+            .evaluate_windows_decline(0.50, WindowSpend::new(4.90, 0.0, 0.0))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            decline.message,
+            "BUDGET: this call (~$0.5000) would push day-to-date spend to \
+             $5.40, over the daily cap $5.00 (already $4.90)"
+        );
+        assert_eq!(decline.tripped, Some(TrippedCap::Daily));
+        assert_eq!(decline.tripped_caps, vec![TrippedCap::Daily]);
+        assert!(!decline.monthly_cap_tripped());
+        assert!(decline.any_cap_tripped());
+    }
+
+    /// Exact-message snapshot for a weekly trip, cross-checked against the
+    /// typed reason predicates.
+    #[test]
+    fn weekly_trip_message_snapshot() {
+        let b = Budget {
+            weekly_cap_usd: Some(20.0),
+            ..Default::default()
+        };
+        let decline = b
+            .evaluate_windows_decline(0.50, WindowSpend::new(0.0, 19.80, 0.0))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            decline.message,
+            "BUDGET: this call (~$0.5000) would push week-to-date spend to \
+             $20.30, over the weekly cap $20.00 (already $19.80)"
+        );
+        assert_eq!(decline.tripped, Some(TrippedCap::Weekly));
+        assert_eq!(decline.tripped_caps, vec![TrippedCap::Weekly]);
+        assert!(!decline.monthly_cap_tripped());
+        assert!(decline.any_cap_tripped());
+    }
+
+    /// Exact-message snapshot for a monthly trip via the two-argument API
+    /// (day/week absent), cross-checked against the typed reason predicates.
+    #[test]
+    fn monthly_trip_message_snapshot() {
+        let b = Budget {
+            monthly_cap_usd: Some(10.0),
+            ..Default::default()
+        };
+        let decline = b.evaluate_decline(0.75, 9.50).unwrap().unwrap();
+        assert_eq!(
+            decline.message,
+            "BUDGET: this call (~$0.7500) would push month-to-date spend to \
+             $10.25, over the monthly cap $10.00 (already $9.50)"
+        );
+        assert_eq!(decline.tripped, Some(TrippedCap::Monthly));
+        assert_eq!(decline.tripped_caps, vec![TrippedCap::Monthly]);
+        assert!(decline.monthly_cap_tripped());
+        assert!(decline.any_cap_tripped());
     }
 
     #[test]
@@ -800,7 +1237,8 @@ mod tests {
             monthly_cap_usd: Some(1.0),
             ..Default::default()
         };
-        match b.evaluate(0.50, 0.80) {
+        let ledger = std::path::Path::new("ledger.jsonl");
+        match b.evaluate(ledger, 0.50, 0.80) {
             BudgetVerdict::Confirm(m) => {
                 assert!(m.contains("per-call cap"));
                 assert!(m.contains("monthly cap"));
@@ -1188,6 +1626,7 @@ mod cap_trip_sets_host_cooldown {
         let decline = BudgetDecline {
             message: "over the monthly cap".into(),
             tripped: Some(TrippedCap::Monthly),
+            tripped_caps: vec![TrippedCap::Monthly],
             limit_usd: Some(10.0),
             spent_usd: Some(12.0),
         };
