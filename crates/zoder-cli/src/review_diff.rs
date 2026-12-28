@@ -584,7 +584,13 @@ pub fn build_diff_map(diff: &str) -> String {
         let mut renames: BTreeSet<(String, String)> = BTreeSet::new();
         for d in &del_defs {
             for a in &add_defs {
-                if a != d && a.contains(d.as_str()) && d.len() >= 3 {
+                // Match when either name contains the other (e.g., new contains old, or old contains new)
+                // and both are at least 3 chars to avoid trivial matches
+                if a != d
+                    && (a.contains(d.as_str()) || d.contains(a.as_str()))
+                    && d.len() >= 3
+                    && a.len() >= 3
+                {
                     renames.insert((d.clone(), a.clone()));
                 }
             }
@@ -1451,6 +1457,17 @@ mod tests {
             "{map}"
         );
         assert!(map.contains("new_name"), "{map}");
+
+        // Test reverse rename detection: longer deleted name containing shorter added name
+        let d2 = diff_file(
+            "src/reverse.c",
+            "@@ -1 +1 @@\n-static int long_function_name_here(void)\n+static int short_fn(void)\n",
+        );
+        let map2 = build_diff_map(&d2);
+        assert!(
+            map2.contains("rename long_function_name_here -> short_fn"),
+            "{map2}"
+        );
     }
 
     #[test]
