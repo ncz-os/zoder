@@ -4741,23 +4741,27 @@ mod tests {
     /// Forget everything a test told the global registries, so one test's
     /// unreachable session cannot leak into the next one's teardown.
     fn forget_session(id: &str) {
+        let key = session_key(id);
         SESSIONS
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .retain(|s| s != id);
+            .retain(|s| s != key);
         CANCELLED
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .remove(id);
+            .remove(key);
         UNREACHABLE
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .remove(id);
-        SETTLED.lock().unwrap_or_else(|e| e.into_inner()).remove(id);
+            .remove(key);
+        SETTLED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(key);
         UNIDENTIFIED_DAEMON
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .remove(id);
+            .remove(key);
     }
 
     /// Only a "no listener exists" errno proves the engine is gone. Every
@@ -7232,6 +7236,8 @@ mod tests {
         );
         assert_eq!(unreachable_session_count(), 0);
         assert_eq!(unidentified_daemon_count(), 0);
+        assert!(!engine_cancelled("normalise-me"), "and CANCELLED");
+        assert!(!engine_unreachable("normalise-me"), "and UNREACHABLE");
         assert!(
             !SESSIONS
                 .lock()
