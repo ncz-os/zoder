@@ -4769,6 +4769,10 @@ mod tests {
             .unwrap_or_else(|e| e.into_inner())
             .remove(id);
         SETTLED.lock().unwrap_or_else(|e| e.into_inner()).remove(id);
+        UNIDENTIFIED_DAEMON
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(id);
     }
 
     /// Only a "no listener exists" errno proves the engine is gone. Every
@@ -7221,18 +7225,22 @@ mod tests {
         );
 
         forget_session("normalise-me");
-        CANCELLED
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove("normalise-me");
-        UNREACHABLE
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove("normalise-me");
-        UNIDENTIFIED_DAEMON
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove("normalise-me");
+        assert!(
+            !session_settled("normalise-me"),
+            "and `forget_session` clears SETTLED"
+        );
+        assert!(
+            !daemon_unidentified("normalise-me"),
+            "and UNIDENTIFIED_DAEMON"
+        );
+        assert!(
+            !SESSIONS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .any(|s| s == "normalise-me"),
+            "and SESSIONS"
+        );
     }
 
     /// The async exit path's own snapshot excludes settled sessions.
