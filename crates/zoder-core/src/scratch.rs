@@ -169,7 +169,8 @@ impl std::error::Error for ScratchRemovalCancelled {}
 /// context of a plain message, so `err.chain()` carries the marker and
 /// callers can distinguish a cancelled (partial) removal from a complete one.
 fn scratch_removal_cancelled() -> anyhow::Error {
-    anyhow::Error::from(ScratchRemovalCancelled).context("scratch removal cancelled: the directory tree is only partially deleted")
+    anyhow::Error::from(ScratchRemovalCancelled)
+        .context("scratch removal cancelled: the directory tree is only partially deleted")
 }
 
 /// Whether an error chain carries the [`ScratchRemovalCancelled`] marker.
@@ -1078,8 +1079,7 @@ impl ScratchDir {
                 // release the claim so a later call retries, record the
                 // failure, and return it. Never a false success.
                 self.settled.store(false, Ordering::SeqCst);
-                self.disposition =
-                    Some(format!("{disposition_prefix} (transition failed: {e})"));
+                self.disposition = Some(format!("{disposition_prefix} (transition failed: {e})"));
                 LeaseTransitionOutcome::Failed {
                     corrupt: false,
                     error: e,
