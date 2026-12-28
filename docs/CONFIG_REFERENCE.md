@@ -333,7 +333,16 @@ zoder scratch reap-command --level <normal|preemptive|emergency> \
    immediately when the handle settles, and its final read-modify-write completes under the
    lease flock before the terminal state is recorded. A dropped handle records a FAILURE, never
    a success.
-8. **Keep TTL**: Keeps age from the moment they were KEPT (`kept_unix` in the lease), not from
+8. **Unified Transition Outcomes**: The heartbeat read-modify-write
+   (`ScratchDir::check_lease_transition`), the compare-exchange claim behind
+   `dispose`/`keep` (`ScratchDir::claim_transition`), and background-removal
+   errors (`LeaseTransitionOutcome::from_removal_error`) classify through one
+   shared `LeaseTransitionOutcome` enum: `Adopted`, `Terminal`,
+   `OwnershipLost`, `Cancelled`, `Failed`, or `InProgress`. Callers get
+   identical semantics from every transition path; a chain carrying the typed
+   `ScratchRemovalCancelled` marker (what `is_removal_cancelled` detects)
+   maps to `Cancelled` rather than to a genuine failure.
+9. **Keep TTL**: Keeps age from the moment they were KEPT (`kept_unix` in the lease), not from
    when the run started; a long run kept at the end is not reaped immediately.
 
 ### Backend

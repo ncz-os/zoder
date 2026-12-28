@@ -94,6 +94,7 @@ fn is_import(trimmed: &str) -> bool {
         "use ",
         "pub use ",
         "import ",
+        "import(",
         "from ",
         "#include",
         "extern crate ",
@@ -439,15 +440,115 @@ fn is_noise_symbol(name: &str) -> bool {
     )
 }
 
+/// True when `line` opens a Go grouped import (`import (`). Single-line Go
+/// imports (`import "fmt"`) are plain `import ` lines instead.
+pub(crate) fn is_go_import_block_start(line: &str) -> bool {
+    let code = line.split("//").next().unwrap_or(line).trim();
+    if let Some(rest) = code.strip_prefix("import") {
+        if !rest.starts_with([' ', '\t', '(']) {
+            return false;
+        }
+        let rest = rest.trim();
+        rest == "(" || (rest.starts_with('(') && !rest.contains('"') && !rest.contains('\''))
+    } else {
+        false
+    }
+}
+
+/// Names bound by a Go import spec: the rest after `import ` on a single-line
+/// import (`"fmt"`, `alias "a/b/pkg"`) or one inner line of a grouped import.
+/// Returns `None` when the spec is not a Go shape, so the caller falls through
+/// to Python/JS parsing. Blank (`_`) and dot (`.`) imports, the `import (`
+/// block marker, and JS side-effect paths (`./x`, `/x`) bind nothing.
+pub(crate) fn go_import_bindings(spec: &str) -> Option<Vec<String>> {
+    let code = spec
+        .split("//")
+        .next()
+        .unwrap_or(spec)
+        .trim()
+        .trim_end_matches([';', ','])
+        .trim();
+    if code.is_empty() || code == "(" || code == ")" {
+        return Some(Vec::new());
+    }
+    if code.contains('=')
+        || code.contains('(')
+        || code.contains(')')
+        || code.contains(':')
+        || code.contains('{')
+        || code.contains('*')
+        || code.contains(" from ")
+    {
+        return None;
+    }
+    let tokens: Vec<&str> = code.split_whitespace().collect();
+    if tokens.is_empty() || tokens.len() > 2 {
+        return None;
+    }
+    let path_token = tokens[tokens.len() - 1];
+    if !(path_token.len() >= 2
+        && ((path_token.starts_with('"') && path_token.ends_with('"'))
+            || (path_token.starts_with('\'') && path_token.ends_with('\''))))
+    {
+        return None;
+    }
+    let inner = path_token[1..path_token.len() - 1].trim();
+    if inner.is_empty() {
+        return Some(Vec::new());
+    }
+    if inner.starts_with('.') || inner.starts_with('/') {
+        return Some(Vec::new());
+    }
+    if tokens.len() == 2 {
+        let alias = tokens[0];
+        if alias == "_" || alias == "." {
+            return Some(Vec::new());
+        }
+        if alias.is_empty()
+            || !alias.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            || !alias
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        {
+            return None;
+        }
+        if alias.len() >= 2 && !is_noise_symbol(alias) {
+            return Some(vec![alias.to_string()]);
+        }
+        return Some(Vec::new());
+    }
+    let pkg = inner.rsplit('/').next().unwrap_or(inner).trim();
+    if pkg.is_empty() {
+        return Some(Vec::new());
+    }
+    if pkg.len() >= 2
+        && !is_noise_symbol(pkg)
+        && pkg.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    {
+        Some(vec![pkg.to_string()])
+    } else {
+        Some(Vec::new())
+    }
+}
+
 /// Names imported by one line: Rust `use` (including braces and `as`),
-/// Python/JS `import`/`from ... import`, and C `#include` stems.
+/// Python/JS `import`/`from ... import`, JS `export ... from` re-exports,
+/// Go single-line imports, and C `#include` stems.
 ///
 /// The alias form and the dotted module form both count:
 /// `import datetime as dt` binds `datetime` AND `dt`, `import urllib.request`
 /// binds `urllib` AND `urllib.request`, and `from x import (y, z)` lists the
 /// parenthesised names. A trailing `,` or a dangling `(` (a Python import that
 /// continues on the next line) is tolerated: the `from x import (` line binds
-/// `x`, and `from x import (y, z)` binds `y` and `z`.
+/// `x`, and `from x import (y, z)` binds `y` and `z`. A JS `import ... from`
+/// line binds only the names before `from` (a default import, a `* as`
+/// namespace, a braced list): the quoted module path after `from` is not a
+/// binding. A JS `export { a, b as c } from` line binds the names it carries;
+/// `export * from` carries every name of its target and binds none by itself.
+/// A Go `import "fmt"` line binds `fmt` (the last path segment);
+/// `import alias "a/b/pkg"` binds `alias`; blank (`_`), dot (`.`), and
+/// `import (` block markers bind nothing.
 pub(crate) fn imported_names(line: &str) -> Vec<String> {
     let t = line.trim().trim_end_matches([';', ',', '(', ')']);
     let mut out: Vec<String> = Vec::new();
@@ -483,6 +584,30 @@ pub(crate) fn imported_names(line: &str) -> Vec<String> {
             push_unique(out, alias);
         }
     }
+    // Names before `from` on a JS `import` / `export ... from` line: a
+    // default import (`helpers`), a namespace (`* as helpers`), a braced
+    // list (`{ build, run as go }`), or a mix (`def, { a }`). Either side
+    // of `as` counts, matching the alias leniency of `add_python_target`.
+    // A bare `*` binds nothing: the wildcard is resolved against the
+    // target module by the caller instead.
+    fn add_js_names(names: &str, out: &mut Vec<String>) {
+        for target in names.split(',') {
+            let target = target.trim().trim_matches(['{', '}', ';']);
+            let target = target.trim();
+            if target.is_empty() || target == "*" {
+                continue;
+            }
+            if let Some((module, alias)) = target.split_once(" as ") {
+                for word in identifiers(module).into_iter().chain(identifiers(alias)) {
+                    push_unique(out, word);
+                }
+            } else {
+                for word in identifiers(target) {
+                    push_unique(out, word);
+                }
+            }
+        }
+    }
     if let Some(rest) = t
         .strip_prefix("pub use ")
         .or_else(|| t.strip_prefix("use "))
@@ -499,20 +624,45 @@ pub(crate) fn imported_names(line: &str) -> Vec<String> {
         for name in names.split(',') {
             add_python_target(name.trim_matches(['(', ')', '[', ']']), &mut out);
         }
+    } else if t == "import" {
+        // `import(` block start with no space: binds nothing.
     } else if let Some(rest) = t.strip_prefix("import ") {
         // `import a.b` binds `a` and `a.b`; `import a.b as c` also binds `c`.
         // The trailing segment (`b`) is NOT a binding in Python, so a dotted
-        // target contributes only its prefixes. A JS import list
-        // (`import { build, run as go } from './x'`) is braced, and there the
-        // named bindings (including `as` aliases) all count.
-        let braced = rest.contains('{');
-        for target in rest.split(',') {
-            add_python_target(target, &mut out);
-        }
-        if braced {
-            for word in identifiers(rest) {
-                push_unique(&mut out, word);
+        // target contributes only its prefixes.
+        if let Some((names, _)) = rest.split_once(" from ") {
+            // A JS `import ... from` line: only the names before `from`
+            // bind (a default import, a `* as` namespace, a braced list).
+            // The quoted module path after `from` is never a binding, so it
+            // is dropped before parsing; otherwise the path pollutes every
+            // name (`helpers from './helpers'`).
+            add_js_names(names, &mut out);
+        } else if let Some(bindings) = go_import_bindings(rest) {
+            // A Go single-line import (`import "fmt"`, `import alias "p"`):
+            // the package or alias binds. Blank/dot imports, the `import (`
+            // block marker, and JS side-effect paths bind nothing.
+            for binding in bindings {
+                push_unique(&mut out, &binding);
             }
+        } else {
+            let braced = rest.contains('{');
+            for target in rest.split(',') {
+                add_python_target(target, &mut out);
+            }
+            if braced {
+                for word in identifiers(rest) {
+                    push_unique(&mut out, word);
+                }
+            }
+        }
+    } else if let Some(rest) = t.strip_prefix("export ") {
+        // A JS re-export (`export { a, b as c } from './m'`) binds the
+        // names it carries. `export * from` names nothing by itself (the
+        // wildcard is resolved against the target module instead), and a
+        // plain `export { a }` / `export const` / `export function` declares
+        // or names locals rather than importing, so neither binds here.
+        if let Some((names, _)) = rest.split_once(" from ") {
+            add_js_names(names, &mut out);
         }
     } else if let Some(rest) = t.strip_prefix("#include") {
         let rest = rest.trim().trim_matches(['<', '>', '"']);
@@ -995,5 +1145,60 @@ mod tests {
         assert!(imported_names("from helpers import LIMIT, OTHER").contains(&"LIMIT".into()));
         assert!(imported_names("import { build, run as go } from './x'").contains(&"go".into()));
         assert!(imported_names("#include \"limits.h\"").contains(&"limits".into()));
+    }
+
+    #[test]
+    fn imported_names_cover_js_from_and_reexport_shapes() {
+        // Only the names before `from` bind; the module path never does.
+        assert_eq!(
+            imported_names("import helpers from './helpers';"),
+            vec!["helpers"]
+        );
+        assert_eq!(
+            imported_names("import * as helpers from './helpers';"),
+            vec!["helpers"]
+        );
+        assert_eq!(
+            imported_names("import main, { alpha, beta as gamma } from './x';"),
+            vec!["main", "alpha", "beta", "gamma"]
+        );
+        // A named re-export binds the names it carries; a star re-export
+        // binds none by itself, and a plain `export` declares locals.
+        assert_eq!(
+            imported_names("export { alpha, beta as gamma } from './x';"),
+            vec!["alpha", "beta", "gamma"]
+        );
+        assert!(imported_names("export * from './x';").is_empty());
+        assert!(imported_names("export * as ns from './x';").contains(&"ns".into()));
+        assert!(imported_names("export const LIMIT = 3;").is_empty());
+        assert!(imported_names("export function run() {}").is_empty());
+    }
+
+    #[test]
+    fn imported_names_cover_go_single_line_shapes() {
+        assert_eq!(imported_names("import \"fmt\""), vec!["fmt"]);
+        assert_eq!(
+            imported_names("import \"github.com/example/pkg\""),
+            vec!["pkg"]
+        );
+        assert_eq!(imported_names("import myfmt \"fmt\""), vec!["myfmt"]);
+        assert!(imported_names("import _ \"fmt\"").is_empty());
+        assert!(imported_names("import . \"fmt\"").is_empty());
+        assert!(imported_names("import (").is_empty());
+        assert!(imported_names("import(").is_empty());
+        assert!(imported_names("import \"./helpers\";").is_empty());
+        assert!(imported_names("import os").contains(&"os".to_string()));
+        assert!(is_go_import_block_start("import ("));
+        assert!(is_go_import_block_start("import("));
+        assert!(!is_go_import_block_start("import \"fmt\""));
+        assert_eq!(
+            go_import_bindings("\"os\"").as_deref(),
+            Some(["os".to_string()].as_slice())
+        );
+        assert_eq!(
+            go_import_bindings("myfmt \"fmt\"").as_deref(),
+            Some(["myfmt".to_string()].as_slice())
+        );
+        assert!(go_import_bindings("os").is_none());
     }
 }
