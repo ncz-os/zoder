@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "generated": "2026-12-27",
+  "generated": "2026-12-28",
   "source": "litellm+openrouter (public) + ncz peak-pricing overlay",
   "models": {
     "abliteration/abliterated-model": {
@@ -620,8 +620,8 @@
       "output_usd_per_mtok": 3.0
     },
     "amazon/ergo-1.0:batch": {
-      "input_usd_per_mtok": 0.48500000000000004,
-      "output_usd_per_mtok": 1.466
+      "input_usd_per_mtok": 0.5,
+      "output_usd_per_mtok": 1.337
     },
     "amazon/ergo-1.0:tee": {
       "input_usd_per_mtok": 1.5999999999999999,
@@ -7789,8 +7789,8 @@
       "cache_read_usd_per_mtok": 1.0
     },
     "cognitivecomputations/dolphin-mistral-24b-venice-edition": {
-      "input_usd_per_mtok": 0.09999999999999999,
-      "output_usd_per_mtok": 0.44999999999999996
+      "input_usd_per_mtok": 0.19999999999999998,
+      "output_usd_per_mtok": 0.8999999999999999
     },
     "cohere.command-light-text-v14": {
       "input_usd_per_mtok": 0.3,
@@ -10030,11 +10030,11 @@
       }
     },
     "deepseek/deepseek-v4.1-flash-1017": {
-      "input_usd_per_mtok": 0.04,
-      "output_usd_per_mtok": 0.3,
+      "input_usd_per_mtok": 0.098,
+      "output_usd_per_mtok": 0.29400000000000004,
       "off_peak": {
-        "input_usd_per_mtok": 0.02,
-        "output_usd_per_mtok": 0.15,
+        "input_usd_per_mtok": 0.049,
+        "output_usd_per_mtok": 0.147,
         "window_start_utc_min": 990,
         "window_end_utc_min": 30
       }
@@ -10070,11 +10070,11 @@
       }
     },
     "deepseek/deepseek-v4.1-flash-1214:batch": {
-      "input_usd_per_mtok": 0.02,
-      "output_usd_per_mtok": 0.119,
+      "input_usd_per_mtok": 0.023,
+      "output_usd_per_mtok": 0.135,
       "off_peak": {
-        "input_usd_per_mtok": 0.01,
-        "output_usd_per_mtok": 0.0595,
+        "input_usd_per_mtok": 0.0115,
+        "output_usd_per_mtok": 0.0675,
         "window_start_utc_min": 990,
         "window_end_utc_min": 30
       }
@@ -14433,8 +14433,8 @@
       "output_usd_per_mtok": 0.09999999999999999
     },
     "google/gemma-4-26b-a4b-it": {
-      "input_usd_per_mtok": 0.056249999999999994,
-      "output_usd_per_mtok": 0.16875
+      "input_usd_per_mtok": 0.075,
+      "output_usd_per_mtok": 0.22499999999999998
     },
     "google/gemma-4-26b-a4b-it:free": {
       "input_usd_per_mtok": 0.0,
@@ -15189,8 +15189,8 @@
       "cache_read_usd_per_mtok": 0.02
     },
     "inclusionai/ling-3.1-flash": {
-      "input_usd_per_mtok": 0.075,
-      "output_usd_per_mtok": 0.22499999999999998
+      "input_usd_per_mtok": 0.39999999999999997,
+      "output_usd_per_mtok": 1.2
     },
     "inclusionai/ling-3.2-air": {
       "input_usd_per_mtok": 0.5,
@@ -18453,8 +18453,8 @@
       "output_usd_per_mtok": 0.0
     },
     "nvidia/nemotron-3.5-lightning": {
-      "input_usd_per_mtok": 0.024999999999999998,
-      "output_usd_per_mtok": 0.09999999999999999
+      "input_usd_per_mtok": 0.049999999999999996,
+      "output_usd_per_mtok": 0.16
     },
     "nvidia/nemotron-3.5-lightning:free": {
       "input_usd_per_mtok": 0.0,
@@ -20659,8 +20659,8 @@
       "output_usd_per_mtok": 6.0
     },
     "qwen/qwen3.8-27b": {
-      "input_usd_per_mtok": 0.04,
-      "output_usd_per_mtok": 2.3
+      "input_usd_per_mtok": 0.06,
+      "output_usd_per_mtok": 1.96
     },
     "qwen/qwen3.8-27b:batch": {
       "input_usd_per_mtok": 0.16,
@@ -22917,15 +22917,15 @@
       }
     },
     "together_ai/deepseek-ai/DeepSeek-V4.1-Flash-1214-spot": {
-      "input_usd_per_mtok": 0.06,
-      "output_usd_per_mtok": 0.24,
-      "cache_read_usd_per_mtok": 0.0012,
+      "input_usd_per_mtok": 0.075,
+      "output_usd_per_mtok": 0.3,
+      "cache_read_usd_per_mtok": 0.0015,
       "off_peak": {
-        "input_usd_per_mtok": 0.03,
-        "output_usd_per_mtok": 0.12,
+        "input_usd_per_mtok": 0.0375,
+        "output_usd_per_mtok": 0.15,
         "window_start_utc_min": 990,
         "window_end_utc_min": 30,
-        "cache_read_usd_per_mtok": 0.0006
+        "cache_read_usd_per_mtok": 0.00075
       }
     },
     "together_ai/elorian-labs/glimpse-1.0": {
