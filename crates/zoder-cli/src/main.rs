@@ -19641,8 +19641,8 @@ async fn cmd_pricing(action: &PricingCmd, json: bool) -> anyhow::Result<()> {
                     println!("{model}");
                     println!("  input    : ${:.3}/Mtok", p.input_usd_per_mtok);
                     println!("  output   : ${:.3}/Mtok", p.output_usd_per_mtok);
-                    if p.cache_read_usd_per_mtok > 0.0 {
-                        println!("  cache rd : ${:.3}/Mtok", p.cache_read_usd_per_mtok);
+                    if let Some(cache_read) = p.cache_read_usd_per_mtok {
+                        println!("  cache rd : ${:.3}/Mtok", cache_read);
                     }
                     if p.cache_write_usd_per_mtok > 0.0 {
                         println!("  cache wr : ${:.3}/Mtok", p.cache_write_usd_per_mtok);
@@ -27183,7 +27183,7 @@ mod ledger_call_cost_tests {
                 usd_per_mtok: 0.0,
                 input_usd_per_mtok: 1.0,
                 output_usd_per_mtok: 2.0,
-                cache_read_usd_per_mtok: 0.1,
+                cache_read_usd_per_mtok: Some(0.1),
                 ..Default::default()
             },
         );
