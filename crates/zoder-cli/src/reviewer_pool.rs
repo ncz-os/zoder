@@ -4,6 +4,10 @@
 //! its route by latency, but the route stays reachable as a last resort: hosts
 //! that review rarely would otherwise have an empty pool exactly when the
 //! primary fails.
+//!
+//! Fail-closed: records with missing timestamps, non-finite latency, wrong
+//! provider binding, or breaker/skip classification are excluded even when a
+//! route nominally matches. Only records that pass every check contribute.
 
 use zoder_core::{Classification, HealthStore};
 
@@ -14,6 +18,18 @@ pub(crate) const MAX_HEALTH_AGE_SECS: i64 = 3600;
 /// retain the configured order); routes last verified longer ago follow in the
 /// configured order. Unknown and failed routes stay out until a call or probe
 /// succeeds; no arbitrary fallback is introduced.
+///
+/// Fail-closed rules:
+/// - `checked_at_unix` must be present and `<= now`.
+/// - `ewma_latency_ms` must be present, finite, and `>= 0.0`.
+/// - `provider_id` must match the route's provider exactly.
+/// - `classification` must be `Reachable`.
+/// - `consecutive_failures` must be 0.
+/// - Breaker must not be open and route must not be skipped by classification.
+///
+/// Records satisfying all rules are split into fresh (`now - checked <
+/// MAX_HEALTH_AGE_SECS`) and stale. Fresh records sort by latency ascending;
+/// stale records retain configured order and follow fresh ones.
 pub(crate) fn healthy_models(
     routes: &[(String, String)],
     health: &HealthStore,
@@ -25,6 +41,7 @@ pub(crate) fn healthy_models(
         .iter()
         .filter_map(|(provider, model)| Some((provider, model, health.models.get(model)?)))
     {
+        // Fail-closed: every check must pass.
         let (Some(checked), Some(latency)) = (record.checked_at_unix, record.ewma_latency_ms)
         else {
             continue;
@@ -92,6 +109,8 @@ mod tests {
             "unknown-class",
             "future",
             "nan",
+            "negative-latency",
+            "no-checked-time",
         ] {
             record(&mut health, model, 20.0);
         }
@@ -109,6 +128,16 @@ mod tests {
             .classification = Some(Classification::Unknown);
         health.models.get_mut("future").unwrap().checked_at_unix = Some(5000);
         health.models.get_mut("nan").unwrap().ewma_latency_ms = Some(f64::NAN);
+        health
+            .models
+            .get_mut("negative-latency")
+            .unwrap()
+            .ewma_latency_ms = Some(-1.0);
+        health
+            .models
+            .get_mut("no-checked-time")
+            .unwrap()
+            .checked_at_unix = None;
         let routes = [
             "missing",
             "wrong",
@@ -117,6 +146,8 @@ mod tests {
             "unknown-class",
             "future",
             "nan",
+            "negative-latency",
+            "no-checked-time",
         ]
         .map(|model| ("review-provider".into(), model.into()));
         assert!(healthy_models(&routes, &health, 4000).is_empty());
@@ -170,5 +201,23 @@ mod tests {
         assert!(healthy_models(&routes, &health, 1001).is_empty());
         record(&mut health, "model", 30.0);
         assert_eq!(healthy_models(&routes, &health, 1001), ["model"]);
+    }
+
+    #[test]
+    fn breaker_open_route_is_excluded_until_half_open_probe_succeeds() {
+        let mut health = HealthStore::default();
+        record(&mut health, "model", 20.0);
+        health.models.get_mut("model").unwrap().consecutive_failures = 5;
+        let routes = [("review-provider".into(), "model".into())];
+        assert!(
+            healthy_models(&routes, &health, 1001).is_empty(),
+            "breaker-open route must be excluded"
+        );
+        record(&mut health, "model", 30.0);
+        assert_eq!(
+            healthy_models(&routes, &health, 1001),
+            ["model"],
+            "successful probe after breaker opens must re-admit route"
+        );
     }
 }
