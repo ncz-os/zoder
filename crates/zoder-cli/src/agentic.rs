@@ -10218,16 +10218,16 @@ fn is_line_spec(tail: &str) -> bool {
 /// when there is reviewer evidence and every reviewer verdict is complete.
 /// Empty evidence (review errored or never ran) is absent data, and absent
 /// data stays incomplete.
-    fn iteration_review_complete(
-        reviewer_verdicts: &[serde_json::Value],
-        review: &ReviewOutput,
-    ) -> bool {
-        !reviewer_verdicts.is_empty()
-            && review.review_complete
-            && reviewer_verdicts
-                .iter()
-                .all(|v| v.get("complete").and_then(serde_json::Value::as_bool) == Some(true))
-    }
+pub(crate) fn iteration_review_complete(
+    reviewer_verdicts: &[serde_json::Value],
+    review: &ReviewOutput,
+) -> bool {
+    !reviewer_verdicts.is_empty()
+        && review.review_complete
+        && reviewer_verdicts
+            .iter()
+            .all(|v| v.get("complete").and_then(serde_json::Value::as_bool) == Some(true))
+}
 
 /// Do not expose an approving verdict when the recorded review is incomplete.
 fn enforce_loop_review_complete(
@@ -19233,7 +19233,7 @@ not run to max_iters"
             "total-failure aggregate must NOT be approve (Finding #14 regression)"
         );
         assert_eq!(
-            payload["review_complete"].as_bool(),
+            payload["complete"].as_bool(),
             Some(false),
             "payload must carry complete=false on total failure"
         );
@@ -19258,7 +19258,7 @@ not run to max_iters"
             agg, "comment",
             "an incomplete panel must not advertise aggregate approval"
         );
-        assert_eq!(payload["review_complete"].as_bool(), Some(false));
+        assert_eq!(payload["complete"].as_bool(), Some(false));
         assert_eq!(payload["requested"].as_u64(), Some(2));
         assert_eq!(payload["ok_models"].as_u64(), Some(1));
         assert_eq!(payload["failed_models"].as_u64(), Some(1));
@@ -19337,7 +19337,7 @@ not run to max_iters"
         let reviews = vec![ok_slot("solo", "comment")];
         let (_, all_failed, payload) = aggregate_review(&reviews, 0.0, 1, 1, 0);
         assert!(!all_failed);
-        assert_eq!(payload["review_complete"].as_bool(), Some(true));
+        assert_eq!(payload["complete"].as_bool(), Some(true));
     }
 
     /// Empty reviewer list is treated like a total failure (no real
@@ -19350,7 +19350,7 @@ not run to max_iters"
         let (agg, all_failed, payload) = aggregate_review(&[], 0.0, 0, 0, 0);
         assert!(all_failed);
         assert_ne!(agg, "approve");
-        assert_eq!(payload["review_complete"].as_bool(), Some(false));
+        assert_eq!(payload["complete"].as_bool(), Some(false));
     }
 
     // -----------------------------------------------------------------------
@@ -19998,9 +19998,13 @@ mod loop_resolution_tests {
         assert!(!decide_loop_resolution(&signals, true));
         let mut complete = ReviewOutput {
             verdict: "approve".into(),
+            review_complete: true,
             ..Default::default()
         };
-        assert!(enforce_loop_review_complete(&mut complete, &[json!({"complete": true})]));
+        assert!(enforce_loop_review_complete(
+            &mut complete,
+            &[json!({"complete": true})]
+        ));
         assert_eq!(complete.verdict, "approve");
     }
 
@@ -25852,7 +25856,7 @@ model_provider = "custom.nemotron35"
         assert_eq!(v["model"], "working-model/reviewer");
         assert_eq!(v["verdict"], "approve");
         assert_eq!(
-            v["review_complete"], true,
+            v["complete"], true,
             "every requested reviewer returned a structured verdict for every chunk"
         );
         assert!(
@@ -26927,14 +26931,23 @@ data: [DONE]\n\n";
         };
         assert!(!iteration_review_complete(&[], &review));
         assert!(iteration_review_complete(
-            &[json!({"model": "a", "complete": true}), json!({"model": "b", "complete": true})],
+            &[
+                json!({"model": "a", "complete": true}),
+                json!({"model": "b", "complete": true})
+            ],
             &review
         ));
         assert!(!iteration_review_complete(
-            &[json!({"model": "a", "complete": true}), json!({"model": "b", "complete": false})],
+            &[
+                json!({"model": "a", "complete": true}),
+                json!({"model": "b", "complete": false})
+            ],
             &review
         ));
-        assert!(!iteration_review_complete(&[json!({"model": "a"})], &review));
+        assert!(!iteration_review_complete(
+            &[json!({"model": "a"})],
+            &review
+        ));
     }
 
     #[test]
@@ -27243,7 +27256,7 @@ data: [DONE]\n\n";
         let (_, all_failed, payload) = aggregate_review(&slots, 0.0, 2, 1, 1);
         assert!(!all_failed);
         assert_eq!(
-            payload["review_complete"].as_bool(),
+            payload["complete"].as_bool(),
             Some(false),
             "one failed reviewer makes the panel PARTIAL, not complete"
         );
@@ -31869,10 +31882,6 @@ mod review_completeness_tests {
             "complete": true
         });
 
-        let review = ReviewOutput {
-            review_complete: true,
-            ..Default::default()
-        };
         assert!(iteration_review_complete(&[verdict_true], &review));
         assert!(!iteration_review_complete(&[verdict_false], &review));
         assert!(!iteration_review_complete(&[], &review));
