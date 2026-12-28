@@ -5565,6 +5565,12 @@ mod tests {
         }))
         .unwrap_err();
         assert!(err.to_string().contains("cap_gaurd"), "{err}");
+        let err = serde_json::from_value::<ProviderKnobDefaults>(serde_json::json!({
+            "cap_guard": 90.0,
+            "cap_gaurd": 91.0
+        }))
+        .unwrap_err();
+        assert!(err.to_string().contains("cap_gaurd"), "{err}");
         let err = serde_json::from_value::<RouteKnobOverride>(serde_json::json!({
             "provider": "openai_codex",
             "account_id": "a",
