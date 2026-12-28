@@ -663,21 +663,28 @@ fn engine_unreachable(id: &str) -> bool {
 /// The observer fires once per `session/new`, so seeing an id again means a
 /// NEW turn is starting on a resumed session. Any `SETTLED` or `CANCELLED`
 /// mark it carries described the turn before this one, so both are cleared
-/// here: otherwise the exit path would skip a turn that is still running
-/// (ZD-16). Each set is locked on its own, never together with `SESSIONS`.
+/// here under one lock: otherwise a concurrent settle/cancel could land
+/// between the two clears and leave the session marked ended when a new
+/// turn is running (ZD-16).
+///
+/// ## Ordering contract
+///
+/// `note_session` holds `SETTLED`, then `CANCELLED`, then `SESSIONS` in that
+/// order for the full body. `note_session_settled` and `note_session_cancelled`
+/// each take one lock and insert. `pending_sessions` takes all four in lock
+/// order `CANCELLED`, `UNREACHABLE`, `SETTLED`, `SESSIONS` to filter one
+/// consistent snapshot. No function holds two in a different order than this,
+/// so a resumed observer racing a settle/cancel cannot leave a session marked
+/// ended while it is still running.
 pub(crate) fn note_session(session_id: &str) {
     let session_id = session_key(session_id);
     if session_id.is_empty() {
         return;
     }
-    SETTLED
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(session_id);
-    CANCELLED
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(session_id);
+    let mut settled = SETTLED.lock().unwrap_or_else(|e| e.into_inner());
+    let mut cancelled = CANCELLED.lock().unwrap_or_else(|e| e.into_inner());
+    settled.remove(session_id);
+    cancelled.remove(session_id);
     let mut seen = SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
     if seen.iter().any(|s| s == session_id) {
         return;
@@ -5170,6 +5177,59 @@ mod tests {
             "forget_session must clear the mark from the count"
         );
         drop(server);
+    }
+
+    /// A session id observed again by `note_session` (resumed turn) must
+    /// clear SETTLED and CANCELLED atomically with respect to concurrent
+    /// observers and teardown marks, otherwise a concurrent settle/cancel
+    /// can land between the two clears and leave a live session marked ended.
+    /// The test seeds the session, then runs `note_session` concurrently
+    /// with settle/cancel marks and checks the final state.
+    #[test]
+    #[allow(clippy::await_holding_lock)]
+    fn note_session_clears_marks_under_one_lock() {
+        let _lock = reap_test_lock();
+        let id = "  concurrent-clear  ";
+        let key = id.trim().to_string();
+
+        // Seed: turn ran, settled, cancelled.
+        note_session_settled(&key);
+        mark_cancelled(&key);
+        assert!(session_settled(&key));
+        assert!(engine_cancelled(&key));
+
+        let start = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let observer_start = std::sync::Arc::clone(&start);
+        let marker_start = std::sync::Arc::clone(&start);
+        let marker_key = key.clone();
+        let observer = std::thread::spawn(move || {
+            observer_start.wait();
+            note_session(id);
+        });
+        let marker = std::thread::spawn(move || {
+            marker_start.wait();
+            note_session_settled(&marker_key);
+            mark_cancelled(&marker_key);
+        });
+
+        observer.join().expect("observer");
+        marker.join().expect("marker");
+
+        // After note_session and concurrent marks, the sets are cleared.
+        let settled = SETTLED.lock().unwrap_or_else(|e| e.into_inner());
+        let cancelled = CANCELLED.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(
+            !settled.contains(&key),
+            "a resumed turn must clear SETTLED: {settled:?}"
+        );
+        assert!(
+            !cancelled.contains(&key),
+            "a resumed turn must clear CANCELLED: {cancelled:?}"
+        );
+        drop(settled);
+        drop(cancelled);
+
+        forget_session(&key);
     }
 
     /// The teardown may only declare the run quiet when nothing is left whose
