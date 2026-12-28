@@ -10,11 +10,25 @@
 //! `zoder report`.
 
 use chrono::{DateTime, Datelike, Timelike, Utc};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
+
+/// Deserialize an optional nonnegative rate. A present NaN or infinity is
+/// rejected so an invalid catalog cannot reach the billing arithmetic.
+fn optional_nonnegative_f64<'de, D>(deserializer: D) -> Result<Option<f64>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = Option::<f64>::deserialize(deserializer)?;
+    match value {
+        Some(value) if value.is_finite() && value >= 0.0 => Ok(Some(value)),
+        Some(_) => Err(serde::de::Error::custom("invalid rate")),
+        None => Ok(None),
+    }
+}
 
 /// Monotonic per-process nonce so two overlapping `save()` calls in the same
 /// process never collide on the temp path. Combined with `std::process::id()`
@@ -98,8 +112,15 @@ pub struct ModelPrice {
     pub input_usd_per_mtok: f64,
     #[serde(default)]
     pub output_usd_per_mtok: f64,
-    #[serde(default)]
-    pub cache_read_usd_per_mtok: f64,
+    /// The cache-read rate in USD per 1M tokens, or `None` when the catalog
+    /// carries none. `Some(0.0)` explicitly means cache reads are free;
+    /// falling back to the miss rate is reserved for an absent rate.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "optional_nonnegative_f64"
+    )]
+    pub cache_read_usd_per_mtok: Option<f64>,
     #[serde(default)]
     pub cache_write_usd_per_mtok: f64,
     #[serde(default)]
@@ -130,11 +151,14 @@ pub struct OffPeak {
     pub input_usd_per_mtok: f64,
     #[serde(default)]
     pub output_usd_per_mtok: f64,
-    /// The cache-read rate inside the window. When it is absent the cache
-    /// hits are charged at the window's input rate: overcharging a call is
-    /// recoverable, undercharging it is not.
-    #[serde(default)]
-    pub cache_read_usd_per_mtok: f64,
+    /// The cache-read rate inside the window, or `None` when absent. In that
+    /// case hits bill at the window's input rate; `Some(0.0)` is explicitly free.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "optional_nonnegative_f64"
+    )]
+    pub cache_read_usd_per_mtok: Option<f64>,
     /// Minute-of-day UTC at which the off-peak window starts, inclusive.
     /// Range: `[0, 1439]`.
     #[serde(default)]
@@ -186,9 +210,15 @@ pub struct Peak {
     /// The rate for output tokens inside a peak window.
     #[serde(default)]
     pub output_usd_per_mtok: f64,
-    /// The rate for cache-hit input tokens inside a peak window.
-    #[serde(default)]
-    pub cache_read_usd_per_mtok: f64,
+    /// The rate for cache-hit input tokens inside a peak window, or `None`
+    /// when absent (hits bill at the window's input rate). `Some(0.0)` is
+    /// explicitly free.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "optional_nonnegative_f64"
+    )]
+    pub cache_read_usd_per_mtok: Option<f64>,
     /// The windows the premium applies in.
     #[serde(default)]
     pub windows: Vec<TimeWindow>,
@@ -275,9 +305,10 @@ impl ModelPrice {
     ///
     /// `tokens_in` is the provider's TOTAL input count, which INCLUDES the
     /// cache hits; `cache_hit_tokens` is the subset served from the cache.
-    /// The hits bill at the cache-read rate and the rest at the miss rate. A
-    /// catalog entry without a cache rate charges the hits at the miss rate:
-    /// overcharging a call is recoverable, undercharging it is not.
+    /// The hits bill at the cache-read rate and the rest at the miss rate. An
+    /// absent catalog rate charges the hits at the miss rate: overcharging a
+    /// call is recoverable, undercharging it is not. `Some(0.0)` is explicitly
+    /// free.
     pub fn cost_io_with_cache(
         &self,
         tokens_in: u64,
@@ -294,7 +325,8 @@ impl ModelPrice {
                 cache_hit_tokens,
                 self.input_usd_per_mtok,
                 self.output_usd_per_mtok,
-                self.cache_read_usd_per_mtok,
+                self.cache_read_usd_per_mtok
+                    .unwrap_or(self.input_usd_per_mtok),
             )
         } else {
             // Blended rate; use cost_with_rates to allow cache-hit reductions.
@@ -305,7 +337,7 @@ impl ModelPrice {
                 cache_hit_tokens,
                 self.usd_per_mtok,
                 self.usd_per_mtok,
-                self.cache_read_usd_per_mtok,
+                self.cache_read_usd_per_mtok.unwrap_or(self.usd_per_mtok),
             )
         }
     }
@@ -314,9 +346,10 @@ impl ModelPrice {
     /// `cache_rate` (the input rate when the catalog carries none) and the
     /// output tokens at `out_rate`.
     ///
-    /// SECURITY: The `hit_rate` is clamped to `in_rate` so that if a catalog
-    /// specifies a cache rate higher than the input rate (an invalid config),
-    /// it does not result in charging more for cache hits than for misses.
+    /// `cache_rate` is already resolved from an optional catalog field:
+    /// `None` falls back to `in_rate` at each call site, while `Some(0.0)`
+    /// remains an explicit free cache-read rate. Any present rate is clamped
+    /// to `in_rate` so malformed configuration cannot bill hits above misses.
     fn cost_with_rates(
         &self,
         tokens_in: u64,
@@ -330,11 +363,7 @@ impl ModelPrice {
         // count is clamped to the input count.
         let hits = cache_hit_tokens.min(tokens_in);
         let misses = tokens_in - hits;
-        let hit_rate = if cache_rate > 0.0 {
-            cache_rate.min(in_rate)
-        } else {
-            in_rate
-        };
+        let hit_rate = cache_rate.min(in_rate);
         let in_part = (misses as u128) as f64 * in_rate + (hits as u128) as f64 * hit_rate;
         let out_part = (tokens_out as u128) as f64 * out_rate;
         (in_part + out_part) / 1_000_000.0
@@ -365,7 +394,8 @@ impl ModelPrice {
                     cache_hit_tokens,
                     peak.input_usd_per_mtok,
                     peak.output_usd_per_mtok,
-                    peak.cache_read_usd_per_mtok,
+                    peak.cache_read_usd_per_mtok
+                        .unwrap_or(peak.input_usd_per_mtok),
                 );
             }
         }
@@ -378,7 +408,7 @@ impl ModelPrice {
                     cache_hit_tokens,
                     op.input_usd_per_mtok,
                     op.output_usd_per_mtok,
-                    op.cache_read_usd_per_mtok,
+                    op.cache_read_usd_per_mtok.unwrap_or(op.input_usd_per_mtok),
                 );
             }
         }
@@ -401,7 +431,7 @@ fn set_price_field(p: &mut ModelPrice, key: &str, n: f64) {
         "usd_per_mtok" => p.usd_per_mtok = n,
         "input_usd_per_mtok" => p.input_usd_per_mtok = n,
         "output_usd_per_mtok" => p.output_usd_per_mtok = n,
-        "cache_read_usd_per_mtok" => p.cache_read_usd_per_mtok = n,
+        "cache_read_usd_per_mtok" => p.cache_read_usd_per_mtok = Some(n),
         "cache_write_usd_per_mtok" => p.cache_write_usd_per_mtok = n,
         "reasoning_usd_per_mtok" => p.reasoning_usd_per_mtok = n,
         _ => {}
@@ -550,10 +580,15 @@ fn validate_model_price(
         // to $0). Treat a partial pair as NO off-peak so the call falls through
         // to the standard peak rate.
         if op_input > 0.0 && op_output > 0.0 {
+            let op_cache_read = op
+                .get("cache_read_usd_per_mtok")
+                .and_then(|v| v.as_f64())
+                .filter(|n| n.is_finite() && *n >= 0.0)
+                .map(|n| n.max(0.0));
             price.off_peak = Some(OffPeak {
                 input_usd_per_mtok: op_input,
                 output_usd_per_mtok: op_output,
-                cache_read_usd_per_mtok: num("cache_read_usd_per_mtok"),
+                cache_read_usd_per_mtok: op_cache_read,
                 window_start_utc_min: clamp_window_min(
                     op,
                     model_id,
@@ -601,10 +636,15 @@ fn validate_model_price(
             }
         }
         if !windows.is_empty() {
+            let cache_read = pk
+                .get("cache_read_usd_per_mtok")
+                .and_then(|v| v.as_f64())
+                .filter(|n| n.is_finite() && *n >= 0.0)
+                .map(|n| n.max(0.0));
             price.peak = Some(Peak {
                 input_usd_per_mtok: num("input_usd_per_mtok"),
                 output_usd_per_mtok: num("output_usd_per_mtok"),
-                cache_read_usd_per_mtok: num("cache_read_usd_per_mtok"),
+                cache_read_usd_per_mtok: cache_read,
                 windows,
             });
         }
@@ -1313,7 +1353,7 @@ mod tests {
             off_peak: Some(OffPeak {
                 input_usd_per_mtok: 0.14,
                 output_usd_per_mtok: 0.21,
-                cache_read_usd_per_mtok: 0.07,
+                cache_read_usd_per_mtok: Some(0.07),
                 window_start_utc_min: 990, // 16:30 UTC
                 window_end_utc_min: 30,    // 00:30 UTC (wraps midnight)
             }),
@@ -2133,7 +2173,7 @@ mod tests {
             off_peak: Some(OffPeak {
                 input_usd_per_mtok: 0.50,
                 output_usd_per_mtok: 0.0, // partial: output missing
-                cache_read_usd_per_mtok: 0.0,
+                cache_read_usd_per_mtok: Some(0.0),
                 window_start_utc_min: 0,
                 window_end_utc_min: 1440,
             }),
@@ -2191,7 +2231,7 @@ mod cache_aware_pricing_tests {
         ModelPrice {
             input_usd_per_mtok: input,
             output_usd_per_mtok: output,
-            cache_read_usd_per_mtok: cache,
+            cache_read_usd_per_mtok: Some(cache),
             ..Default::default()
         }
     }
@@ -2211,10 +2251,22 @@ mod cache_aware_pricing_tests {
     }
 
     #[test]
-    fn a_catalog_without_a_cache_rate_never_undercharges() {
-        let p = price(0.15, 0.60, 0.0);
+    fn an_absent_cache_rate_falls_back_to_the_input_rate() {
+        let p = ModelPrice {
+            input_usd_per_mtok: 0.15,
+            output_usd_per_mtok: 0.60,
+            cache_read_usd_per_mtok: None,
+            ..Default::default()
+        };
         let cost = p.cost_io_with_cache(1_000_000, 0, 1_000_000);
         assert!((cost - 0.15).abs() < 1e-12, "cost was {cost}");
+    }
+
+    #[test]
+    fn an_explicit_zero_cache_rate_is_free() {
+        let p = price(0.15, 0.60, 0.0);
+        let cost = p.cost_io_with_cache(1_000_000, 0, 1_000_000);
+        assert_eq!(cost, 0.0, "cost was {cost}");
     }
 
     #[test]
@@ -2225,12 +2277,45 @@ mod cache_aware_pricing_tests {
     }
 
     #[test]
+    fn a_zero_peak_cache_rate_remains_free() {
+        let mut p = price(0.15, 0.60, 0.003);
+        p.peak = Some(Peak {
+            input_usd_per_mtok: 0.30,
+            output_usd_per_mtok: 1.20,
+            cache_read_usd_per_mtok: Some(0.0),
+            windows: vec![TimeWindow {
+                window_start_utc_min: 0,
+                window_end_utc_min: 1440,
+                weekdays_only: false,
+            }],
+        });
+        let ts = Utc.with_ymd_and_hms(2026, 10, 27, 2, 0, 0).unwrap();
+        let cost = p.cost_io_at_ts(1_000_000, 0, 1_000_000, ts);
+        assert_eq!(cost, 0.0, "cost was {cost}");
+    }
+
+    #[test]
+    fn a_zero_off_peak_cache_rate_remains_free() {
+        let mut p = price(0.15, 0.60, 0.003);
+        p.off_peak = Some(OffPeak {
+            input_usd_per_mtok: 0.05,
+            output_usd_per_mtok: 0.20,
+            cache_read_usd_per_mtok: Some(0.0),
+            window_start_utc_min: 0,
+            window_end_utc_min: 1440,
+        });
+        let ts = Utc.with_ymd_and_hms(2026, 10, 27, 2, 0, 0).unwrap();
+        let cost = p.cost_io_at_ts(1_000_000, 0, 1_000_000, ts);
+        assert_eq!(cost, 0.0, "cost was {cost}");
+    }
+
+    #[test]
     fn a_peak_window_bills_the_peak_rates() {
         let mut p = price(0.15, 0.60, 0.003);
         p.peak = Some(Peak {
             input_usd_per_mtok: 0.30,
             output_usd_per_mtok: 1.20,
-            cache_read_usd_per_mtok: 0.006,
+            cache_read_usd_per_mtok: Some(0.006),
             windows: vec![TimeWindow {
                 window_start_utc_min: 60,
                 window_end_utc_min: 240,
@@ -2527,6 +2612,38 @@ mod pricing_source_metadata_tests {
     }
 
     #[test]
+    fn an_explicit_zero_cache_rate_round_trips_as_present() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pricing.json");
+        write_catalog(
+            &path,
+            br#"{
+    "models": {
+        "explicit-zero-cache": {
+            "input_usd_per_mtok": 1.0,
+            "output_usd_per_mtok": 2.0,
+            "cache_read_usd_per_mtok": 0.0
+        }
+    }
+}"#,
+        );
+
+        let catalog = PricingCatalog::load(&path);
+        let price = catalog
+            .lookup("explicit-zero-cache")
+            .expect("explicit-zero-cache must load");
+        assert_eq!(price.cache_read_usd_per_mtok, Some(0.0));
+        assert_eq!(price.cost_io_with_cache(1_000_000, 0, 1_000_000), 0.0);
+
+        catalog.save(&path).unwrap();
+        let resaved = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            resaved.contains("\"cache_read_usd_per_mtok\": 0.0"),
+            "save must preserve an explicit zero cache rate: {resaved}"
+        );
+    }
+
+    #[test]
     fn cache_hit_tokens_are_clamped_to_input_count() {
         let p = ModelPrice {
             input_usd_per_mtok: 1.0,
@@ -2543,12 +2660,12 @@ mod pricing_source_metadata_tests {
         let p_split = ModelPrice {
             input_usd_per_mtok: 1.0,
             output_usd_per_mtok: 1.0,
-            cache_read_usd_per_mtok: 0.5,
+            cache_read_usd_per_mtok: Some(0.5),
             ..Default::default()
         };
         let p_blended = ModelPrice {
             usd_per_mtok: 1.0,
-            cache_read_usd_per_mtok: 0.5,
+            cache_read_usd_per_mtok: Some(0.5),
             ..Default::default()
         };
 
@@ -2583,12 +2700,12 @@ mod pricing_source_metadata_tests {
         let p_split = ModelPrice {
             input_usd_per_mtok: 1.0,
             output_usd_per_mtok: 1.0,
-            cache_read_usd_per_mtok: 0.5,
+            cache_read_usd_per_mtok: Some(0.5),
             ..Default::default()
         };
         let p_blended = ModelPrice {
             usd_per_mtok: 1.0,
-            cache_read_usd_per_mtok: 0.5,
+            cache_read_usd_per_mtok: Some(0.5),
             ..Default::default()
         };
 
@@ -2607,12 +2724,12 @@ mod pricing_source_metadata_tests {
         let p_split = ModelPrice {
             input_usd_per_mtok: 1.0,
             output_usd_per_mtok: 1.0,
-            cache_read_usd_per_mtok: 0.5,
+            cache_read_usd_per_mtok: Some(0.5),
             ..Default::default()
         };
         let p_blended = ModelPrice {
             usd_per_mtok: 1.0,
-            cache_read_usd_per_mtok: 0.5,
+            cache_read_usd_per_mtok: Some(0.5),
             ..Default::default()
         };
 
@@ -2628,7 +2745,7 @@ mod pricing_source_metadata_tests {
     fn large_token_counts_do_not_overflow_or_wrap() {
         let p_blended = ModelPrice {
             usd_per_mtok: 1.0,
-            cache_read_usd_per_mtok: 0.5,
+            cache_read_usd_per_mtok: Some(0.5),
             ..Default::default()
         };
         let cost_blended = p_blended.cost_io_with_cache(u64::MAX, 0, u64::MAX / 2);
@@ -2637,7 +2754,7 @@ mod pricing_source_metadata_tests {
         let p_split = ModelPrice {
             input_usd_per_mtok: 1.0,
             output_usd_per_mtok: 1.0,
-            cache_read_usd_per_mtok: 0.5,
+            cache_read_usd_per_mtok: Some(0.5),
             ..Default::default()
         };
         let cost_split = p_split.cost_io_with_cache(u64::MAX, 0, u64::MAX / 2);
@@ -2648,7 +2765,7 @@ mod pricing_source_metadata_tests {
     fn cache_rate_clamping_when_input_rate_is_zero() {
         let p = ModelPrice {
             usd_per_mtok: 0.0,
-            cache_read_usd_per_mtok: 1.0,
+            cache_read_usd_per_mtok: Some(1.0),
             ..Default::default()
         };
         // hits (1M) @ $1.0, but in_rate is 0.0, so hit_rate = 0.0. Cost = 0.
