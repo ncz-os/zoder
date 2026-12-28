@@ -36,6 +36,74 @@ fn resolved_jobs_dir() -> PathBuf {
     agentic::jobs_dir()
 }
 
+/// Shared sentinel emitted by `jobs list`, `jobs prune`, and `perf` when the
+/// resolved jobs directory does not exist: one JSON shape (the fields below)
+/// plus one human-readable line (`human`) printed verbatim in plain mode, so
+/// scripting and log parsers have a single contract across all three commands.
+///
+/// `jobs prune` keeps its historical zero-valued `PruneReport` inside the
+/// `{report, jobs_dir, outcomes}` envelope; the shared sentinel rides
+/// alongside inside that envelope so existing prune consumers still find
+/// `report.removed` and friends.
+#[derive(Serialize)]
+struct MissingJobsDirReport {
+    command: &'static str,
+    status: &'static str,
+    jobs_dir: String,
+    human: String,
+}
+
+fn missing_jobs_dir_report(dir: &Path, command: &'static str) -> MissingJobsDirReport {
+    MissingJobsDirReport {
+        command,
+        status: "no_jobs_dir",
+        jobs_dir: dir.display().to_string(),
+        human: format!("no jobs dir at {d}; no records", d = dir.display()),
+    }
+}
+
+/// Plain-mode rendering: prints exactly `report.human`.
+fn print_missing_jobs_dir_human(report: &MissingJobsDirReport) {
+    println!("{}", report.human);
+}
+
+/// JSON-mode rendering for `jobs list` and `perf`: the sentinel object alone.
+fn print_missing_jobs_dir_json(report: &MissingJobsDirReport) -> anyhow::Result<()> {
+    println!("{}", serde_json::to_string_pretty(report)?);
+    Ok(())
+}
+
+/// JSON-mode rendering for `jobs prune`: the shared sentinel nested inside
+/// the historical `{report, jobs_dir, outcomes}` envelope, with the real
+/// zero-valued `PruneReport` (dry-run aware) so existing automation keeps
+/// parsing that schema.
+fn missing_jobs_dir_prune_payload(
+    report: &MissingJobsDirReport,
+    dry_run: bool,
+) -> serde_json::Value {
+    serde_json::json!({
+        "report": PruneReport {
+            removed: 0,
+            bytes_reclaimed: 0,
+            skipped_running: 0,
+            kept_by_keep: 0,
+            dry_run,
+        },
+        "jobs_dir": report.jobs_dir,
+        "outcomes": [],
+        "sentinel": report,
+    })
+}
+
+fn print_missing_jobs_dir_prune_json(
+    report: &MissingJobsDirReport,
+    dry_run: bool,
+) -> anyhow::Result<()> {
+    let payload = missing_jobs_dir_prune_payload(report, dry_run);
+    println!("{}", serde_json::to_string_pretty(&payload)?);
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Duration parsing — keep it small. Accepted shapes:
 //   30s, 5m, 24h, 7d, 2w
@@ -357,13 +425,62 @@ mod pid_probe_tests {
     }
 }
 
-/// A job is "terminal" iff meta.status has settled into a non-running value
-/// AND the recorded pid is not currently alive. Pinned invariant: a job whose
-/// meta still says `running` — even with a dead pid — is NOT pruned. The
-/// status field is the source of truth for liveness; the pid probe is the
-/// belt-and-suspenders check the spec requires.
+// ---------------------------------------------------------------------------
+// Job status — an explicit enum parsed from meta.json so typos and unknown
+// values are never treated as terminal by default.
+// ---------------------------------------------------------------------------
+
+/// Parsed job status. Only `Running` is live; `Finished` and `Cancelled` are
+/// explicit terminal states. Any unrecognized status string parses to `Unknown`
+/// and is treated conservatively as live (never pruned).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum JobStatus {
+    Running,
+    Finished,
+    Cancelled,
+    Unknown,
+}
+
+impl JobStatus {
+    /// Parse a raw status string from meta.json. Trims whitespace and matches
+    /// on canonical lowercase strings. Unrecognized values return `Unknown`.
+    pub(crate) fn from_str(s: &str) -> Self {
+        match s.trim().to_lowercase().as_str() {
+            "running" => Self::Running,
+            "done" | "finished" | "failed" => Self::Finished,
+            "cancelled" | "canceled" => Self::Cancelled,
+            _ => Self::Unknown,
+        }
+    }
+
+    /// Stable name for table/JSON rendering: one of `running`, `finished`,
+    /// `cancelled`, `unknown`.
+    pub(crate) fn as_ref_name(&self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Finished => "finished",
+            Self::Cancelled => "cancelled",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    /// True iff this is an explicit terminal status (`Finished` or `Cancelled`).
+    /// `Running` is not terminal; `Unknown` is treated conservatively as
+    /// not terminal so a typo can never classify as prune-eligible.
+    pub(crate) fn is_terminal_status(self) -> bool {
+        matches!(self, Self::Finished | Self::Cancelled)
+    }
+}
+
+/// A job is "terminal" iff meta.status has settled into an explicit terminal
+/// state AND the recorded pid is not currently alive. Pinned invariant: a job
+/// whose meta still says `running` — even with a dead pid — is NOT pruned.
+/// Unknown status strings are also NOT pruned. The status field is the source
+/// of truth for liveness; the pid probe is the belt-and-suspenders check the
+/// spec requires.
 fn is_terminal(meta: &JobMeta) -> bool {
-    if meta.status == "running" {
+    let status = JobStatus::from_str(&meta.status);
+    if !status.is_terminal_status() {
         return false;
     }
     // Belt-and-suspenders: if a process is somehow still around (zombie reaped
@@ -416,7 +533,7 @@ fn render_table(rows: &[JobListRow]) -> String {
         // carries the full id; table just pastes the prefix.
         out.push_str(&format!(
             "{:<22} {:<10} {:<20} {:<10} {}\n",
-            &r.id, r.status, r.started, r.age, r.cwd,
+            r.id, r.status, r.started, r.age, r.cwd,
         ));
     }
     out
@@ -430,21 +547,68 @@ fn build_rows(jobs: &[JobMeta], now: DateTime<Utc>) -> Vec<JobListRow> {
     jobs.iter()
         .map(|m| {
             let age = now.signed_duration_since(m.started);
+            let status = JobStatus::from_str(&m.status);
             JobListRow {
                 id: m.id.clone(),
-                status: m.status.clone(),
+                status: status.as_ref_name().to_string(),
                 started: m.started.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
                 age: human_age(age),
                 cwd: m.cwd.clone(),
                 pid: m.pid,
-                running: m.status == "running",
+                running: status == JobStatus::Running,
             }
         })
         .collect()
 }
 
-pub(crate) fn cmd_jobs_list(_cli: &crate::Cli, all: bool) -> anyhow::Result<()> {
+/// Predicate used to filter jobs based on the caller's directory.
+/// Running jobs and jobs with `--all` are never hidden.
+/// Stale jobs (whose recorded cwd no longer exists or cannot be resolved) are never hidden.
+/// If the job's cwd is valid, it is compared canonically against the caller's.
+/// If the caller's directory cannot be canonicalized, we fall back to
+/// showing all jobs to avoid hiding history during transient filesystem issues.
+pub(crate) fn job_matches_cwd(
+    job_cwd: &str,
+    here_canonical: Option<&Path>,
+    _here_raw: &Path,
+    all: bool,
+    is_running: bool,
+) -> bool {
+    if all || is_running {
+        return true;
+    }
+    if job_cwd.is_empty() {
+        return true;
+    }
+
+    let job_path = Path::new(job_cwd);
+
+    // If the recorded cwd is relative, we cannot reliably canonicalize it
+    // against the current caller's context without knowing its original base.
+    // To avoid hiding history, we treat relative paths as "always match" (fail-open).
+    if job_path.is_relative() {
+        return true;
+    }
+
+    match std::fs::canonicalize(job_path) {
+        Ok(jc) => match here_canonical {
+            Some(hc) => jc == hc,
+            None => true, // Fallback: if caller's dir is unresolvable, show all jobs.
+        },
+        Err(_) => true, // Job's recorded dir is unresolvable (e.g. deleted). Do not hide.
+    }
+}
+
+pub(crate) fn cmd_jobs_list(cli: &crate::Cli, all: bool) -> anyhow::Result<()> {
     let dir = resolved_jobs_dir();
+    if !dir.exists() {
+        let report = missing_jobs_dir_report(&dir, "jobs list");
+        if cli.json {
+            return print_missing_jobs_dir_json(&report);
+        }
+        print_missing_jobs_dir_human(&report);
+        return Ok(());
+    }
     let now = Utc::now();
     // zoder#19: the cwd filter hid RUNNING jobs whose cwd differed from the
     // caller's, so a fan-out could not discover its own work. The first fix
@@ -455,29 +619,25 @@ pub(crate) fn cmd_jobs_list(_cli: &crate::Cli, all: bool) -> anyhow::Result<()> 
     // Keep both. Running jobs are ALWAYS shown regardless of cwd -- an active
     // job is never something you want hidden -- while finished jobs stay
     // scoped to the current directory unless `--all` is passed.
-    let here = std::env::current_dir()
-        .ok()
-        .map(|p| p.to_string_lossy().into_owned());
+    let here_raw = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let here_canonical = std::fs::canonicalize(&here_raw).ok();
+
     let all_jobs: Vec<_> = collect_jobs(&dir)
         .into_iter()
         .filter(|j| {
-            // A job whose meta still says `running` is never hidden, whatever
-            // directory the operator happens to be in. That was the actual bug.
-            if all || j.status == "running" {
-                return true;
-            }
-            match (&here, j.cwd.as_str()) {
-                // A job with no recorded cwd cannot be filtered out safely.
-                (_, "") => true,
-                (Some(h), c) => c == h,
-                (None, _) => true,
-            }
+            job_matches_cwd(
+                &j.cwd,
+                here_canonical.as_deref(),
+                &here_raw,
+                all,
+                JobStatus::from_str(&j.status) == JobStatus::Running,
+            )
         })
         .collect();
 
     let rows = build_rows(&all_jobs, now);
 
-    if _cli.json {
+    if cli.json {
         println!("{}", serde_json::to_string_pretty(&rows)?);
         return Ok(());
     }
@@ -595,17 +755,18 @@ fn remove_recursive(path: &Path) -> std::io::Result<RemovalResult> {
     Ok(RemovalResult::Directory)
 }
 
-/// Y-20 defense in depth: job readers canonicalize `id` to the on-disk
-/// directory name before prune sees it. Still accept only a direct,
-/// separator-free child of `dir`: exactly one `Normal` path component — which
-/// excludes `..`, `.`, absolute roots, and prefixes — whose join stays a
-/// direct child of `dir`.
+/// Accept only a single, separator-free `Normal` component whose join stays a
+/// direct child of `dir`: rejects empty ids, repeated separators, relative
+/// traversal, dot components, absolute roots and prefixes, and backslashes.
+/// `collect_jobs` derives `JobMeta::id` from the containing directory name,
+/// so a crafted metadata field cannot select an out-of-tree target.
 pub(crate) fn job_id_is_contained_child(dir: &Path, id: &str) -> bool {
     use std::path::Component;
+    let separator_free = !id.contains('/') && !id.contains('\\');
     let mut comps = Path::new(id).components();
     let single_normal =
         matches!(comps.next(), Some(Component::Normal(_))) && comps.next().is_none();
-    single_normal && dir.join(id).parent() == Some(dir)
+    separator_free && single_normal && dir.join(id).parent() == Some(dir)
 }
 
 pub(crate) struct JobsPruneArgs {
@@ -621,18 +782,11 @@ pub(crate) fn cmd_jobs_prune(cli: &crate::Cli, args: JobsPruneArgs) -> anyhow::R
 
     // --- guard: the jobs dir must exist; nothing to prune otherwise. --------
     if !dir.exists() {
-        let report = PruneReport {
-            removed: 0,
-            bytes_reclaimed: 0,
-            skipped_running: 0,
-            kept_by_keep: 0,
-            dry_run: args.dry_run,
-        };
+        let report = missing_jobs_dir_report(&dir, "jobs prune");
         if args.json {
-            println!("{}", serde_json::to_string_pretty(&report)?);
-        } else {
-            println!("no jobs dir at {}; nothing to prune", dir.display());
+            return print_missing_jobs_dir_prune_json(&report, args.dry_run);
         }
+        print_missing_jobs_dir_human(&report);
         return Ok(());
     }
 
@@ -907,35 +1061,64 @@ pub(crate) struct ReviewerStat {
     pub rejected_green: u64,
 }
 
+/// Per-reason counters for `result.json` records that `collect_perf` skips
+/// instead of folding into the stats. Keeping them visible prevents an operator
+/// from mistaking parser tolerance for data loss.
+#[derive(Debug, Default, Clone, Serialize)]
+pub(crate) struct PerfSkipCounts {
+    /// Job directories with no readable `result.json`.
+    pub missing_file: u64,
+    /// Files present but not valid JSON or UTF-8.
+    pub parse_error: u64,
+    /// Valid JSON records whose `kind` is not `"loop"`.
+    pub kind_mismatch: u64,
+    /// `kind=="loop"` records without a populated `log` array.
+    pub no_log: u64,
+}
+
 /// Walk every `result.json` under the jobs dir and fold it into per-model rows.
 ///
 /// Skips anything that is not a finished `loop` record rather than guessing:
 /// an unreadable or half-written artifact is UNKNOWN, and counting it as a
-/// failure is exactly how apparatus faults get attributed to models.
+/// failure is exactly how apparatus faults get attributed to models. Returned
+/// separately so `zoder jobs perf --json` can report the skip reasons.
 pub(crate) fn collect_perf(
     dir: &Path,
-) -> (BTreeMap<String, AuthorStat>, BTreeMap<String, ReviewerStat>) {
+) -> (
+    BTreeMap<String, AuthorStat>,
+    BTreeMap<String, ReviewerStat>,
+    PerfSkipCounts,
+) {
     let mut authors: BTreeMap<String, AuthorStat> = BTreeMap::new();
     let mut reviewers: BTreeMap<String, ReviewerStat> = BTreeMap::new();
+    let mut skipped = PerfSkipCounts::default();
 
     let Ok(entries) = std::fs::read_dir(dir) else {
-        return (authors, reviewers);
+        return (authors, reviewers, skipped);
     };
     for e in entries.flatten() {
         let f = e.path().join("result.json");
-        let Ok(raw) = std::fs::read_to_string(&f) else {
-            continue;
+        let raw = match std::fs::read_to_string(&f) {
+            Ok(raw) => raw,
+            Err(_) => {
+                skipped.missing_file += 1;
+                continue;
+            }
         };
         let Ok(d) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            skipped.parse_error += 1;
             continue;
         };
         if d.get("kind").and_then(|v| v.as_str()) != Some("loop") {
+            skipped.kind_mismatch += 1;
             continue;
         }
         let Some(log) = d.get("log").and_then(|v| v.as_array()) else {
+            skipped.no_log += 1;
             continue;
         };
         if log.is_empty() {
+            skipped.no_log += 1;
             continue;
         }
 
@@ -1000,7 +1183,7 @@ pub(crate) fn collect_perf(
             }
         }
     }
-    (authors, reviewers)
+    (authors, reviewers, skipped)
 }
 
 fn pct(num: u64, den: u64) -> String {
@@ -1013,10 +1196,37 @@ fn pct(num: u64, den: u64) -> String {
 
 pub(crate) fn cmd_perf(_cli: &crate::Cli, json: bool) -> anyhow::Result<()> {
     let dir = resolved_jobs_dir();
-    let (authors, reviewers) = collect_perf(&dir);
+    if !dir.exists() {
+        let report = missing_jobs_dir_report(&dir, "perf");
+        if json {
+            return print_missing_jobs_dir_json(&report);
+        }
+        print_missing_jobs_dir_human(&report);
+        return Ok(());
+    }
+    let (authors, reviewers, skipped) = collect_perf(&dir);
 
+    let total_skipped =
+        skipped.missing_file + skipped.parse_error + skipped.kind_mismatch + skipped.no_log;
     if authors.is_empty() && reviewers.is_empty() {
+        if json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "authors": [],
+                    "reviewers": [],
+                    "skipped": skipped,
+                }))?
+            );
+            return Ok(());
+        }
         println!("no loop records under {}", dir.display());
+        if total_skipped > 0 {
+            println!(
+                "  skipped {} result.json files: {} missing, {} parse errors, {} kind mismatches, {} with no log",
+                total_skipped, skipped.missing_file, skipped.parse_error, skipped.kind_mismatch, skipped.no_log
+            );
+        }
         return Ok(());
     }
 
@@ -1046,7 +1256,9 @@ pub(crate) fn cmd_perf(_cli: &crate::Cli, json: bool) -> anyhow::Result<()> {
             .collect();
         println!(
             "{}",
-            serde_json::to_string_pretty(&serde_json::json!({"authors": a, "reviewers": r}))?
+            serde_json::to_string_pretty(
+                &serde_json::json!({"authors": a, "reviewers": r, "skipped": skipped})
+            )?
         );
         return Ok(());
     }
@@ -1092,6 +1304,16 @@ pub(crate) fn cmd_perf(_cli: &crate::Cli, json: bool) -> anyhow::Result<()> {
          rejected-green = rejected while the check PASSED (may be correct: the check can be weaker\n  \
                           than the reviewer, e.g. it passes on an empty diff)"
     );
+    if total_skipped > 0 {
+        println!(
+            "\n  skipped {} result.json files: {} missing, {} parse errors, {} kind mismatches, {} with no log",
+            total_skipped,
+            skipped.missing_file,
+            skipped.parse_error,
+            skipped.kind_mismatch,
+            skipped.no_log
+        );
+    }
     Ok(())
 }
 
@@ -1143,6 +1365,39 @@ mod tests {
         dir
     }
 
+    /// Build a job dir with an arbitrary raw status string so tests can
+    /// exercise unrecognized values (typos, empty) directly.
+    fn make_job_raw_status(
+        parent: &Path,
+        id: &str,
+        raw_status: &str,
+        pid: u32,
+        age: Duration,
+        output_bytes: usize,
+    ) -> PathBuf {
+        let dir = parent.join(id);
+        fs::create_dir_all(&dir).unwrap();
+        let started = Utc::now() - age;
+        let finished = (JobStatus::from_str(raw_status) != JobStatus::Running).then(Utc::now);
+        let meta = JobMeta {
+            id: id.to_string(),
+            kind: "test".to_string(),
+            status: raw_status.to_string(),
+            cwd: "/tmp".to_string(),
+            pid,
+            started,
+            finished,
+        };
+        fs::write(
+            dir.join("meta.json"),
+            serde_json::to_string_pretty(&meta).unwrap(),
+        )
+        .unwrap();
+        let body = vec![b'.'; output_bytes];
+        fs::write(dir.join("output.txt"), &body).unwrap();
+        dir
+    }
+
     fn fresh_temp_jobs_dir() -> PathBuf {
         let dir = tempfile::tempdir().unwrap();
         // Hold onto the tempdir handle so the underlying path stays alive
@@ -1176,21 +1431,122 @@ mod tests {
         fs::write(dir.join("output.txt"), b"x").unwrap();
     }
 
+    /// Exercise each `collect_perf` skip path so `cmd_perf` can report honest
+    /// counters alongside aggregated stats.
+    #[test]
+    fn collect_perf_counts_skipped_records_by_reason() {
+        let dir = fresh_temp_jobs_dir();
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1 valid loop record.
+        let ok = dir.join("ok");
+        fs::create_dir_all(&ok).unwrap();
+        fs::write(
+            ok.join("result.json"),
+            r#"{"kind":"loop","log":[{"author_model":"test","diff_lines":1}]}"#,
+        )
+        .unwrap();
+
+        // 1 valid loop record with an empty log.
+        let empty_log = dir.join("empty-log");
+        fs::create_dir_all(&empty_log).unwrap();
+        fs::write(empty_log.join("result.json"), r#"{"kind":"loop","log":[]}"#).unwrap();
+
+        // 1 valid loop record with no log array.
+        let no_log = dir.join("no-log");
+        fs::create_dir_all(&no_log).unwrap();
+        fs::write(no_log.join("result.json"), r#"{"kind":"loop"}"#).unwrap();
+
+        // 1 record with the wrong kind.
+        let wrong_kind = dir.join("wrong-kind");
+        fs::create_dir_all(&wrong_kind).unwrap();
+        fs::write(
+            wrong_kind.join("result.json"),
+            r#"{"kind":"review","log":[{"reviewer_model":"test"}]}"#,
+        )
+        .unwrap();
+
+        // 1 file that is not valid JSON.
+        let bad_json = dir.join("bad-json");
+        fs::create_dir_all(&bad_json).unwrap();
+        fs::write(bad_json.join("result.json"), "not json").unwrap();
+
+        // 1 job dir with no result.json file.
+        fs::create_dir_all(dir.join("missing")).unwrap();
+
+        let (authors, _reviewers, skipped) = collect_perf(&dir);
+        assert_eq!(authors.len(), 1);
+        assert_eq!(authors["test"].runs, 1);
+        assert_eq!(authors["test"].iters_used, 1);
+
+        assert_eq!(skipped.missing_file, 1);
+        assert_eq!(skipped.parse_error, 1);
+        assert_eq!(skipped.kind_mismatch, 1);
+        assert_eq!(skipped.no_log, 2);
+
+        let v = serde_json::to_value(&skipped).unwrap();
+        assert_eq!(v["missing_file"], 1);
+        assert_eq!(v["parse_error"], 1);
+        assert_eq!(v["kind_mismatch"], 1);
+        assert_eq!(v["no_log"], 2);
+    }
+
     // ---- Y-20 / Y-21: prune path-safety ----------------------------------
 
     #[test]
-    fn job_id_is_contained_child_rejects_traversal_and_absolute() {
+    fn job_id_is_contained_child_rejects_empty_and_dot_forms() {
         let dir = Path::new("/home/u/.zoder/jobs");
-        // Safe: a single normal component.
         assert!(job_id_is_contained_child(dir, "20260709-000000-1a2b"));
-        // Unsafe: parent traversal, absolute, nested, dot forms, empty.
+        assert!(!job_id_is_contained_child(dir, ""));
+        assert!(!job_id_is_contained_child(dir, "."));
+        assert!(!job_id_is_contained_child(dir, ".."));
+    }
+
+    #[test]
+    fn job_id_is_contained_child_rejects_traversal_absolute_and_nested() {
+        let dir = Path::new("/home/u/.zoder/jobs");
         assert!(!job_id_is_contained_child(dir, "../evil"));
         assert!(!job_id_is_contained_child(dir, "../../.ssh"));
         assert!(!job_id_is_contained_child(dir, "/etc/passwd"));
+        assert!(!job_id_is_contained_child(dir, "/tmp/zoder_abs"));
         assert!(!job_id_is_contained_child(dir, "a/b"));
-        assert!(!job_id_is_contained_child(dir, ".."));
-        assert!(!job_id_is_contained_child(dir, "."));
-        assert!(!job_id_is_contained_child(dir, ""));
+    }
+
+    /// Rust treats `/` as a path separator on every supported OS. Reject
+    /// slash-containing forms even though `Path::components()` collapses
+    /// trailing and repeated separators (`a/`, `a//`, `a/b/`) into a single
+    /// `Normal` component.
+    #[test]
+    fn job_id_is_contained_child_rejects_separators_and_backslashes() {
+        let dir = Path::new("/home/u/.zoder/jobs");
+        assert!(!job_id_is_contained_child(dir, "a/"));
+        assert!(!job_id_is_contained_child(dir, "/a"));
+        assert!(!job_id_is_contained_child(dir, "./a"));
+        assert!(!job_id_is_contained_child(dir, "../a"));
+        assert!(!job_id_is_contained_child(dir, "a//"));
+        assert!(!job_id_is_contained_child(dir, "a/b/"));
+        assert!(!job_id_is_contained_child(dir, "a\\b"));
+    }
+
+    /// A mismatched `meta.json` id must never reach the containment guard:
+    /// `collect_jobs` canonicalizes every id to the containing directory name.
+    #[test]
+    fn collect_jobs_ids_pass_containment_guard() {
+        let root = fresh_temp_jobs_dir();
+        make_crafted_meta_job(&root, "20260709-000000-1a2b", "../escape");
+        make_crafted_meta_job(&root, "plain-id", "/etc/passwd");
+
+        let jobs = collect_jobs(&root);
+
+        assert_eq!(jobs.len(), 2);
+        for job in &jobs {
+            assert!(
+                job_id_is_contained_child(&root, &job.id),
+                "collected id must pass containment guard: {}",
+                job.id
+            );
+        }
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -1224,17 +1580,56 @@ mod tests {
 
         assert!(
             sentinel_file.exists(),
-            "Y-20: an out-of-tree traversal id must NOT delete the sentinel"
+            "a crafted ../ meta id must not delete an out-of-tree sentinel"
         );
-        assert!(
-            sentinel_dir.exists(),
-            "Y-20: traversal target dir must survive"
-        );
-
-        match prev {
-            Some(v) => std::env::set_var("ZODER_HOME", v),
-            None => std::env::remove_var("ZODER_HOME"),
+        // The crafted jobs' on-disk directories were also NOT removed.
+        assert!(jobs_dir.join("../sentinel_outside").exists());
+        // A normal job in the same run IS still pruned (guard did not over-block).
+        make_crafted_meta_job(&jobs_dir, "pruned-normal", "pruned-normal");
+        let _ = cmd_jobs_prune(&cli, prune_args(None, None, false, false));
+        assert!(!jobs_dir.join("pruned-normal").exists());
+        if let Some(pv) = prev {
+            std::env::set_var("ZODER_HOME", pv);
+        } else {
+            std::env::remove_var("ZODER_HOME");
         }
+    }
+
+    #[test]
+    fn prune_keeps_unreadable_and_non_meta_layouts() {
+        let _lock = crate::test_env::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let prev = std::env::var("ZODER_HOME").ok();
+        let root = fresh_temp_jobs_dir();
+        let plain = root.join("plain-no-meta");
+        fs::create_dir_all(&plain).unwrap();
+        fs::write(plain.join("notes.txt"), b"keep").unwrap();
+
+        // An unreadable meta.json is skipped, never deleted.
+        let unreadable = root.join("unreadable-meta");
+        fs::create_dir_all(&unreadable).unwrap();
+        fs::write(unreadable.join("meta.json"), b"{\"id\": \"x\"}").unwrap();
+
+        // `cmd_jobs_prune` resolves the jobs dir from ZODER_HOME, so
+        // redirect it at this test's root (ENV_LOCK guards the process
+        // environment; prev is restored after the prune).
+        std::env::set_var("ZODER_HOME", &root);
+        let cli = Cli::try_parse_from(["zoder", "jobs", "prune"]).unwrap();
+        let _ = cmd_jobs_prune(&cli, prune_args(None, None, false, false));
+
+        assert!(plain.exists(), "no-meta dir must survive prune");
+        assert!(
+            unreadable.exists(),
+            "unreadable-meta dir must survive prune"
+        );
+        assert!(plain.join("notes.txt").exists());
+        if let Some(pv) = prev {
+            std::env::set_var("ZODER_HOME", pv);
+        } else {
+            std::env::remove_var("ZODER_HOME");
+        }
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -1248,6 +1643,10 @@ mod tests {
         assert_eq!(
             got[0].id, "decoy",
             "read_dir_jobs must use the containing directory name as the effective job id"
+        );
+        assert!(
+            job_id_is_contained_child(&root, &got[0].id),
+            "the effective directory-derived id must remain a direct child"
         );
         let _ = fs::remove_dir_all(&root);
     }
@@ -1473,12 +1872,74 @@ mod tests {
         let by_id = |id: &str| rows.iter().find(|r| r.id == id).cloned().unwrap();
         assert_eq!(by_id("live").status, "running");
         assert!(by_id("live").running);
-        assert_eq!(by_id("ok").status, "done");
+        assert_eq!(by_id("ok").status, "finished");
         assert!(!by_id("ok").running);
         // Age is rendered in the most-natural unit. Allow either form for
         // the "recent enough" rows because the bounds are tight.
         assert!(by_id("ok").age.contains('m') || by_id("ok").age.contains('h'));
         let _ = fs::remove_dir_all(&root);
+    }
+
+    // ---- missing jobs-dir report shape -----------------------------------
+
+    #[test]
+    fn missing_jobs_dir_report_has_shared_shape() {
+        let dir = Path::new("/tmp/missing-zoder-jobs");
+        let report = missing_jobs_dir_report(dir, "jobs list");
+
+        assert_eq!(report.command, "jobs list");
+        assert_eq!(report.status, "no_jobs_dir");
+        assert_eq!(report.jobs_dir, "/tmp/missing-zoder-jobs");
+        assert_eq!(
+            report.human,
+            "no jobs dir at /tmp/missing-zoder-jobs; no records"
+        );
+
+        let parsed = serde_json::to_value(&report).expect("missing-directory report serializes");
+        assert_eq!(parsed["command"], "jobs list");
+        assert_eq!(parsed["status"], "no_jobs_dir");
+        assert_eq!(parsed["jobs_dir"], "/tmp/missing-zoder-jobs");
+        assert_eq!(parsed["human"], report.human);
+    }
+
+    #[test]
+    fn jobs_list_prune_and_perf_missing_dir_share_same_shape() {
+        let dir = Path::new("/tmp/missing-zoder-jobs");
+        for (cmd, shared_status) in [
+            ("jobs list", "no_jobs_dir"),
+            ("jobs prune", "no_jobs_dir"),
+            ("perf", "no_jobs_dir"),
+        ] {
+            let report = missing_jobs_dir_report(dir, cmd);
+            let v = serde_json::to_value(&report).expect("sentinel serializes");
+            assert_eq!(v["command"], cmd);
+            assert_eq!(v["status"], shared_status);
+            assert_eq!(v["jobs_dir"], "/tmp/missing-zoder-jobs");
+            assert_eq!(
+                v["human"],
+                "no jobs dir at /tmp/missing-zoder-jobs; no records"
+            );
+        }
+    }
+
+    #[test]
+    fn prune_missing_dir_json_preserves_prune_report_fields() {
+        let dir = Path::new("/tmp/missing-zoder-jobs");
+        let report = missing_jobs_dir_report(dir, "jobs prune");
+        for dry_run in [false, true] {
+            let payload = missing_jobs_dir_prune_payload(&report, dry_run);
+
+            // Historical prune consumers keep finding their zero-valued report.
+            assert_eq!(payload["report"]["removed"], 0);
+            assert_eq!(payload["report"]["bytes_reclaimed"], 0);
+            assert_eq!(payload["report"]["skipped_running"], 0);
+            assert_eq!(payload["report"]["kept_by_keep"], 0);
+            assert_eq!(payload["report"]["dry_run"], dry_run);
+            // The shared sentinel rides alongside.
+            assert_eq!(payload["sentinel"]["command"], "jobs prune");
+            assert_eq!(payload["sentinel"]["status"], "no_jobs_dir");
+            assert_eq!(payload["outcomes"], serde_json::json!([]));
+        }
     }
 
     // ---- render_table: shape ---------------------------------------------
@@ -1521,6 +1982,112 @@ mod tests {
         assert!(pid_alive(self_pid), "our own pid must be reported alive");
     }
 
+    /// Job status parsing: canonical strings map to their enum variants;
+    /// typos and unrecognized strings parse to `Unknown`.
+    #[test]
+    fn job_status_parses_recognized_and_unrecognized_strings() {
+        assert_eq!(JobStatus::from_str("running"), JobStatus::Running);
+        assert_eq!(JobStatus::from_str("done"), JobStatus::Finished);
+        assert_eq!(JobStatus::from_str("failed"), JobStatus::Finished);
+        assert_eq!(JobStatus::from_str("finished"), JobStatus::Finished);
+        assert_eq!(JobStatus::from_str("cancelled"), JobStatus::Cancelled);
+        assert_eq!(JobStatus::from_str("canceled"), JobStatus::Cancelled);
+        // Whitespace toleration + case-insensitivity.
+        assert_eq!(JobStatus::from_str("  Running  "), JobStatus::Running);
+        assert_eq!(JobStatus::from_str("DONE"), JobStatus::Finished);
+        // Unrecognized values.
+        assert_eq!(JobStatus::from_str("weird-typo"), JobStatus::Unknown);
+        assert_eq!(JobStatus::from_str(""), JobStatus::Unknown);
+        assert_eq!(JobStatus::from_str("in-progress"), JobStatus::Unknown);
+    }
+
+    /// Only explicit terminal statuses are terminal; `Running` and `Unknown`
+    /// are both treated as live by the status check.
+    #[test]
+    fn job_status_is_terminal_status_only_for_explicit_terminal_values() {
+        assert!(!JobStatus::Running.is_terminal_status());
+        assert!(JobStatus::Finished.is_terminal_status());
+        assert!(JobStatus::Cancelled.is_terminal_status());
+        assert!(!JobStatus::Unknown.is_terminal_status());
+    }
+
+    /// `build_rows` maps canonical statuses to canonical strings and sets
+    /// `running` correctly.
+    #[test]
+    fn build_rows_maps_status_to_canonical_names() {
+        let root = fresh_temp_jobs_dir();
+        let _ = make_job(&root, "live", "running", 999_020, Duration::seconds(0), 4);
+        let _ = make_job(&root, "ok", "done", 999_021, Duration::hours(2), 4);
+        let _ = make_job(&root, "bad", "failed", 999_022, Duration::days(3), 4);
+        let _ = make_job(&root, "cancel", "cancelled", 999_023, Duration::days(1), 4);
+        let _ = make_job_raw_status(&root, "weird", "done2", u32::MAX, Duration::days(5), 4);
+
+        let jobs = collect_jobs(&root);
+        let now = Utc::now();
+        let rows = build_rows(&jobs, now);
+
+        let by_id = |id: &str| rows.iter().find(|r| r.id == id).cloned().unwrap();
+        assert_eq!(by_id("live").status, "running");
+        assert!(by_id("live").running);
+        assert_eq!(by_id("ok").status, "finished");
+        assert!(!by_id("ok").running);
+        assert_eq!(by_id("bad").status, "finished");
+        assert!(!by_id("bad").running);
+        assert_eq!(by_id("cancel").status, "cancelled");
+        assert!(!by_id("cancel").running);
+        assert_eq!(by_id("weird").status, "unknown");
+        assert!(!by_id("weird").running);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// `render_table` uses stable canonical names, not raw meta.json strings.
+    #[test]
+    fn render_table_uses_canonical_status_names() {
+        let rows = vec![
+            JobListRow {
+                id: "a".into(),
+                status: "running".into(),
+                started: "2026-01-01T00:00:00Z".into(),
+                age: "1h".into(),
+                cwd: "/repo".into(),
+                pid: 123,
+                running: true,
+            },
+            JobListRow {
+                id: "b".into(),
+                status: "finished".into(),
+                started: "2026-01-01T01:00:00Z".into(),
+                age: "2h".into(),
+                cwd: "/repo".into(),
+                pid: 124,
+                running: false,
+            },
+            JobListRow {
+                id: "c".into(),
+                status: "cancelled".into(),
+                started: "2026-01-01T02:00:00Z".into(),
+                age: "3h".into(),
+                cwd: "/repo".into(),
+                pid: 125,
+                running: false,
+            },
+            JobListRow {
+                id: "d".into(),
+                status: "unknown".into(),
+                started: "2026-01-01T03:00:00Z".into(),
+                age: "4h".into(),
+                cwd: "/repo".into(),
+                pid: 126,
+                running: false,
+            },
+        ];
+        let out = render_table(&rows);
+        assert!(out.contains("running"));
+        assert!(out.contains("finished"));
+        assert!(out.contains("cancelled"));
+        assert!(out.contains("unknown"));
+    }
+
     // ---- is_terminal --------------------------------------------------
 
     /// `running` is NEVER terminal — pins the spec's first guard.
@@ -1536,6 +2103,24 @@ mod tests {
             finished: None,
         };
         assert!(!is_terminal(&meta));
+    }
+
+    /// An unrecognized status string is NOT terminal (treated as live).
+    #[test]
+    fn is_terminal_treats_unknown_status_as_non_terminal() {
+        let meta = JobMeta {
+            id: "x".into(),
+            kind: "test".into(),
+            status: "weird-typo".into(),
+            cwd: "/tmp".into(),
+            pid: u32::MAX, // dead pid
+            started: Utc::now(),
+            finished: Some(Utc::now()),
+        };
+        assert!(
+            !is_terminal(&meta),
+            "unknown status with dead pid must NOT be terminal"
+        );
     }
 
     /// Done / failed / cancelled — all terminal in principle. The pid
@@ -2075,6 +2660,61 @@ mod tests {
         }
     }
 
+    /// An unrecognized status string with an old started time and dead pid
+    /// MUST survive prune (conservative: unknown is not terminal).
+    #[cfg(unix)]
+    #[test]
+    fn prune_refuses_unknown_status() {
+        let _lock = crate::test_env::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let prev = std::env::var("ZODER_HOME").ok();
+        let home = tempfile::tempdir().unwrap();
+        let home_path = home.path().to_path_buf();
+        std::env::set_var("ZODER_HOME", &home_path);
+        let jobs_dir = home_path.join("jobs");
+        fs::create_dir_all(&jobs_dir).unwrap();
+
+        let _unknown = make_job_raw_status(
+            &jobs_dir,
+            "weird-typo-job",
+            "done2",
+            u32::MAX,
+            Duration::days(30),
+            8,
+        );
+        let _unknown2 = make_job_raw_status(
+            &jobs_dir,
+            "empty-status-job",
+            "",
+            u32::MAX,
+            Duration::days(30),
+            8,
+        );
+
+        let cli = Cli::try_parse_from(["zoder", "jobs", "prune", "--older-than", "7d"]).unwrap();
+        cmd_jobs_prune(&cli, prune_args(None, Some("7d"), false, false)).expect("prune ok");
+
+        let after: std::collections::HashSet<String> = fs::read_dir(&jobs_dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        assert!(
+            after.contains("weird-typo-job"),
+            "unknown status MUST survive prune; after={after:?}"
+        );
+        assert!(
+            after.contains("empty-status-job"),
+            "empty status MUST survive prune; after={after:?}"
+        );
+
+        match prev {
+            Some(v) => std::env::set_var("ZODER_HOME", v),
+            None => std::env::remove_var("ZODER_HOME"),
+        }
+    }
+
     /// `cmd_jobs_list` over a tempdir producing a mix of statuses must
     /// return one row per existing job, with the matching status string.
     #[test]
@@ -2127,8 +2767,14 @@ mod tests {
 
         let by_id = |id: &str| jobs.iter().find(|m| m.id == id).cloned().unwrap();
         assert_eq!(by_id("row-running").status, "running");
-        assert_eq!(by_id("row-done").status, "done");
-        assert_eq!(by_id("row-failed").status, "failed");
+        assert_eq!(
+            JobStatus::from_str(&by_id("row-done").status),
+            JobStatus::Finished
+        );
+        assert_eq!(
+            JobStatus::from_str(&by_id("row-failed").status),
+            JobStatus::Finished
+        );
 
         match prev {
             Some(v) => std::env::set_var("ZODER_HOME", v),
@@ -2167,7 +2813,7 @@ mod tests {
         assert_eq!(arr.len(), 1);
         let row = &arr[0];
         assert_eq!(row["id"], "jr");
-        assert_eq!(row["status"], "done");
+        assert_eq!(row["status"], "finished");
         assert!(row["started"].is_string());
         assert!(row["age"].is_string());
         assert!(row["cwd"].is_string());
@@ -2252,5 +2898,123 @@ mod tests {
             Some(v) => std::env::set_var("ZODER_HOME", v),
             None => std::env::remove_var("ZODER_HOME"),
         }
+    }
+
+    // ---- job_matches_cwd --------------------------------------------------
+
+    #[test]
+    fn job_matches_cwd_logic() {
+        use std::fs;
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+
+        // Create a real directory for canonicalization
+        let real_dir = base.join("real");
+        fs::create_dir_all(&real_dir).unwrap();
+
+        // Create a symlink
+        let symlink_dir = base.join("sym");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&real_dir, &symlink_dir).unwrap();
+
+        let here_raw = real_dir.to_path_buf();
+        let here_canonical = fs::canonicalize(&here_raw).ok();
+
+        // Case 1: Exact match (absolute)
+        assert!(job_matches_cwd(
+            real_dir.to_str().unwrap(),
+            here_canonical.as_deref(),
+            &here_raw,
+            false,
+            false
+        ));
+
+        // Case 2: Relative spelling (canonicalized)
+        let rel_path = format!("{}/../real", real_dir.display());
+        assert!(job_matches_cwd(
+            &rel_path,
+            here_canonical.as_deref(),
+            &here_raw,
+            false,
+            false
+        ));
+
+        // Case 3: Symlink match
+        #[cfg(unix)]
+        {
+            assert!(job_matches_cwd(
+                symlink_dir.to_str().unwrap(),
+                here_canonical.as_deref(),
+                &here_raw,
+                false,
+                false
+            ));
+        }
+
+        // Case 4: --all
+        let other_dir = base.join("other");
+        fs::create_dir_all(&other_dir).unwrap();
+        assert!(job_matches_cwd(
+            other_dir.to_str().unwrap(),
+            here_canonical.as_deref(),
+            &here_raw,
+            true,
+            false
+        ));
+
+        // Case 5: running
+        assert!(job_matches_cwd(
+            other_dir.to_str().unwrap(),
+            here_canonical.as_deref(),
+            &here_raw,
+            false,
+            true
+        ));
+
+        // Case 6: empty cwd
+        assert!(job_matches_cwd(
+            "",
+            here_canonical.as_deref(),
+            &here_raw,
+            false,
+            false
+        ));
+
+        // Case 7: relative recorded cwd (should return true)
+        assert!(job_matches_cwd(
+            "src",
+            here_canonical.as_deref(),
+            &here_raw,
+            false,
+            false
+        ));
+
+        // Case 8: stale job (directory gone)
+        let stale_path = base.join("stale");
+        assert!(job_matches_cwd(
+            stale_path.to_str().unwrap(),
+            here_canonical.as_deref(),
+            &here_raw,
+            false,
+            false
+        ));
+
+        // Case 9: canonicalize failure of here_raw (fallback to true)
+        assert!(job_matches_cwd(
+            real_dir.to_str().unwrap(),
+            None,
+            &here_raw,
+            false,
+            false
+        ));
+
+        // Case 10: Negative case - different absolute directory
+        assert!(!job_matches_cwd(
+            other_dir.to_str().unwrap(),
+            here_canonical.as_deref(),
+            &here_raw,
+            false,
+            false
+        ));
     }
 }

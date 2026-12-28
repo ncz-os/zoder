@@ -1936,6 +1936,207 @@ mod tests {
         ConfirmLimits::default()
     }
 
+    // ---- record lifecycle -------------------------------------------------
+
+    /// Fixture severity classes, one row per class. `rejects` is how many
+    /// independent rejects the scripted confirmers give it.
+    const LIFECYCLE_SEVERITIES: [(&str, usize); 6] = [
+        ("critical", 2),
+        ("high", 1),
+        ("medium", 0),
+        ("low", 0),
+        ("info", 0),
+        ("unknown", 0),
+    ];
+
+    /// Build a `PendingFinding` fixture for one severity class.
+    fn lifecycle_severity_fixture(severity: &str) -> PendingFinding {
+        let claim = format!("{severity} claim");
+        finding(severity, &claim, Some("let x = 1"), CTX)
+    }
+
+    fn lifecycle_limits() -> ConfirmLimits {
+        ConfirmLimits::default()
+    }
+
+    /// Severity fixtures stay in step with the closed confirm-eligibility set.
+    #[test]
+    fn is_blocking_severity_fixture_matches_confirm_eligibility() {
+        assert_eq!(LIFECYCLE_SEVERITIES.len(), 6);
+        for (severity, _) in LIFECYCLE_SEVERITIES {
+            let blocking = is_blocking_severity(severity);
+            assert_eq!(
+                blocking,
+                matches!(
+                    severity.trim().to_ascii_lowercase().as_str(),
+                    "critical" | "high"
+                ),
+                "{severity} must be confirm-eligible iff it is high or critical"
+            );
+        }
+    }
+
+    /// `ConfirmLimits::from_config` carries configured thresholds per severity.
+    #[test]
+    fn confirm_limits_carry_configured_thresholds_by_severity() {
+        let config = ReviewConfirmConfig {
+            critical_rejects: 5,
+            high_rejects: 3,
+            ..ReviewConfirmConfig::default()
+        };
+        let limits = ConfirmLimits::from_config(&config);
+        assert_eq!(limits.critical_rejects, 5);
+        assert_eq!(limits.high_rejects, 3);
+        assert_eq!(limits.rejects_required("critical"), 5);
+        assert_eq!(limits.rejects_required("high"), 3);
+        assert_eq!(limits.rejects_required("medium"), 3);
+    }
+
+    /// The default config still enforces the spec floors.
+    #[test]
+    fn confirm_limits_from_config_preserves_defaults() {
+        let limits = ConfirmLimits::from_config(&ReviewConfirmConfig::default());
+        assert_eq!(limits.confirmations, 8);
+        assert_eq!(limits.timeout_s, 60);
+        assert_eq!(limits.max_context_lines, 200);
+        assert_eq!(limits.critical_rejects, 2);
+        assert_eq!(limits.high_rejects, 1);
+        assert_eq!(limits.rejects_required("critical"), 2);
+        assert_eq!(limits.rejects_required("high"), 1);
+        assert_eq!(limits.rejects_required("medium"), 1);
+    }
+
+    /// Record creation for every severity class, round-tripped through
+    /// `parse_record`.
+    #[test]
+    fn record_lifecycle_records_every_severity_class() {
+        for (severity, rejects) in LIFECYCLE_SEVERITIES {
+            let limits = lifecycle_limits();
+            let blocking = is_blocking_severity(severity);
+            let finding = lifecycle_severity_fixture(severity);
+            let job = job(finding, &["c1", "c2"]);
+            let review = aggregate(&[job], &limits, &mut |_p| {
+                (0..rejects)
+                    .map(|i| {
+                        attempt(
+                            if i == 0 { "c1" } else { "c2" },
+                            if i == 0 { "famA" } else { "famB" },
+                            ParsedDisposition::Reject,
+                        )
+                    })
+                    .collect()
+            });
+            let decision = &review.decisions[0];
+            let value = record(
+                &review,
+                "rev-model",
+                "revfam",
+                if blocking {
+                    "request_changes"
+                } else {
+                    "comment"
+                },
+                0,
+                0,
+                0,
+                "gptoss-review-eval-20261026",
+                &[],
+            );
+            let parsed = parse_record(&value);
+            assert_eq!(parsed.version, 1);
+            assert_eq!(parsed.findings.len(), 1);
+            assert_eq!(parsed.findings[0].id, decision.finding_id);
+            assert_eq!(parsed.findings[0].severity, severity);
+            assert_eq!(parsed.findings[0].disposition, decision.disposition);
+            assert_eq!(
+                value["findings"][0]["blocking"].as_bool(),
+                Some(decision.blocking)
+            );
+            assert_eq!(
+                parsed.effective_blocking, review.effective_blocking,
+                "{severity}: record and aggregate must agree"
+            );
+
+            match severity {
+                "critical" | "high" => {
+                    assert_eq!(
+                        decision.disposition,
+                        Disposition::Rejected,
+                        "{severity} should demote after enough independent rejects"
+                    );
+                    assert!(!decision.blocking);
+                    assert_eq!(review.demoted.len(), 1);
+                    assert!(rejects >= limits.rejects_required(severity));
+                    assert!(!review.effective_blocking);
+                }
+                _ => {
+                    assert_eq!(decision.disposition, Disposition::NotRun);
+                    assert!(decision.blocking);
+                    assert!(review.demoted.is_empty());
+                    assert!(review.effective_blocking);
+                }
+            }
+        }
+    }
+
+    /// The stable finding id lets a demoted high finding be recognized in a
+    /// later review under the same reviewer family, file, and claim.
+    #[test]
+    fn record_lifecycle_is_reused_across_repeated_reviews() {
+        let finding = lifecycle_severity_fixture("high");
+        let limits = lifecycle_limits();
+        let mut records = Vec::new();
+        for index in 0..3 {
+            let job = job(finding.clone(), &["c1"]);
+            let review = aggregate(&[job], &limits, &mut |_p| {
+                vec![attempt("c1", "other", ParsedDisposition::Reject)]
+            });
+            records.push(record(
+                &review,
+                "rev-model",
+                "revfam",
+                "comment",
+                index,
+                0,
+                0,
+                "gptoss-review-eval-20261026",
+                &[],
+            ));
+        }
+        for record in &records {
+            assert_eq!(
+                record["findings"][0]["id"].as_str(),
+                Some(finding.id.as_str())
+            );
+            assert_eq!(
+                record["findings"][0]["disposition"].as_str(),
+                Some("rejected")
+            );
+            assert_eq!(record["version"], 1);
+        }
+        for index in 1..records.len() {
+            assert_eq!(records[index]["findings"][0], records[0]["findings"][0]);
+        }
+    }
+
+    /// Each disposition round-trips through its record string.
+    #[test]
+    fn record_lifecycle_round_trips_each_disposition_string() {
+        let cases = [
+            (Disposition::Confirmed, "confirmed"),
+            (Disposition::Rejected, "rejected"),
+            (Disposition::Insufficient, "insufficient"),
+            (Disposition::ConfirmerFailed, "confirmer_failed"),
+            (Disposition::FilteredZ3, "filtered_z3"),
+            (Disposition::NotRun, "not_run"),
+        ];
+        for (disposition, expected) in cases {
+            assert_eq!(disposition.as_str(), expected);
+            assert_eq!(Disposition::from_str(expected), disposition);
+        }
+        assert_eq!(Disposition::from_str("unknown"), Disposition::NotRun);
+    }
+
     /// Drive the REAL driver with a scripted confirmer, and report what it
     /// dispatched.
     ///

@@ -115,11 +115,15 @@ fn console_cost_by_day() -> BTreeMap<String, f64> {
 }
 
 /// The standard and the busy-hours bands of the shipped price list.
+fn band_rate(cache_read: Option<f64>, input: f64) -> f64 {
+    cache_read.unwrap_or(input)
+}
+
 fn bands() -> (Band, Band) {
     let catalog = shipped_catalog();
     let price = catalog.lookup(MODEL).expect("the model is priced");
     let standard = Band {
-        cache_read: price.cache_read_usd_per_mtok,
+        cache_read: band_rate(price.cache_read_usd_per_mtok, price.input_usd_per_mtok),
         input: price.input_usd_per_mtok,
         output: price.output_usd_per_mtok,
     };
@@ -128,7 +132,10 @@ fn bands() -> (Band, Band) {
         .as_ref()
         .expect("the shipped price list must carry the busy-hours band");
     let peak = Band {
-        cache_read: peak_block.cache_read_usd_per_mtok,
+        cache_read: band_rate(
+            peak_block.cache_read_usd_per_mtok,
+            peak_block.input_usd_per_mtok,
+        ),
         input: peak_block.input_usd_per_mtok,
         output: peak_block.output_usd_per_mtok,
     };

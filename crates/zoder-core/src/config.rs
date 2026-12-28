@@ -2406,6 +2406,11 @@ pub struct DeploymentConfig {
 ///
 /// Fleet values are the current behaviour; changing them here would change a
 /// fleet deployment without its config saying so.
+///
+/// Unwired hooks (hook-only getters): `terse_io`, `fleet_pull_updates`,
+/// `cost_backstop_monthly_usd`, and `reviewer_pool_default` are accessors
+/// that no production path consults today; each hook-only getter's own doc
+/// comment states its status and intended wiring.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProfileDefaults {
     mode: DeploymentMode,
@@ -6803,6 +6808,7 @@ model_provider = "custom.primary"
                 estimated_cost_usd: None,
                 served_model_claimed: None,
                 provider_identity_verified: false,
+                fallback_chain: None,
             })
             .collect()
     }

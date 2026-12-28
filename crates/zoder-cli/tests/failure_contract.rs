@@ -80,6 +80,7 @@ fn seed_repo(dir: &Path) -> PathBuf {
     seed_repo_with(dir, false)
 }
 
+#[allow(dead_code)]
 fn seed_repo_with_generated_file(dir: &Path) -> PathBuf {
     seed_repo_with(dir, true)
 }
@@ -716,8 +717,8 @@ async fn a_successful_review_carries_no_failure_field() {
         "the verdict field must remain"
     );
     assert!(
-        doc.get("complete").is_some(),
-        "the complete field must remain"
+        doc.get("review_complete").is_some(),
+        "the review_complete field must remain"
     );
     assert!(
         doc.get("reviewers").is_some(),

@@ -1664,10 +1664,11 @@ unbound, or missing imports:\n{context}"
     // aliases. The report additionally requires every chunk to match the
     // pinned identities and carry a first-attempt structured verdict.
     let chunk_complete = reviewer_chunk_report_complete(&reviewer_report);
+    review.review_complete = chunk_complete;
     let reviewer_verdicts = vec![json!({
         "model": reviewer_report.served_model.clone().unwrap_or_default(),
         "verdict": review.verdict,
-        "complete": chunk_complete,
+        "review_complete": chunk_complete,
         "escalation_reason": reviewer_report.escalation_reason,
         "forced_family_conflict": reviewer_report.forced_family_conflict,
         "skipped_candidates": reviewer_report.skipped,
@@ -2921,6 +2922,7 @@ async fn dispatch_reviewer_for_model(
                         estimated_cost_usd: None,
                         served_model_claimed: None,
                         provider_identity_verified: false,
+                        fallback_chain: None,
                     };
                     let mut health = HealthStore::load(&eng.cfg.health_path);
                     let reconciled = tokio::task::spawn_blocking(move || {
@@ -3223,6 +3225,8 @@ async fn dispatch_reviewer_for_model(
         estimated_cost_usd: None,
         served_model_claimed: None,
         provider_identity_verified: false,
+        // A single resolved dispatch: no fallback walk happened here.
+        fallback_chain: None,
     };
     if zoder_core::hanzo::is_hanzo_provider(&provider_cfg.id, &provider_cfg.base_url) {
         // Hanzo may serve a different model than the one requested. Record
@@ -3420,6 +3424,7 @@ mod reviewer_policy_tests {
             estimated_cost_usd: None,
             served_model_claimed: None,
             provider_identity_verified: false,
+            fallback_chain: None,
         };
         let reservation = Ledger::new(&ledger_path).reserve_billable().unwrap();
         let mut health = HealthStore::load(&health_path);
@@ -3661,6 +3666,8 @@ pub(crate) struct ReviewOutput {
     findings: Vec<Finding>,
     #[serde(default)]
     next_steps: Vec<String>,
+    #[serde(default)]
+    review_complete: bool,
     /// Why the reviewer chain escalated away from its first candidate.
     /// `None` when the first candidate answered. One of `unavailable`,
     /// `timeout`, `invalid_verdict`, `family_excluded`, `high_risk`,
@@ -7439,9 +7446,8 @@ unbound, or missing imports:\n{context}"
         let failure = crate::failure::ClassifiedFailure::new(
             crate::failure::FailureCode::ConfigError,
             format!(
-                "review refused: {} {label} diff \
-                 ({} byte(s) raw; aggregate verdict `{}`): {report}",
-                if prepared.emptied_by_exclusion { "nothing to review in the" } else { "exclusions left a partial" },
+                "review refused: exclusions left a partial {label} diff \
+                 ({} byte(s) raw; aggregate verdict `{}`); {report}",
                 diff.len(),
                 aggregate_verdict(&aggregate)
             ),
@@ -8249,7 +8255,7 @@ fn aggregate_review_verdicts(
 
     let mut payload = json!({
         "verdict": agg,
-        "complete": !all_failed && failed_models == 0 && ok_models == requested,
+        "review_complete": !all_failed && failed_models == 0 && ok_models == requested,
         "requested": requested,
         "ok_models": ok_models,
         "failed_models": failed_models,
@@ -10208,15 +10214,22 @@ fn is_line_spec(tail: &str) -> bool {
                 .all(|c| c.is_ascii_digit() || c == '-' || c == ','))
 }
 
-/// The iteration-level `review_complete` the loop record stores: true only
-/// when there is reviewer evidence and every reviewer verdict is complete.
-/// Empty evidence (review errored or never ran) is absent data, and absent
-/// data stays incomplete.
-fn iteration_review_complete(reviewer_verdicts: &[serde_json::Value]) -> bool {
+/// The iteration-level predicate the loop record stores as
+/// `review_complete`: absent evidence is incomplete, and every reviewer
+/// verdict must say `review_complete: true`.
+pub(crate) fn iteration_review_complete(reviewer_verdicts: &[serde_json::Value]) -> bool {
     !reviewer_verdicts.is_empty()
-        && reviewer_verdicts
-            .iter()
-            .all(|v| v.get("complete").and_then(serde_json::Value::as_bool) == Some(true))
+        && reviewer_verdicts.iter().all(|v| {
+            v.get("review_complete")
+                .and_then(serde_json::Value::as_bool)
+                == Some(true)
+        })
+}
+
+/// The iteration-level completeness gate used for the loop record.
+/// True only if all reviewers are complete AND the review itself is complete.
+fn iteration_is_complete(reviewer_verdicts: &[serde_json::Value], review: &ReviewOutput) -> bool {
+    iteration_review_complete(reviewer_verdicts) && review.review_complete
 }
 
 /// Do not expose an approving verdict when the recorded review is incomplete.
@@ -13406,7 +13419,7 @@ or comment together with an explicit statement that no blocking defect exists.\n
             // model approval, which zoder refuses) all surface as `false` —
             // never as complete. Empty `reviewer_verdicts` (review errored or
             // was never run) is absent data, and absent data stays incomplete.
-            "review_complete": iteration_review_complete(&reviewer_verdicts),
+            "review_complete": iteration_is_complete(&reviewer_verdicts, &review),
             // D4.3: name the reviewer that answered. `reviewer_model` above
             // is set only from a completion, so a reviewer fallback can leave
             // it null while the verdict slot still records the serving model;
@@ -14644,7 +14657,7 @@ pub(crate) fn cmd_result(cli: &crate::Cli, job: Option<String>) -> anyhow::Resul
             || !result
                 .as_deref()
                 .and_then(|s| serde_json::from_str::<Value>(s).ok())
-                .is_some_and(|v| v["complete"] == true && v["verdict"] == "approve"));
+                .is_some_and(|v| v["review_complete"] == true && v["verdict"] == "approve"));
     if cli.json {
         let val: Value = result
             .as_deref()
@@ -16504,7 +16517,7 @@ mod tests {
         write_meta(&dir, &meta).unwrap();
         std::fs::write(
             dir.join("result.json"),
-            r#"{"verdict":"request_changes","complete":false}"#,
+            r#"{"verdict":"request_changes","review_complete":false}"#,
         )
         .unwrap();
         let cli = crate::Cli::try_parse_from(["zoder", "result"]).unwrap();
@@ -19223,7 +19236,7 @@ not run to max_iters"
             "total-failure aggregate must NOT be approve (Finding #14 regression)"
         );
         assert_eq!(
-            payload["complete"].as_bool(),
+            payload["review_complete"].as_bool(),
             Some(false),
             "payload must carry complete=false on total failure"
         );
@@ -19248,7 +19261,7 @@ not run to max_iters"
             agg, "comment",
             "an incomplete panel must not advertise aggregate approval"
         );
-        assert_eq!(payload["complete"].as_bool(), Some(false));
+        assert_eq!(payload["review_complete"].as_bool(), Some(false));
         assert_eq!(payload["requested"].as_u64(), Some(2));
         assert_eq!(payload["ok_models"].as_u64(), Some(1));
         assert_eq!(payload["failed_models"].as_u64(), Some(1));
@@ -19327,7 +19340,7 @@ not run to max_iters"
         let reviews = vec![ok_slot("solo", "comment")];
         let (_, all_failed, payload) = aggregate_review(&reviews, 0.0, 1, 1, 0);
         assert!(!all_failed);
-        assert_eq!(payload["complete"].as_bool(), Some(true));
+        assert_eq!(payload["review_complete"].as_bool(), Some(true));
     }
 
     /// Empty reviewer list is treated like a total failure (no real
@@ -19340,7 +19353,7 @@ not run to max_iters"
         let (agg, all_failed, payload) = aggregate_review(&[], 0.0, 0, 0, 0);
         assert!(all_failed);
         assert_ne!(agg, "approve");
-        assert_eq!(payload["complete"].as_bool(), Some(false));
+        assert_eq!(payload["review_complete"].as_bool(), Some(false));
     }
 
     // -----------------------------------------------------------------------
@@ -19976,7 +19989,7 @@ mod loop_resolution_tests {
 
     #[test]
     fn loop_completeness_regression_incomplete_cannot_resolve() {
-        let evidence = vec![json!({"complete": false})];
+        let evidence = vec![json!({"review_complete": false})];
         let mut review = ReviewOutput {
             verdict: "approve".into(),
             ..Default::default()
@@ -19992,7 +20005,7 @@ mod loop_resolution_tests {
         };
         assert!(enforce_loop_review_complete(
             &mut complete,
-            &[json!({"complete": true})]
+            &[json!({"review_complete": true})]
         ));
         assert_eq!(complete.verdict, "approve");
     }
@@ -25845,7 +25858,7 @@ model_provider = "custom.nemotron35"
         assert_eq!(v["model"], "working-model/reviewer");
         assert_eq!(v["verdict"], "approve");
         assert_eq!(
-            v["complete"], true,
+            v["review_complete"], true,
             "every requested reviewer returned a structured verdict for every chunk"
         );
         assert!(
@@ -26727,11 +26740,7 @@ data: [DONE]\n\n";
             review: ReviewOutput {
                 verdict: "comment".into(),
                 summary: marker.into(),
-                findings: Vec::new(),
-                next_steps: Vec::new(),
-                escalation_reason: None,
-                forced_family_conflict: false,
-                filtered_findings: Vec::new(),
+                ..Default::default()
             },
             structured: true,
             skipped: Vec::new(),
@@ -26911,12 +26920,12 @@ data: [DONE]\n\n";
         use serde_json::json;
         assert!(!iteration_review_complete(&[]));
         assert!(iteration_review_complete(&[
-            json!({"model": "a", "complete": true}),
-            json!({"model": "b", "complete": true}),
+            json!({"model": "a", "review_complete": true}),
+            json!({"model": "b", "review_complete": true}),
         ]));
         assert!(!iteration_review_complete(&[
-            json!({"model": "a", "complete": true}),
-            json!({"model": "b", "complete": false}),
+            json!({"model": "a", "review_complete": true}),
+            json!({"model": "b", "review_complete": false}),
         ]));
         assert!(!iteration_review_complete(&[json!({"model": "a"})]));
     }
@@ -27227,7 +27236,7 @@ data: [DONE]\n\n";
         let (_, all_failed, payload) = aggregate_review(&slots, 0.0, 2, 1, 1);
         assert!(!all_failed);
         assert_eq!(
-            payload["complete"].as_bool(),
+            payload["review_complete"].as_bool(),
             Some(false),
             "one failed reviewer makes the panel PARTIAL, not complete"
         );
@@ -27823,6 +27832,7 @@ uri = "{uri}/m3/v1"
                 estimated_cost_usd: None,
                 served_model_claimed: None,
                 provider_identity_verified: true,
+                fallback_chain: None,
             })
             .unwrap();
 
@@ -31805,5 +31815,99 @@ mod command_telemetry_reset_tests {
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].turn, 1, "{records:?}");
         super::begin_command_telemetry();
+    }
+}
+
+#[cfg(test)]
+mod review_completeness_tests {
+    use super::*;
+
+    #[test]
+    fn test_review_output_completeness_serialization_roundtrip() {
+        let json = r#"{"verdict": "approve", "review_complete": false}"#;
+        let output: ReviewOutput = serde_json::from_str(json).unwrap();
+        assert!(!output.review_complete);
+
+        let json_complete = r#"{"verdict": "approve", "review_complete": true}"#;
+        let output_complete: ReviewOutput = serde_json::from_str(json_complete).unwrap();
+        assert!(output_complete.review_complete);
+
+        let serialized = serde_json::to_value(&output_complete).unwrap();
+        assert!(serialized
+            .get("review_complete")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false));
+
+        // Case: Absent key defaults to false
+        let json_absent = r#"{"verdict": "approve"}"#;
+        let output_absent: ReviewOutput = serde_json::from_str(json_absent).unwrap();
+        assert!(
+            !output_absent.review_complete,
+            "Missing key must default to false"
+        );
+    }
+
+    #[test]
+    fn test_iteration_is_complete_logic() {
+        let review = ReviewOutput {
+            review_complete: true,
+            ..Default::default()
+        };
+        let verdict_false = serde_json::json!({
+            "verdict": "approve",
+            "review_complete": false
+        });
+        let verdict_true = serde_json::json!({
+            "verdict": "approve",
+            "review_complete": true
+        });
+
+        assert!(iteration_is_complete(&[verdict_true], &review));
+        assert!(!iteration_is_complete(&[verdict_false], &review));
+        assert!(!iteration_is_complete(&[], &review));
+    }
+
+    #[test]
+    fn test_emitted_review_complete_is_fail_closed() {
+        // Case 1: Final review claims true, but one verdict is incomplete.
+        // Emitted should be false.
+        let reviewer_verdicts = vec![
+            serde_json::json!({"verdict": "approve", "review_complete": true}),
+            serde_json::json!({"verdict": "comment", "review_complete": false}),
+        ];
+        let review = ReviewOutput {
+            verdict: "approve".into(),
+            review_complete: true,
+            ..Default::default()
+        };
+        // We use the actual production decision function.
+        let emitted = iteration_is_complete(&reviewer_verdicts, &review);
+        assert!(!emitted, "Should be false if any verdict is incomplete");
+
+        // Case 2: Final review claims true, but verdict list is empty.
+        // Emitted should be false.
+        let reviewer_verdicts_empty = vec![];
+        let emitted_empty = iteration_is_complete(&reviewer_verdicts_empty, &review);
+        assert!(!emitted_empty, "Should be false if verdicts list is empty");
+
+        // Case 3: Final review claims false, but all verdicts are complete.
+        // Emitted should be false.
+        let reviewer_verdicts_all_true =
+            vec![serde_json::json!({"verdict": "approve", "review_complete": true})];
+        let review_false = ReviewOutput {
+            verdict: "approve".into(),
+            review_complete: false,
+            ..Default::default()
+        };
+        let emitted_false = iteration_is_complete(&reviewer_verdicts_all_true, &review_false);
+        assert!(
+            !emitted_false,
+            "Should be false if review.review_complete is false"
+        );
+
+        // Case 4: Everything is true.
+        // Emitted should be true.
+        let emitted_true = iteration_is_complete(&reviewer_verdicts_all_true, &review);
+        assert!(emitted_true, "Should be true if both are true");
     }
 }

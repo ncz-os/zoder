@@ -168,22 +168,37 @@ pub(crate) const REAP_CANCEL_BUDGET: Duration = zoder_core::CANCEL_SETTLE_BUDGET
 ///
 /// Either way the value applies per SESSION, never to the whole phase.
 pub(crate) fn cancel_budget_for(mode: zoder_core::config::DeploymentMode) -> Duration {
+    budget_for_mode(mode, REAP_CANCEL_BUDGET)
+}
+
+/// Derive a per-session cancel budget from a deployment mode and a base
+/// window. [`cancel_budget_for`] uses [`REAP_CANCEL_BUDGET`]; the signal path
+/// ([`signal_cancel_budget_for`]) starts from a tighter base window but keeps
+/// the same profile-surplus arithmetic over the legacy fleet baseline.
+fn budget_for_mode(mode: zoder_core::config::DeploymentMode, base: Duration) -> Duration {
     match mode {
-        zoder_core::config::DeploymentMode::Fleet => REAP_CANCEL_BUDGET,
+        zoder_core::config::DeploymentMode::Fleet => base,
         zoder_core::config::DeploymentMode::Standalone => {
             // The profile numbers are relative to the old fleet phase budget;
-            // carry the surplus over that baseline onto the new window. Taking
+            // carry the surplus over that baseline onto the base window. Taking
             // max(fleet, profile) instead would silently give standalone the
             // fleet window, since 1500 ms < 5 s.
             const LEGACY_FLEET_BUDGET_MS: u64 = 750;
             let profile_ms =
                 zoder_core::config::ProfileDefaults::for_mode(mode).daemon_cancel_budget_ms();
-            REAP_CANCEL_BUDGET
-                + Duration::from_millis(profile_ms.saturating_sub(LEGACY_FLEET_BUDGET_MS))
+            base + Duration::from_millis(profile_ms.saturating_sub(LEGACY_FLEET_BUDGET_MS))
         }
     }
 }
-/// Same, on the signal path (see `SIGNAL_REAP_GRACE`).
+
+/// Same, on the signal path (see `SIGNAL_REAP_GRACE`): the tighter fixed base
+/// window plus the same standalone profile surplus.
+fn signal_cancel_budget_for(mode: zoder_core::config::DeploymentMode) -> Duration {
+    budget_for_mode(mode, SIGNAL_CANCEL_BUDGET)
+}
+
+/// The fixed shorter cancel window a signalled run starts from (see
+/// [`signal_cancel_budget_for`]).
 const SIGNAL_CANCEL_BUDGET: Duration = Duration::from_millis(500);
 
 /// Per-session window for the exit-path `session/close` (connect, initialize,
@@ -578,22 +593,41 @@ fn daemon_unidentified(id: &str) -> bool {
         .contains(id)
 }
 
+/// Report how many owned scratch roots could not be removed after their
+/// non-recursive cleanup pass.
+pub(crate) fn report_cleanup_left_roots(count: usize) {
+    if count == 0 {
+        return;
+    }
+    crate::oplog!(
+        "zoder",
+        "[zoder] NOTE: {} owned scratch root(s) were left in place after best-effort \
+         cleanup; their contents were not removed recursively",
+        count
+    );
+}
+
 /// Whether the teardown may declare the run quiet.
 ///
-/// Four things have to be true at once: nothing is left to cancel, the reap
-/// found no work, and no session is left whose stop was never PROVEN. A
-/// session whose cancel was never confirmed and whose daemon could not be
-/// identified is retired from the sweep, but it is not proof the session
-/// stopped -- the pid record is written best-effort, so a live daemon with no
-/// record is a real shape. It blocks the quiet claim for the same reason an
-/// unreachable session does.
+/// Five things have to be true at once: nothing is left to cancel, the reap
+/// found no work, no owned scratch root failed cleanup, and no session is
+/// left whose stop was never PROVEN. A session whose cancel was never
+/// confirmed and whose daemon could not be identified is retired from the
+/// sweep, but it is not proof the session stopped -- the pid record is
+/// written best-effort, so a live daemon with no record is a real shape. It
+/// blocks the quiet claim for the same reason an unreachable session does.
 fn teardown_is_quiet(
     pending_sessions_empty: bool,
     outcome_quiet: bool,
     unreachable: usize,
     unidentified: usize,
+    cleanup_left_roots: usize,
 ) -> bool {
-    pending_sessions_empty && outcome_quiet && unreachable == 0 && unidentified == 0
+    pending_sessions_empty
+        && outcome_quiet
+        && unreachable == 0
+        && unidentified == 0
+        && cleanup_left_roots == 0
 }
 
 /// Retire a session whose cancel could not be delivered because the engine was
@@ -795,13 +829,23 @@ impl ReapPlan {
 
     /// Best-effort cleanup of the per-run scratch directory. Non-recursive, so
     /// this can never delete agent output: if anything is in there the call
-    /// simply fails and the directory stays. Called on the normal exit path
+    /// simply fails and the directory stays, and the count is reported by the
+    /// caller. Called on the normal exit path
     /// ([`RuntimeWatchdog::finish_ok_path`]) and after every watchdog/signal
     /// reap; a `ReapPlan` has no `Drop`, so this is the only cleanup point.
-    pub(crate) fn cleanup_owned_roots(&self) {
-        for dir in &self.owned_roots {
-            let _ = std::fs::remove_dir(dir);
-        }
+    /// Returns the number of owned roots left in place, counting only roots
+    /// that still exist at teardown: a root already removed earlier in the
+    /// same teardown (`std::io::ErrorKind::NotFound`) is gone, not left over,
+    /// and a second pass must not report it as one.
+    pub(crate) fn cleanup_owned_roots(&self) -> usize {
+        self.owned_roots
+            .iter()
+            .filter(|dir| !match std::fs::remove_dir(dir) {
+                Ok(()) => true,
+                Err(ref err) if err.kind() == std::io::ErrorKind::NotFound => true,
+                Err(_) => false,
+            })
+            .count()
     }
 }
 
@@ -2333,6 +2377,10 @@ struct TeardownReport {
     /// What the exit-path CANCEL came to. Read by the log and the tests; it is
     /// not an exit code and nothing maps it to one.
     exit_cleanup: ExitCleanup,
+    /// Owned scratch roots that could not be removed at reap time. Updated
+    /// after every round so the value is always the latest pass, not a stale
+    /// first round.
+    cleanup_left_roots: usize,
 }
 
 impl TeardownReport {
@@ -2397,13 +2445,21 @@ fn teardown_rounds(plan: &ReapPlan, grace: Duration, socket: &Path) -> TeardownR
         // session stopped: its daemon may still run on a socket inode nothing
         // can name. So it also blocks early convergence, and the loop keeps
         // reaping for every remaining round instead of declaring the run quiet.
+        // The cleanup pass runs once per round, before the convergence check,
+        // so a root the engine recreates during a later round is still seen.
+        // It is idempotent (see [`ReapPlan::cleanup_owned_roots`]): a root
+        // removed in an earlier round is gone (NotFound) and never counted
+        // again, so repeating the pass cannot inflate the count.
+        let cleanup_left_roots = plan.cleanup_owned_roots();
+        report.cleanup_left_roots = cleanup_left_roots;
+        report_cleanup_left_roots(cleanup_left_roots);
         if teardown_is_quiet(
             pending_sessions().is_empty(),
             outcome.quiet(),
             unreachable_session_count(),
             unidentified_daemon_count(),
+            cleanup_left_roots,
         ) {
-            plan.cleanup_owned_roots();
             return report;
         }
         // The warning is about WORK, so it is gated on work: the final round's
@@ -2434,7 +2490,9 @@ fn teardown_rounds(plan: &ReapPlan, grace: Duration, socket: &Path) -> TeardownR
             socket.display()
         );
     }
-    plan.cleanup_owned_roots();
+    let cleanup_left_roots = plan.cleanup_owned_roots();
+    report.cleanup_left_roots = cleanup_left_roots;
+    report_cleanup_left_roots(cleanup_left_roots);
     report
 }
 
@@ -2910,9 +2968,15 @@ fn install_signal_handler(plan: ReapPlan) {
              workspace processes before exit"
         );
         // Same teardown as every other exit path, with the shorter budgets a
-        // signalled run can afford. One cancel followed by one scan is not a
-        // teardown: the engine can mint a session while the reap is running.
-        cancel_recorded_sessions(&crate::engine_socket_path(), SIGNAL_CANCEL_BUDGET).await;
+        // signalled run can afford, derived from the same budget source as the
+        // exit path so a profile change reaches every path together. One cancel
+        // followed by one scan is not a teardown: the engine can mint a session
+        // while the reap is running.
+        cancel_recorded_sessions(
+            &crate::engine_socket_path(),
+            signal_cancel_budget_for(deployment_for_reap()),
+        )
+        .await;
         teardown_rounds(&plan, SIGNAL_REAP_GRACE, &crate::engine_socket_path());
         close_recorded_sessions(&crate::engine_socket_path(), SIGNAL_CLOSE_BUDGET).await;
         // Publish the decided code, then hand off in both directions: the
@@ -3488,6 +3552,30 @@ mod tests {
         );
     }
 
+    /// Both paths derive from one budget source with one surplus rule: Fleet
+    /// keeps its base window unchanged; Standalone adds the profile's surplus
+    /// over the legacy 750 ms baseline (1500 - 750 = 750 ms) onto whatever base
+    /// it starts from. Pinned per mode x base so neither path can drift.
+    #[test]
+    fn signal_and_exit_budgets_share_the_profile_surplus_rule() {
+        use zoder_core::config::DeploymentMode;
+        // Fleet: unchanged base window on both paths.
+        assert_eq!(
+            signal_cancel_budget_for(DeploymentMode::Fleet),
+            SIGNAL_CANCEL_BUDGET
+        );
+        assert_eq!(cancel_budget_for(DeploymentMode::Fleet), REAP_CANCEL_BUDGET);
+        // Standalone: base + 750 ms surplus on both paths.
+        assert_eq!(
+            signal_cancel_budget_for(DeploymentMode::Standalone),
+            SIGNAL_CANCEL_BUDGET + Duration::from_millis(750)
+        );
+        assert_eq!(
+            cancel_budget_for(DeploymentMode::Standalone),
+            REAP_CANCEL_BUDGET + Duration::from_millis(750)
+        );
+    }
+
     struct Workspace {
         _dir: tempfile::TempDir,
         cd: PathBuf,
@@ -4059,13 +4147,110 @@ mod tests {
                 scratch.is_dir(),
                 "the scratch dir exists while the run does"
             );
-            guard.finish();
+            assert_eq!(
+                guard
+                    .plan
+                    .as_ref()
+                    .expect("armed guard has a plan")
+                    .cleanup_owned_roots(),
+                0,
+                "an empty owned scratch root is removed"
+            );
+            guard.finished = true;
             scratch
         };
         assert!(
             !scratch.exists(),
             "zoder's own scratch dir must not outlive the run"
         );
+    }
+
+    /// A non-empty owned scratch root stays in place, and the cleanup count
+    /// records it rather than treating a skipped removal as success.
+    #[test]
+    fn a_non_empty_owned_scratch_root_is_counted_and_kept() {
+        let _lock = reap_test_lock();
+        let ws = Workspace::new();
+        let mut guard = ws.begin();
+        let plan = guard.plan.clone().expect("armed guard has a plan");
+        let scratch = plan
+            .owned_roots
+            .first()
+            .cloned()
+            .expect("an owned scratch dir");
+        std::fs::write(scratch.join("agent-output.txt"), b"keep").expect("scratch fixture");
+
+        assert_eq!(
+            plan.cleanup_owned_roots(),
+            1,
+            "a non-empty owned root left in place is reported"
+        );
+        assert!(scratch.is_dir(), "the scratch root remains");
+        assert!(
+            scratch.join("agent-output.txt").is_file(),
+            "cleanup is non-recursive and leaves agent output in place"
+        );
+
+        guard.finished = true;
+    }
+
+    /// When a cleanup error prevents an owned scratch root from being removed,
+    /// cleanup reports the root instead of claiming it disappeared.
+    #[test]
+    fn a_cleanup_failure_is_counted_and_kept() {
+        let _lock = reap_test_lock();
+        let ws = Workspace::new();
+        let mut guard = ws.begin();
+        let plan = guard.plan.clone().expect("armed guard has a plan");
+        let scratch = plan
+            .owned_roots
+            .first()
+            .cloned()
+            .expect("an owned scratch dir");
+
+        assert!(std::fs::remove_dir(&scratch).is_ok());
+        std::fs::File::create(&scratch).expect("create scratch fixture");
+
+        assert_eq!(
+            plan.cleanup_owned_roots(),
+            1,
+            "a root that cannot be removed is reported"
+        );
+        assert!(scratch.is_file(), "the scratch root remains");
+
+        guard.finished = true;
+    }
+
+    /// A second cleanup pass after a successful removal reports zero: a root
+    /// that is already gone is not left over.
+    #[test]
+    fn a_second_cleanup_pass_after_a_removal_reports_zero() {
+        let _lock = reap_test_lock();
+        let ws = Workspace::new();
+        let mut guard = ws.begin();
+        let plan = guard.plan.clone().expect("armed guard has a plan");
+        let scratch = plan
+            .owned_roots
+            .first()
+            .cloned()
+            .expect("an owned scratch dir");
+
+        assert_eq!(
+            plan.cleanup_owned_roots(),
+            0,
+            "an empty owned scratch root is removed by the first pass"
+        );
+        assert!(
+            !scratch.exists(),
+            "the scratch root is gone after the first pass"
+        );
+        assert_eq!(
+            plan.cleanup_owned_roots(),
+            0,
+            "the second pass must not count the already-removed root as left over"
+        );
+
+        guard.finished = true;
     }
 
     /// `zoder loop -C /tmp` must not turn every other process on the host with
@@ -5002,20 +5187,24 @@ mod tests {
     #[test]
     fn an_unidentified_daemon_blocks_the_quiet_claim() {
         assert!(
-            teardown_is_quiet(true, true, 0, 0),
+            teardown_is_quiet(true, true, 0, 0, 0),
             "a teardown with nothing left to cancel and nothing unproven is quiet"
         );
         assert!(
-            !teardown_is_quiet(true, true, 0, 1),
+            !teardown_is_quiet(true, true, 0, 1, 0),
             "a session with an unidentified daemon must block the quiet claim"
         );
         assert!(
-            !teardown_is_quiet(true, true, 1, 0),
+            !teardown_is_quiet(true, true, 1, 0, 0),
             "an unreachable session must block the quiet claim"
         );
         assert!(
-            !teardown_is_quiet(false, true, 0, 0),
+            !teardown_is_quiet(false, true, 0, 0, 0),
             "a session still waiting to be cancelled must block the quiet claim"
+        );
+        assert!(
+            !teardown_is_quiet(true, true, 0, 0, 1),
+            "an owned scratch root left in place must block the quiet claim"
         );
     }
 

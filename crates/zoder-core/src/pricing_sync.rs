@@ -98,8 +98,8 @@ fn merge_litellm(models: &mut HashMap<String, ModelPrice>, body: &str) -> anyhow
             usd_per_mtok: 0.0,
             input_usd_per_mtok: input.unwrap_or(0.0) * PER_TOK_TO_MTOK,
             output_usd_per_mtok: output.unwrap_or(0.0) * PER_TOK_TO_MTOK,
-            cache_read_usd_per_mtok: num(m, "cache_read_input_token_cost").unwrap_or(0.0)
-                * PER_TOK_TO_MTOK,
+            cache_read_usd_per_mtok: num(m, "cache_read_input_token_cost")
+                .map(|rate| rate * PER_TOK_TO_MTOK),
             cache_write_usd_per_mtok: num(m, "cache_creation_input_token_cost").unwrap_or(0.0)
                 * PER_TOK_TO_MTOK,
             reasoning_usd_per_mtok: num(m, "output_cost_per_reasoning_token").unwrap_or(0.0)
@@ -145,8 +145,8 @@ fn merge_openrouter(
             usd_per_mtok: 0.0,
             input_usd_per_mtok: input.unwrap_or(0.0) * PER_TOK_TO_MTOK,
             output_usd_per_mtok: output.unwrap_or(0.0) * PER_TOK_TO_MTOK,
-            cache_read_usd_per_mtok: strnum(pricing, "input_cache_read").unwrap_or(0.0)
-                * PER_TOK_TO_MTOK,
+            cache_read_usd_per_mtok: strnum(pricing, "input_cache_read")
+                .map(|rate| rate * PER_TOK_TO_MTOK),
             cache_write_usd_per_mtok: strnum(pricing, "input_cache_write").unwrap_or(0.0)
                 * PER_TOK_TO_MTOK,
             reasoning_usd_per_mtok: strnum(pricing, "internal_reasoning").unwrap_or(0.0)
@@ -270,7 +270,7 @@ fn apply_peak_overlay(models: &mut HashMap<String, ModelPrice>) {
                 price.off_peak = Some(OffPeak {
                     input_usd_per_mtok: price.input_usd_per_mtok * im,
                     output_usd_per_mtok: price.output_usd_per_mtok * om,
-                    cache_read_usd_per_mtok: price.cache_read_usd_per_mtok * im,
+                    cache_read_usd_per_mtok: price.cache_read_usd_per_mtok.map(|rate| rate * im),
                     window_start_utc_min: start,
                     window_end_utc_min: end,
                 });
@@ -306,13 +306,15 @@ fn apply_peak_overlay(models: &mut HashMap<String, ModelPrice>) {
         price.peak = Some(Peak {
             input_usd_per_mtok: price.input_usd_per_mtok * window_mult,
             output_usd_per_mtok: price.output_usd_per_mtok * window_mult,
-            cache_read_usd_per_mtok: price.cache_read_usd_per_mtok * window_mult,
+            cache_read_usd_per_mtok: price.cache_read_usd_per_mtok.map(|rate| rate * window_mult),
             windows,
         });
         // The standard rates are the base scaled by the off-peak factor.
         price.input_usd_per_mtok *= base_mult;
         price.output_usd_per_mtok *= base_mult;
-        price.cache_read_usd_per_mtok *= base_mult;
+        if let Some(rate) = &mut price.cache_read_usd_per_mtok {
+            *rate *= base_mult;
+        }
     }
 }
 
@@ -412,7 +414,7 @@ mod tests {
                 usd_per_mtok: 0.0,
                 input_usd_per_mtok: 0.30,
                 output_usd_per_mtok: 1.20,
-                cache_read_usd_per_mtok: 0.006,
+                cache_read_usd_per_mtok: Some(0.006),
                 ..Default::default()
             },
         );
@@ -453,7 +455,7 @@ mod tests {
                 usd_per_mtok: 0.0,
                 input_usd_per_mtok: 0.30,
                 output_usd_per_mtok: 1.20,
-                cache_read_usd_per_mtok: 0.006,
+                cache_read_usd_per_mtok: Some(0.006),
                 ..Default::default()
             },
         );
@@ -474,6 +476,37 @@ mod tests {
             (off_cost - 0.15).abs() < 1e-9,
             "the standard rate billed {off_cost}"
         );
+    }
+
+    #[test]
+    fn sync_preserves_an_explicit_zero_cache_rate() {
+        let body = r#"{
+            "free-cache": {
+                "input_cost_per_token": 0.000001,
+                "output_cost_per_token": 0.000002,
+                "cache_read_input_token_cost": 0
+            }
+        }"#;
+        let mut models = HashMap::new();
+        assert_eq!(merge_litellm(&mut models, body).unwrap(), 1);
+        assert_eq!(
+            models["free-cache"].cache_read_usd_per_mtok,
+            Some(0.0),
+            "an explicit zero cache rate must not become None"
+        );
+    }
+
+    #[test]
+    fn sync_preserves_an_absent_cache_rate() {
+        let body = r#"{
+            "unset-cache": {
+                "input_cost_per_token": 0.000001,
+                "output_cost_per_token": 0.000002
+            }
+        }"#;
+        let mut models = HashMap::new();
+        assert_eq!(merge_litellm(&mut models, body).unwrap(), 1);
+        assert_eq!(models["unset-cache"].cache_read_usd_per_mtok, None);
     }
 
     #[test]
