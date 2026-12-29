@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "generated": "2026-12-28",
+  "generated": "2026-12-29",
   "source": "litellm+openrouter (public) + ncz peak-pricing overlay",
   "models": {
     "abliteration/abliterated-model": {
@@ -860,10 +860,6 @@
     "anthropic/claude-opus-4.1": {
       "input_usd_per_mtok": 15.0,
       "output_usd_per_mtok": 75.0
-    },
-    "anthropic/claude-opus-4.1:batch": {
-      "input_usd_per_mtok": 7.5,
-      "output_usd_per_mtok": 37.5
     },
     "anthropic/claude-opus-4.5": {
       "input_usd_per_mtok": 5.0,
@@ -7789,8 +7785,8 @@
       "cache_read_usd_per_mtok": 1.0
     },
     "cognitivecomputations/dolphin-mistral-24b-venice-edition": {
-      "input_usd_per_mtok": 0.19999999999999998,
-      "output_usd_per_mtok": 0.8999999999999999
+      "input_usd_per_mtok": 0.09999999999999999,
+      "output_usd_per_mtok": 0.44999999999999996
     },
     "cohere.command-light-text-v14": {
       "input_usd_per_mtok": 0.3,
@@ -8914,7 +8910,17 @@
       "input_usd_per_mtok": 0.0,
       "output_usd_per_mtok": 0.0
     },
+    "databricks/system.ai.claude-fable-5-1-pre-efs-zdr": {
+      "input_usd_per_mtok": 9.99999,
+      "output_usd_per_mtok": 50.00002,
+      "cache_read_usd_per_mtok": 0.24997
+    },
     "databricks/system.ai.claude-fable-5-2": {
+      "input_usd_per_mtok": 8.00002,
+      "output_usd_per_mtok": 40.000029999999995,
+      "cache_read_usd_per_mtok": 0.19999
+    },
+    "databricks/system.ai.claude-fable-5-2-pre-efs-zdr": {
       "input_usd_per_mtok": 8.00002,
       "output_usd_per_mtok": 40.000029999999995,
       "cache_read_usd_per_mtok": 0.19999
@@ -10030,11 +10036,11 @@
       }
     },
     "deepseek/deepseek-v4.1-flash-1017": {
-      "input_usd_per_mtok": 0.098,
-      "output_usd_per_mtok": 0.29400000000000004,
+      "input_usd_per_mtok": 0.04,
+      "output_usd_per_mtok": 0.3,
       "off_peak": {
-        "input_usd_per_mtok": 0.049,
-        "output_usd_per_mtok": 0.147,
+        "input_usd_per_mtok": 0.02,
+        "output_usd_per_mtok": 0.15,
         "window_start_utc_min": 990,
         "window_end_utc_min": 30
       }
@@ -10060,20 +10066,20 @@
       }
     },
     "deepseek/deepseek-v4.1-flash-1214": {
-      "input_usd_per_mtok": 0.02,
-      "output_usd_per_mtok": 0.09999999999999999,
+      "input_usd_per_mtok": 0.015,
+      "output_usd_per_mtok": 0.06,
       "off_peak": {
-        "input_usd_per_mtok": 0.01,
-        "output_usd_per_mtok": 0.05,
+        "input_usd_per_mtok": 0.0075,
+        "output_usd_per_mtok": 0.03,
         "window_start_utc_min": 990,
         "window_end_utc_min": 30
       }
     },
     "deepseek/deepseek-v4.1-flash-1214:batch": {
-      "input_usd_per_mtok": 0.023,
+      "input_usd_per_mtok": 0.038000000000000006,
       "output_usd_per_mtok": 0.135,
       "off_peak": {
-        "input_usd_per_mtok": 0.0115,
+        "input_usd_per_mtok": 0.019,
         "output_usd_per_mtok": 0.0675,
         "window_start_utc_min": 990,
         "window_end_utc_min": 30
@@ -12400,6 +12406,11 @@
       "output_usd_per_mtok": 3.3000000000000003,
       "cache_read_usd_per_mtok": 0.195
     },
+    "fireworks_ai/accounts/fireworks/routers/glm-5p4-spot": {
+      "input_usd_per_mtok": 0.7,
+      "output_usd_per_mtok": 2.2,
+      "cache_read_usd_per_mtok": 0.13
+    },
     "fireworks_ai/accounts/fireworks/routers/glm-fast-latest": {
       "input_usd_per_mtok": 2.0999999999999996,
       "output_usd_per_mtok": 6.6000000000000005,
@@ -14252,10 +14263,6 @@
       "input_usd_per_mtok": 0.09999999999999999,
       "output_usd_per_mtok": 0.39999999999999997
     },
-    "google/gemini-2.5-pro-preview": {
-      "input_usd_per_mtok": 1.25,
-      "output_usd_per_mtok": 10.0
-    },
     "google/gemini-3-flash-preview": {
       "input_usd_per_mtok": 0.5,
       "output_usd_per_mtok": 3.0
@@ -14268,15 +14275,7 @@
       "input_usd_per_mtok": 2.0,
       "output_usd_per_mtok": 12.0
     },
-    "google/gemini-3-pro-image-preview": {
-      "input_usd_per_mtok": 2.0,
-      "output_usd_per_mtok": 12.0
-    },
     "google/gemini-3.1-flash-image": {
-      "input_usd_per_mtok": 0.5,
-      "output_usd_per_mtok": 3.0
-    },
-    "google/gemini-3.1-flash-image-preview": {
       "input_usd_per_mtok": 0.5,
       "output_usd_per_mtok": 3.0
     },
@@ -14291,10 +14290,6 @@
     "google/gemini-3.1-flash-lite-image:batch": {
       "input_usd_per_mtok": 0.125,
       "output_usd_per_mtok": 0.75
-    },
-    "google/gemini-3.1-flash-lite-preview": {
-      "input_usd_per_mtok": 0.25,
-      "output_usd_per_mtok": 1.5
     },
     "google/gemini-3.1-flash-lite:batch": {
       "input_usd_per_mtok": 0.125,
@@ -14445,8 +14440,8 @@
       "output_usd_per_mtok": 0.117
     },
     "google/gemma-4-31b-it": {
-      "input_usd_per_mtok": 0.19999999999999998,
-      "output_usd_per_mtok": 0.39999999999999997
+      "input_usd_per_mtok": 0.083,
+      "output_usd_per_mtok": 0.13899999999999998
     },
     "google/gemma-4-31b-it:free": {
       "input_usd_per_mtok": 0.0,
@@ -16469,7 +16464,7 @@
       "cache_read_usd_per_mtok": 0.002
     },
     "meta/muse-glimmer-1.5": {
-      "input_usd_per_mtok": 0.29,
+      "input_usd_per_mtok": 0.3,
       "output_usd_per_mtok": 1.2
     },
     "meta/muse-glimmer-1.5:tee": {
@@ -20523,8 +20518,8 @@
       "output_usd_per_mtok": 0.24
     },
     "qwen/qwen3-235b-a22b-2507": {
-      "input_usd_per_mtok": 0.14,
-      "output_usd_per_mtok": 0.7999999999999999
+      "input_usd_per_mtok": 0.09,
+      "output_usd_per_mtok": 0.55
     },
     "qwen/qwen3-30b-a3b": {
       "input_usd_per_mtok": 0.12,
@@ -20547,8 +20542,8 @@
       "output_usd_per_mtok": 1.0
     },
     "qwen/qwen3-coder-30b-a3b-instruct": {
-      "input_usd_per_mtok": 0.15,
-      "output_usd_per_mtok": 0.6
+      "input_usd_per_mtok": 0.07,
+      "output_usd_per_mtok": 0.28
     },
     "qwen/qwen3-coder-flash": {
       "input_usd_per_mtok": 0.195,
@@ -22634,8 +22629,8 @@
       "output_usd_per_mtok": 0.24
     },
     "thinkingmachines/inkling-2-small": {
-      "input_usd_per_mtok": 0.15,
-      "output_usd_per_mtok": 0.5
+      "input_usd_per_mtok": 0.19,
+      "output_usd_per_mtok": 1.5
     },
     "thinkingmachines/inkling-2-small:tee": {
       "input_usd_per_mtok": 0.3,
@@ -25032,6 +25027,11 @@
       "output_usd_per_mtok": 1.0,
       "cache_read_usd_per_mtok": 0.04
     },
+    "wandb/thinkingmachines/Inkling-2-Small": {
+      "input_usd_per_mtok": 0.3,
+      "output_usd_per_mtok": 1.0,
+      "cache_read_usd_per_mtok": 0.029
+    },
     "wandb/zai-org/GLM-5.2": {
       "input_usd_per_mtok": 0.62,
       "output_usd_per_mtok": 2.42,
@@ -25700,11 +25700,11 @@
       "output_usd_per_mtok": 10.0
     },
     "~deepseek/deepseek-flash-latest": {
-      "input_usd_per_mtok": 0.01,
-      "output_usd_per_mtok": 0.05,
+      "input_usd_per_mtok": 0.0075,
+      "output_usd_per_mtok": 0.03,
       "peak": {
-        "input_usd_per_mtok": 0.02,
-        "output_usd_per_mtok": 0.1,
+        "input_usd_per_mtok": 0.015,
+        "output_usd_per_mtok": 0.06,
         "windows": [
           {
             "window_start_utc_min": 60,
