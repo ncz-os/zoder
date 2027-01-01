@@ -1,10 +1,10 @@
 {
   "source": "public: litellm+openrouter pricing + public bench overlay + ncz known-good swe overlay",
-  "arena_date": "2026-12-31",
-  "generated": "2026-12-31",
-  "count": 5216,
-  "routable": 94,
-  "scored": 3482,
+  "arena_date": "2027-01-01",
+  "generated": "2027-01-01",
+  "count": 5275,
+  "routable": 93,
+  "scored": 3526,
   "models": [
     {
       "id": "abliteration/abliterated-model",
@@ -3691,8 +3691,8 @@
       "paid": true,
       "gated_reason": "paid (non-zero public price)",
       "economics": {
-        "input_usd_per_mtok": 0.5,
-        "output_usd_per_mtok": 1.498,
+        "input_usd_per_mtok": 0.40900000000000003,
+        "output_usd_per_mtok": 1.226,
         "source": "openrouter"
       }
     },
@@ -9299,10 +9299,10 @@
       "paid": true,
       "gated_reason": "paid (non-zero public price)",
       "economics": {
-        "input_usd_per_mtok": 4.4,
-        "output_usd_per_mtok": 22.0,
+        "input_usd_per_mtok": 5.5,
+        "output_usd_per_mtok": 33.0,
         "source": "litellm",
-        "cache_read_usd_per_mtok": 0.44
+        "cache_read_usd_per_mtok": 0.55
       },
       "agentic_score": 0.74,
       "w_swe": 0.74,
@@ -9376,10 +9376,10 @@
       "paid": true,
       "gated_reason": "paid (non-zero public price)",
       "economics": {
-        "input_usd_per_mtok": 4.4,
-        "output_usd_per_mtok": 22.0,
+        "input_usd_per_mtok": 5.5,
+        "output_usd_per_mtok": 33.0,
         "source": "litellm",
-        "cache_read_usd_per_mtok": 0.44
+        "cache_read_usd_per_mtok": 0.55
       },
       "agentic_score": 0.629,
       "w_swe": 0.93,
@@ -11446,10 +11446,10 @@
       "paid": true,
       "gated_reason": "paid (non-zero public price)",
       "economics": {
-        "input_usd_per_mtok": 4.0,
-        "output_usd_per_mtok": 20.0,
+        "input_usd_per_mtok": 5.0,
+        "output_usd_per_mtok": 30.0,
         "source": "litellm",
-        "cache_read_usd_per_mtok": 0.39999999999999997
+        "cache_read_usd_per_mtok": 0.5
       },
       "agentic_score": 0.74,
       "w_swe": 0.74,
@@ -11553,10 +11553,10 @@
       "paid": true,
       "gated_reason": "paid (non-zero public price)",
       "economics": {
-        "input_usd_per_mtok": 4.0,
-        "output_usd_per_mtok": 20.0,
+        "input_usd_per_mtok": 5.0,
+        "output_usd_per_mtok": 30.0,
         "source": "litellm",
-        "cache_read_usd_per_mtok": 0.39999999999999997
+        "cache_read_usd_per_mtok": 0.5
       },
       "agentic_score": 0.629,
       "w_swe": 0.93,
@@ -11609,10 +11609,10 @@
       "paid": true,
       "gated_reason": "paid (non-zero public price)",
       "economics": {
-        "input_usd_per_mtok": 4.0,
-        "output_usd_per_mtok": 20.0,
+        "input_usd_per_mtok": 5.0,
+        "output_usd_per_mtok": 30.0,
         "source": "litellm",
-        "cache_read_usd_per_mtok": 0.39999999999999997
+        "cache_read_usd_per_mtok": 0.5
       },
       "agentic_score": 0.74,
       "w_swe": 0.74,
@@ -12764,10 +12764,10 @@
       "paid": true,
       "gated_reason": "paid (non-zero public price)",
       "economics": {
-        "input_usd_per_mtok": 5.5,
-        "output_usd_per_mtok": 27.5,
+        "input_usd_per_mtok": 6.875,
+        "output_usd_per_mtok": 41.25,
         "source": "litellm",
-        "cache_read_usd_per_mtok": 0.55
+        "cache_read_usd_per_mtok": 0.6875
       },
       "agentic_score": 0.629,
       "w_swe": 0.93,
@@ -13853,10 +13853,10 @@
       "paid": true,
       "gated_reason": "paid (non-zero public price)",
       "economics": {
-        "input_usd_per_mtok": 4.4,
-        "output_usd_per_mtok": 22.0,
+        "input_usd_per_mtok": 5.5,
+        "output_usd_per_mtok": 33.0,
         "source": "litellm",
-        "cache_read_usd_per_mtok": 0.44
+        "cache_read_usd_per_mtok": 0.55
       },
       "agentic_score": 0.74,
       "w_swe": 0.74,
@@ -13930,10 +13930,10 @@
       "paid": true,
       "gated_reason": "paid (non-zero public price)",
       "economics": {
-        "input_usd_per_mtok": 4.4,
-        "output_usd_per_mtok": 22.0,
+        "input_usd_per_mtok": 5.5,
+        "output_usd_per_mtok": 33.0,
         "source": "litellm",
-        "cache_read_usd_per_mtok": 0.44
+        "cache_read_usd_per_mtok": 0.55
       },
       "agentic_score": 0.629,
       "w_swe": 0.93,
@@ -17322,10 +17322,10 @@
       "paid": true,
       "gated_reason": "paid (non-zero public price)",
       "economics": {
-        "input_usd_per_mtok": 4.0,
-        "output_usd_per_mtok": 20.0,
+        "input_usd_per_mtok": 5.0,
+        "output_usd_per_mtok": 30.0,
         "source": "litellm",
-        "cache_read_usd_per_mtok": 0.39999999999999997
+        "cache_read_usd_per_mtok": 0.5
       },
       "agentic_score": 0.629,
       "w_swe": 0.93,
@@ -17378,10 +17378,10 @@
       "paid": true,
       "gated_reason": "paid (non-zero public price)",
       "economics": {
-        "input_usd_per_mtok": 4.0,
-        "output_usd_per_mtok": 20.0,
+        "input_usd_per_mtok": 5.0,
+        "output_usd_per_mtok": 30.0,
         "source": "litellm",
-        "cache_read_usd_per_mtok": 0.39999999999999997
+        "cache_read_usd_per_mtok": 0.5
       },
       "agentic_score": 0.74,
       "w_swe": 0.74,
@@ -54292,7 +54292,7 @@
       "gated_reason": "paid (non-zero public price)",
       "economics": {
         "input_usd_per_mtok": 15.00002,
-        "output_usd_per_mtok": 75.0001,
+        "output_usd_per_mtok": 75.00003,
         "source": "litellm",
         "cache_read_usd_per_mtok": 1.50003
       },
@@ -54322,7 +54322,7 @@
       "gated_reason": "paid (non-zero public price)",
       "economics": {
         "input_usd_per_mtok": 15.00002,
-        "output_usd_per_mtok": 75.0001,
+        "output_usd_per_mtok": 75.00003,
         "source": "litellm",
         "cache_read_usd_per_mtok": 1.50003
       },
@@ -55091,10 +55091,10 @@
       "paid": true,
       "gated_reason": "paid (non-zero public price)",
       "economics": {
-        "input_usd_per_mtok": 0.74998,
-        "output_usd_per_mtok": 3.7499700000000002,
+        "input_usd_per_mtok": 1.49996,
+        "output_usd_per_mtok": 7.4999400000000005,
         "source": "litellm",
-        "cache_read_usd_per_mtok": 0.07497000000000001
+        "cache_read_usd_per_mtok": 0.14994000000000002
       }
     },
     {
@@ -55108,10 +55108,10 @@
       "paid": true,
       "gated_reason": "paid (non-zero public price)",
       "economics": {
-        "input_usd_per_mtok": 0.74998,
-        "output_usd_per_mtok": 3.7499700000000002,
+        "input_usd_per_mtok": 1.49996,
+        "output_usd_per_mtok": 7.4999400000000005,
         "source": "litellm",
-        "cache_read_usd_per_mtok": 0.07497000000000001
+        "cache_read_usd_per_mtok": 0.14994000000000002
       }
     },
     {
@@ -55955,7 +55955,7 @@
       "paid": true,
       "gated_reason": "paid (non-zero public price)",
       "economics": {
-        "input_usd_per_mtok": 3.99994,
+        "input_usd_per_mtok": 4.00001,
         "output_usd_per_mtok": 19.99998,
         "source": "litellm",
         "cache_read_usd_per_mtok": 0.39998
@@ -56116,6 +56116,66 @@
       }
     },
     {
+      "id": "databricks/system.ai.claude-fable-5",
+      "host": "databricks",
+      "leaf": "system.ai.claude-fable-5",
+      "family": "databricks",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 9.99999,
+        "output_usd_per_mtok": 50.00002,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 1.0000200000000001
+      },
+      "agentic_score": 0.74,
+      "w_swe": 0.74,
+      "capability": {
+        "swe_verified": {
+          "acc": 74.0,
+          "source": "ncz-known-good",
+          "harness": "curated"
+        }
+      },
+      "workflows": {
+        "single_pass": 0.94,
+        "grind": 0.93
+      }
+    },
+    {
+      "id": "databricks/system.ai.claude-fable-5-1",
+      "host": "databricks",
+      "leaf": "system.ai.claude-fable-5-1",
+      "family": "databricks",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 9.99999,
+        "output_usd_per_mtok": 50.00002,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.24997
+      },
+      "agentic_score": 0.74,
+      "w_swe": 0.74,
+      "capability": {
+        "swe_verified": {
+          "acc": 74.0,
+          "source": "ncz-known-good",
+          "harness": "curated"
+        }
+      },
+      "workflows": {
+        "single_pass": 0.94,
+        "grind": 0.93
+      }
+    },
+    {
       "id": "databricks/system.ai.claude-fable-5-1-pre-efs-zdr",
       "host": "databricks",
       "leaf": "system.ai.claude-fable-5-1-pre-efs-zdr",
@@ -56206,6 +56266,276 @@
       }
     },
     {
+      "id": "databricks/system.ai.claude-haiku-4-5",
+      "host": "databricks",
+      "leaf": "system.ai.claude-haiku-4-5",
+      "family": "databricks",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 1.0000200000000001,
+        "output_usd_per_mtok": 5.00003,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.10003000000000001
+      },
+      "agentic_score": 0.74,
+      "w_swe": 0.74,
+      "capability": {
+        "swe_verified": {
+          "acc": 74.0,
+          "source": "ncz-known-good",
+          "harness": "curated"
+        }
+      },
+      "workflows": {
+        "single_pass": 0.94,
+        "grind": 0.93
+      }
+    },
+    {
+      "id": "databricks/system.ai.claude-haiku-5-5",
+      "host": "databricks",
+      "leaf": "system.ai.claude-haiku-5-5",
+      "family": "databricks",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 0.10003000000000001,
+        "output_usd_per_mtok": 0.5000100000000001,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.01001
+      },
+      "agentic_score": 0.74,
+      "w_swe": 0.74,
+      "capability": {
+        "swe_verified": {
+          "acc": 74.0,
+          "source": "ncz-known-good",
+          "harness": "curated"
+        }
+      },
+      "workflows": {
+        "single_pass": 0.94,
+        "grind": 0.93
+      }
+    },
+    {
+      "id": "databricks/system.ai.claude-opus-4-1",
+      "host": "databricks",
+      "leaf": "system.ai.claude-opus-4-1",
+      "family": "databricks",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 15.00002,
+        "output_usd_per_mtok": 75.00003,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 1.50003
+      },
+      "agentic_score": 0.8,
+      "w_swe": 0.8,
+      "capability": {
+        "swe_verified": {
+          "acc": 80.0,
+          "source": "ncz-known-good",
+          "harness": "curated"
+        }
+      },
+      "workflows": {
+        "single_pass": 0.98,
+        "grind": 0.98
+      }
+    },
+    {
+      "id": "databricks/system.ai.claude-opus-4-5",
+      "host": "databricks",
+      "leaf": "system.ai.claude-opus-4-5",
+      "family": "databricks",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 5.00003,
+        "output_usd_per_mtok": 25.00001,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.5000100000000001
+      },
+      "agentic_score": 0.8,
+      "w_swe": 0.8,
+      "capability": {
+        "swe_verified": {
+          "acc": 80.0,
+          "source": "ncz-known-good",
+          "harness": "curated"
+        }
+      },
+      "workflows": {
+        "single_pass": 0.98,
+        "grind": 0.98
+      }
+    },
+    {
+      "id": "databricks/system.ai.claude-opus-4-6",
+      "host": "databricks",
+      "leaf": "system.ai.claude-opus-4-6",
+      "family": "databricks",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 5.00003,
+        "output_usd_per_mtok": 25.00001,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.5000100000000001
+      },
+      "agentic_score": 0.8,
+      "w_swe": 0.8,
+      "capability": {
+        "swe_verified": {
+          "acc": 80.0,
+          "source": "ncz-known-good",
+          "harness": "curated"
+        }
+      },
+      "workflows": {
+        "single_pass": 0.98,
+        "grind": 0.98
+      }
+    },
+    {
+      "id": "databricks/system.ai.claude-opus-4-7",
+      "host": "databricks",
+      "leaf": "system.ai.claude-opus-4-7",
+      "family": "databricks",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 5.00003,
+        "output_usd_per_mtok": 25.00001,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.5000100000000001
+      },
+      "agentic_score": 0.8,
+      "w_swe": 0.8,
+      "capability": {
+        "swe_verified": {
+          "acc": 80.0,
+          "source": "ncz-known-good",
+          "harness": "curated"
+        }
+      },
+      "workflows": {
+        "single_pass": 0.98,
+        "grind": 0.98
+      }
+    },
+    {
+      "id": "databricks/system.ai.claude-opus-4-8",
+      "host": "databricks",
+      "leaf": "system.ai.claude-opus-4-8",
+      "family": "databricks",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 5.00003,
+        "output_usd_per_mtok": 25.00001,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.5000100000000001
+      },
+      "agentic_score": 0.8,
+      "w_swe": 0.8,
+      "capability": {
+        "swe_verified": {
+          "acc": 80.0,
+          "source": "ncz-known-good",
+          "harness": "curated"
+        }
+      },
+      "workflows": {
+        "single_pass": 0.98,
+        "grind": 0.98
+      }
+    },
+    {
+      "id": "databricks/system.ai.claude-opus-5",
+      "host": "databricks",
+      "leaf": "system.ai.claude-opus-5",
+      "family": "databricks",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 5.00003,
+        "output_usd_per_mtok": 25.00001,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.5000100000000001
+      },
+      "agentic_score": 0.8,
+      "w_swe": 0.8,
+      "capability": {
+        "swe_verified": {
+          "acc": 80.0,
+          "source": "ncz-known-good",
+          "harness": "curated"
+        }
+      },
+      "workflows": {
+        "single_pass": 0.98,
+        "grind": 0.98
+      }
+    },
+    {
+      "id": "databricks/system.ai.claude-opus-5-5",
+      "host": "databricks",
+      "leaf": "system.ai.claude-opus-5-5",
+      "family": "databricks",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 4.00001,
+        "output_usd_per_mtok": 19.99998,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.19999
+      },
+      "agentic_score": 0.8,
+      "w_swe": 0.8,
+      "capability": {
+        "swe_verified": {
+          "acc": 80.0,
+          "source": "ncz-known-good",
+          "harness": "curated"
+        }
+      },
+      "workflows": {
+        "single_pass": 0.98,
+        "grind": 0.98
+      }
+    },
+    {
       "id": "databricks/system.ai.claude-opus-5-6",
       "host": "databricks",
       "leaf": "system.ai.claude-opus-5-6",
@@ -56236,6 +56566,126 @@
       }
     },
     {
+      "id": "databricks/system.ai.claude-sonnet-4-5",
+      "host": "databricks",
+      "leaf": "system.ai.claude-sonnet-4-5",
+      "family": "databricks",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 2.99999,
+        "output_usd_per_mtok": 15.00002,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.30002
+      },
+      "agentic_score": 0.77,
+      "w_swe": 0.77,
+      "capability": {
+        "swe_verified": {
+          "acc": 77.0,
+          "source": "ncz-known-good",
+          "harness": "curated"
+        }
+      },
+      "workflows": {
+        "single_pass": 0.96,
+        "grind": 0.96
+      }
+    },
+    {
+      "id": "databricks/system.ai.claude-sonnet-4-6",
+      "host": "databricks",
+      "leaf": "system.ai.claude-sonnet-4-6",
+      "family": "databricks",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 2.99999,
+        "output_usd_per_mtok": 15.00002,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.30002
+      },
+      "agentic_score": 0.77,
+      "w_swe": 0.77,
+      "capability": {
+        "swe_verified": {
+          "acc": 77.0,
+          "source": "ncz-known-good",
+          "harness": "curated"
+        }
+      },
+      "workflows": {
+        "single_pass": 0.96,
+        "grind": 0.96
+      }
+    },
+    {
+      "id": "databricks/system.ai.claude-sonnet-5",
+      "host": "databricks",
+      "leaf": "system.ai.claude-sonnet-5",
+      "family": "databricks",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 1.99997,
+        "output_usd_per_mtok": 9.99999,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.19999
+      },
+      "agentic_score": 0.77,
+      "w_swe": 0.77,
+      "capability": {
+        "swe_verified": {
+          "acc": 77.0,
+          "source": "ncz-known-good",
+          "harness": "curated"
+        }
+      },
+      "workflows": {
+        "single_pass": 0.96,
+        "grind": 0.96
+      }
+    },
+    {
+      "id": "databricks/system.ai.claude-sonnet-5-5",
+      "host": "databricks",
+      "leaf": "system.ai.claude-sonnet-5-5",
+      "family": "databricks",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 1.99997,
+        "output_usd_per_mtok": 9.99999,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.10003000000000001
+      },
+      "agentic_score": 0.77,
+      "w_swe": 0.77,
+      "capability": {
+        "swe_verified": {
+          "acc": 77.0,
+          "source": "ncz-known-good",
+          "harness": "curated"
+        }
+      },
+      "workflows": {
+        "single_pass": 0.96,
+        "grind": 0.96
+      }
+    },
+    {
       "id": "databricks/system.ai.claude-sonnet-5-6",
       "host": "databricks",
       "leaf": "system.ai.claude-sonnet-5-6",
@@ -56263,6 +56713,313 @@
       "workflows": {
         "single_pass": 0.96,
         "grind": 0.96
+      }
+    },
+    {
+      "id": "databricks/system.ai.databricks-gemini-3-1-flash-image",
+      "host": "databricks",
+      "leaf": "system.ai.databricks-gemini-3-1-flash-image",
+      "family": "databricks",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 0.6250300000000001,
+        "output_usd_per_mtok": 3.7499700000000002,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.6250300000000001
+      }
+    },
+    {
+      "id": "databricks/system.ai.databricks-gemini-3-pro-image",
+      "host": "databricks",
+      "leaf": "system.ai.databricks-gemini-3-pro-image",
+      "family": "databricks",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 2.49998,
+        "output_usd_per_mtok": 15.00002,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 2.49998
+      }
+    },
+    {
+      "id": "databricks/system.ai.databricks-gemini-4-argon",
+      "host": "databricks",
+      "leaf": "system.ai.databricks-gemini-4-argon",
+      "family": "databricks",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 5.00003,
+        "output_usd_per_mtok": 25.00001,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.24997
+      }
+    },
+    {
+      "id": "databricks/system.ai.databricks-gemini-nano-banana-2-1",
+      "host": "databricks",
+      "leaf": "system.ai.databricks-gemini-nano-banana-2-1",
+      "family": "databricks",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 1.87502,
+        "output_usd_per_mtok": 9.375029999999999,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.18753
+      }
+    },
+    {
+      "id": "databricks/system.ai.deepseek-v4-1-flash-1017",
+      "host": "databricks",
+      "leaf": "system.ai.deepseek-v4-1-flash-1017",
+      "family": "databricks",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 0.30002,
+        "output_usd_per_mtok": 1.20001,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.007
+      },
+      "agentic_score": 0.7,
+      "w_swe": 0.7,
+      "capability": {
+        "swe_verified": {
+          "acc": 70.0,
+          "source": "ncz-known-good",
+          "harness": "curated"
+        }
+      },
+      "workflows": {
+        "single_pass": 0.9,
+        "grind": 0.85
+      }
+    },
+    {
+      "id": "databricks/system.ai.deepseek-v4-1-flash-1017-fast",
+      "host": "databricks",
+      "leaf": "system.ai.deepseek-v4-1-flash-1017-fast",
+      "family": "databricks",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 0.59997,
+        "output_usd_per_mtok": 2.40002,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.014
+      },
+      "agentic_score": 0.7,
+      "w_swe": 0.7,
+      "capability": {
+        "swe_verified": {
+          "acc": 70.0,
+          "source": "ncz-known-good",
+          "harness": "curated"
+        }
+      },
+      "workflows": {
+        "single_pass": 0.9,
+        "grind": 0.85
+      }
+    },
+    {
+      "id": "databricks/system.ai.deepseek-v4-1-flash-1214",
+      "host": "databricks",
+      "leaf": "system.ai.deepseek-v4-1-flash-1214",
+      "family": "databricks",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 0.24997,
+        "output_usd_per_mtok": 1.0000200000000001,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.00497
+      },
+      "agentic_score": 0.7,
+      "w_swe": 0.7,
+      "capability": {
+        "swe_verified": {
+          "acc": 70.0,
+          "source": "ncz-known-good",
+          "harness": "curated"
+        }
+      },
+      "workflows": {
+        "single_pass": 0.9,
+        "grind": 0.85
+      }
+    },
+    {
+      "id": "databricks/system.ai.deepseek-v4-1-flash-1214-fast",
+      "host": "databricks",
+      "leaf": "system.ai.deepseek-v4-1-flash-1214-fast",
+      "family": "databricks",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 0.5000100000000001,
+        "output_usd_per_mtok": 1.99997,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.01001
+      },
+      "agentic_score": 0.7,
+      "w_swe": 0.7,
+      "capability": {
+        "swe_verified": {
+          "acc": 70.0,
+          "source": "ncz-known-good",
+          "harness": "curated"
+        }
+      },
+      "workflows": {
+        "single_pass": 0.9,
+        "grind": 0.85
+      }
+    },
+    {
+      "id": "databricks/system.ai.gemini-3-1-flash-lite",
+      "host": "databricks",
+      "leaf": "system.ai.gemini-3-1-flash-lite",
+      "family": "databricks",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 0.31248,
+        "output_usd_per_mtok": 1.87502,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.031219999999999998
+      }
+    },
+    {
+      "id": "databricks/system.ai.gemini-3-1-pro",
+      "host": "databricks",
+      "leaf": "system.ai.gemini-3-1-pro",
+      "family": "databricks",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 2.49998,
+        "output_usd_per_mtok": 15.00002,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.24997
+      }
+    },
+    {
+      "id": "databricks/system.ai.gemini-3-5-flash",
+      "host": "databricks",
+      "leaf": "system.ai.gemini-3-5-flash",
+      "family": "databricks",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 1.87502,
+        "output_usd_per_mtok": 11.249979999999999,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.18753
+      }
+    },
+    {
+      "id": "databricks/system.ai.gemini-3-5-flash-lite",
+      "host": "databricks",
+      "leaf": "system.ai.gemini-3-5-flash-lite",
+      "family": "databricks",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 0.37499,
+        "output_usd_per_mtok": 3.12501,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.03752
+      }
+    },
+    {
+      "id": "databricks/system.ai.gemini-3-7-flash",
+      "host": "databricks",
+      "leaf": "system.ai.gemini-3-7-flash",
+      "family": "databricks",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 1.49996,
+        "output_usd_per_mtok": 7.4999400000000005,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.14994000000000002
+      }
+    },
+    {
+      "id": "databricks/system.ai.gemini-3-8-flash",
+      "host": "databricks",
+      "leaf": "system.ai.gemini-3-8-flash",
+      "family": "databricks",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 1.49996,
+        "output_usd_per_mtok": 7.4999400000000005,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.14994000000000002
+      }
+    },
+    {
+      "id": "databricks/system.ai.gemini-3-flash",
+      "host": "databricks",
+      "leaf": "system.ai.gemini-3-flash",
+      "family": "databricks",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 0.6250300000000001,
+        "output_usd_per_mtok": 3.7499700000000002,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.06251
       }
     },
     {
@@ -56334,6 +57091,400 @@
       }
     },
     {
+      "id": "databricks/system.ai.gemma-3-12b",
+      "host": "databricks",
+      "leaf": "system.ai.gemma-3-12b",
+      "family": "databricks",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 0.15001,
+        "output_usd_per_mtok": 0.5000100000000001,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.15001
+      }
+    },
+    {
+      "id": "databricks/system.ai.glm-5-2",
+      "host": "databricks",
+      "leaf": "system.ai.glm-5-2",
+      "family": "databricks",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 1.4,
+        "output_usd_per_mtok": 4.399990000000001,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.25998
+      },
+      "agentic_score": 0.68,
+      "w_swe": 0.68,
+      "capability": {
+        "swe_verified": {
+          "acc": 68.0,
+          "source": "ncz-known-good",
+          "harness": "curated"
+        }
+      },
+      "workflows": {
+        "single_pass": 0.86,
+        "grind": 0.78
+      }
+    },
+    {
+      "id": "databricks/system.ai.glm-5-3",
+      "host": "databricks",
+      "leaf": "system.ai.glm-5-3",
+      "family": "databricks",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 1.4,
+        "output_usd_per_mtok": 4.399990000000001,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.25998
+      },
+      "agentic_score": 0.68,
+      "w_swe": 0.68,
+      "capability": {
+        "swe_verified": {
+          "acc": 68.0,
+          "source": "ncz-known-good",
+          "harness": "curated"
+        }
+      },
+      "workflows": {
+        "single_pass": 0.86,
+        "grind": 0.78
+      }
+    },
+    {
+      "id": "databricks/system.ai.glm-5-3-flash",
+      "host": "databricks",
+      "leaf": "system.ai.glm-5-3-flash",
+      "family": "databricks",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 0.15001,
+        "output_usd_per_mtok": 0.5000100000000001,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.030029999999999998
+      },
+      "agentic_score": 0.68,
+      "w_swe": 0.68,
+      "capability": {
+        "swe_verified": {
+          "acc": 68.0,
+          "source": "ncz-known-good",
+          "harness": "curated"
+        }
+      },
+      "workflows": {
+        "single_pass": 0.86,
+        "grind": 0.78
+      }
+    },
+    {
+      "id": "databricks/system.ai.glm-5-4",
+      "host": "databricks",
+      "leaf": "system.ai.glm-5-4",
+      "family": "databricks",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 1.4,
+        "output_usd_per_mtok": 4.399990000000001,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.25998
+      },
+      "agentic_score": 0.68,
+      "w_swe": 0.68,
+      "capability": {
+        "swe_verified": {
+          "acc": 68.0,
+          "source": "ncz-known-good",
+          "harness": "curated"
+        }
+      },
+      "workflows": {
+        "single_pass": 0.86,
+        "grind": 0.78
+      }
+    },
+    {
+      "id": "databricks/system.ai.gpt-5-1",
+      "host": "databricks",
+      "leaf": "system.ai.gpt-5-1",
+      "family": "databricks",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 1.24999,
+        "output_usd_per_mtok": 9.99999,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.12502
+      },
+      "agentic_score": 0.74,
+      "w_swe": 0.74,
+      "capability": {
+        "swe_verified": {
+          "acc": 74.0,
+          "source": "ncz-known-good",
+          "harness": "curated"
+        }
+      },
+      "workflows": {
+        "single_pass": 0.94,
+        "grind": 0.9
+      }
+    },
+    {
+      "id": "databricks/system.ai.gpt-5-2",
+      "host": "databricks",
+      "leaf": "system.ai.gpt-5-2",
+      "family": "databricks",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 1.75,
+        "output_usd_per_mtok": 14.0,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.175
+      },
+      "agentic_score": 0.74,
+      "w_swe": 0.74,
+      "capability": {
+        "swe_verified": {
+          "acc": 74.0,
+          "source": "ncz-known-good",
+          "harness": "curated"
+        }
+      },
+      "workflows": {
+        "single_pass": 0.94,
+        "grind": 0.9
+      }
+    },
+    {
+      "id": "databricks/system.ai.gpt-5-4",
+      "host": "databricks",
+      "leaf": "system.ai.gpt-5-4",
+      "family": "databricks",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 2.49998,
+        "output_usd_per_mtok": 15.00002,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.24997
+      },
+      "agentic_score": 0.74,
+      "w_swe": 0.74,
+      "capability": {
+        "swe_verified": {
+          "acc": 74.0,
+          "source": "ncz-known-good",
+          "harness": "curated"
+        }
+      },
+      "workflows": {
+        "single_pass": 0.94,
+        "grind": 0.9
+      }
+    },
+    {
+      "id": "databricks/system.ai.gpt-5-4-mini",
+      "host": "databricks",
+      "leaf": "system.ai.gpt-5-4-mini",
+      "family": "databricks",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 0.74998,
+        "output_usd_per_mtok": 4.50002,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.07497000000000001
+      },
+      "agentic_score": 0.74,
+      "w_swe": 0.74,
+      "capability": {
+        "swe_verified": {
+          "acc": 74.0,
+          "source": "ncz-known-good",
+          "harness": "curated"
+        }
+      },
+      "workflows": {
+        "single_pass": 0.94,
+        "grind": 0.9
+      }
+    },
+    {
+      "id": "databricks/system.ai.gpt-5-4-nano",
+      "host": "databricks",
+      "leaf": "system.ai.gpt-5-4-nano",
+      "family": "databricks",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 0.19999,
+        "output_usd_per_mtok": 1.24999,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.02002
+      },
+      "agentic_score": 0.74,
+      "w_swe": 0.74,
+      "capability": {
+        "swe_verified": {
+          "acc": 74.0,
+          "source": "ncz-known-good",
+          "harness": "curated"
+        }
+      },
+      "workflows": {
+        "single_pass": 0.94,
+        "grind": 0.9
+      }
+    },
+    {
+      "id": "databricks/system.ai.gpt-5-6-luna",
+      "host": "databricks",
+      "leaf": "system.ai.gpt-5-6-luna",
+      "family": "databricks",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 0.19999,
+        "output_usd_per_mtok": 1.20001,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.02002
+      },
+      "agentic_score": 0.74,
+      "w_swe": 0.74,
+      "capability": {
+        "swe_verified": {
+          "acc": 74.0,
+          "source": "ncz-known-good",
+          "harness": "curated"
+        }
+      },
+      "workflows": {
+        "single_pass": 0.94,
+        "grind": 0.9
+      }
+    },
+    {
+      "id": "databricks/system.ai.gpt-5-6-sol",
+      "host": "databricks",
+      "leaf": "system.ai.gpt-5-6-sol",
+      "family": "databricks",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 5.00003,
+        "output_usd_per_mtok": 29.999969999999998,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.5000100000000001
+      },
+      "agentic_score": 0.74,
+      "w_swe": 0.74,
+      "capability": {
+        "swe_verified": {
+          "acc": 74.0,
+          "source": "ncz-known-good",
+          "harness": "curated"
+        }
+      },
+      "workflows": {
+        "single_pass": 0.94,
+        "grind": 0.9
+      }
+    },
+    {
+      "id": "databricks/system.ai.gpt-5-6-terra",
+      "host": "databricks",
+      "leaf": "system.ai.gpt-5-6-terra",
+      "family": "databricks",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 1.99997,
+        "output_usd_per_mtok": 12.00003,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.19999
+      },
+      "agentic_score": 0.74,
+      "w_swe": 0.74,
+      "capability": {
+        "swe_verified": {
+          "acc": 74.0,
+          "source": "ncz-known-good",
+          "harness": "curated"
+        }
+      },
+      "workflows": {
+        "single_pass": 0.94,
+        "grind": 0.9
+      }
+    },
+    {
+      "id": "databricks/system.ai.gpt-6-1-terra",
+      "host": "databricks",
+      "leaf": "system.ai.gpt-6-1-terra",
+      "family": "databricks",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 1.0000200000000001,
+        "output_usd_per_mtok": 5.00003,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.049980000000000004
+      }
+    },
+    {
       "id": "databricks/system.ai.gpt-6-2-astra",
       "host": "databricks",
       "leaf": "system.ai.gpt-6-2-astra",
@@ -56368,6 +57519,143 @@
       }
     },
     {
+      "id": "databricks/system.ai.gpt-6-astra",
+      "host": "databricks",
+      "leaf": "system.ai.gpt-6-astra",
+      "family": "databricks",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 9.99999,
+        "output_usd_per_mtok": 50.00002,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 1.0000200000000001
+      }
+    },
+    {
+      "id": "databricks/system.ai.gpt-oss-120b",
+      "host": "databricks",
+      "leaf": "system.ai.gpt-oss-120b",
+      "family": "databricks",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 0.15001,
+        "output_usd_per_mtok": 0.59997,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.15001
+      },
+      "agentic_score": 0.55,
+      "w_swe": 0.55,
+      "capability": {
+        "swe_verified": {
+          "acc": 55.0,
+          "source": "ncz-known-good",
+          "harness": "curated"
+        }
+      },
+      "workflows": {
+        "single_pass": 0.72,
+        "grind": 0.46
+      }
+    },
+    {
+      "id": "databricks/system.ai.gpt-oss-20b",
+      "host": "databricks",
+      "leaf": "system.ai.gpt-oss-20b",
+      "family": "databricks",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 0.07,
+        "output_usd_per_mtok": 0.30002,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.07
+      },
+      "agentic_score": 0.5,
+      "w_swe": 0.5,
+      "capability": {
+        "swe_verified": {
+          "acc": 50.0,
+          "source": "ncz-known-good",
+          "harness": "curated"
+        }
+      },
+      "workflows": {
+        "single_pass": 0.66,
+        "grind": 0.42
+      }
+    },
+    {
+      "id": "databricks/system.ai.grok-4-6",
+      "host": "databricks",
+      "leaf": "system.ai.grok-4-6",
+      "family": "databricks",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 1.9999800000000003,
+        "output_usd_per_mtok": 6.00001,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.50002
+      },
+      "agentic_score": 0.6,
+      "w_swe": 0.6,
+      "capability": {
+        "swe_verified": {
+          "acc": 60.0,
+          "source": "ncz-known-good",
+          "harness": "curated"
+        }
+      },
+      "workflows": {
+        "single_pass": 0.78,
+        "grind": 0.62
+      }
+    },
+    {
+      "id": "databricks/system.ai.grok-4-7",
+      "host": "databricks",
+      "leaf": "system.ai.grok-4-7",
+      "family": "databricks",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 1.9999800000000003,
+        "output_usd_per_mtok": 6.00001,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.50002
+      },
+      "agentic_score": 0.6,
+      "w_swe": 0.6,
+      "capability": {
+        "swe_verified": {
+          "acc": 60.0,
+          "source": "ncz-known-good",
+          "harness": "curated"
+        }
+      },
+      "workflows": {
+        "single_pass": 0.78,
+        "grind": 0.62
+      }
+    },
+    {
       "id": "databricks/system.ai.kimi-k3",
       "host": "databricks",
       "leaf": "system.ai.kimi-k3",
@@ -56395,6 +57683,190 @@
       "workflows": {
         "single_pass": 0.8,
         "grind": 0.52
+      }
+    },
+    {
+      "id": "databricks/system.ai.kimi-k3-1-pro",
+      "host": "databricks",
+      "leaf": "system.ai.kimi-k3-1-pro",
+      "family": "databricks",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 1.99997,
+        "output_usd_per_mtok": 9.99999,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.19999
+      },
+      "agentic_score": 0.6,
+      "w_swe": 0.6,
+      "capability": {
+        "swe_verified": {
+          "acc": 60.0,
+          "source": "ncz-known-good",
+          "harness": "curated"
+        }
+      },
+      "workflows": {
+        "single_pass": 0.8,
+        "grind": 0.52
+      }
+    },
+    {
+      "id": "databricks/system.ai.kimi-k3-1-pro-fast",
+      "host": "databricks",
+      "leaf": "system.ai.kimi-k3-1-pro-fast",
+      "family": "databricks",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 4.00001,
+        "output_usd_per_mtok": 19.99998,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.39998
+      },
+      "agentic_score": 0.6,
+      "w_swe": 0.6,
+      "capability": {
+        "swe_verified": {
+          "acc": 60.0,
+          "source": "ncz-known-good",
+          "harness": "curated"
+        }
+      },
+      "workflows": {
+        "single_pass": 0.8,
+        "grind": 0.52
+      }
+    },
+    {
+      "id": "databricks/system.ai.llama-4-maverick",
+      "host": "databricks",
+      "leaf": "system.ai.llama-4-maverick",
+      "family": "databricks",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 0.5000100000000001,
+        "output_usd_per_mtok": 1.50003,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.5000100000000001
+      },
+      "agentic_score": 0.48,
+      "w_swe": 0.48,
+      "capability": {
+        "swe_verified": {
+          "acc": 48.0,
+          "source": "ncz-known-good",
+          "harness": "curated"
+        }
+      },
+      "workflows": {
+        "single_pass": 0.62,
+        "grind": 0.4
+      }
+    },
+    {
+      "id": "databricks/system.ai.meta-llama-3-1-8b-instruct",
+      "host": "databricks",
+      "leaf": "system.ai.meta-llama-3-1-8b-instruct",
+      "family": "databricks",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 0.15001,
+        "output_usd_per_mtok": 0.45003000000000004,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.15001
+      }
+    },
+    {
+      "id": "databricks/system.ai.meta-llama-3-3-70b-instruct",
+      "host": "databricks",
+      "leaf": "system.ai.meta-llama-3-3-70b-instruct",
+      "family": "databricks",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 0.5000100000000001,
+        "output_usd_per_mtok": 1.50003,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.5000100000000001
+      }
+    },
+    {
+      "id": "databricks/system.ai.qwen3-next-80b-a3b-instruct",
+      "host": "databricks",
+      "leaf": "system.ai.qwen3-next-80b-a3b-instruct",
+      "family": "databricks",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 0.15001,
+        "output_usd_per_mtok": 1.20001,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.15001
+      },
+      "agentic_score": 0.6,
+      "w_swe": 0.6,
+      "capability": {
+        "swe_verified": {
+          "acc": 60.0,
+          "source": "ncz-known-good",
+          "harness": "curated"
+        }
+      },
+      "workflows": {
+        "single_pass": 0.78,
+        "grind": 0.66
+      }
+    },
+    {
+      "id": "databricks/system.ai.qwen35-122b-a10b",
+      "host": "databricks",
+      "leaf": "system.ai.qwen35-122b-a10b",
+      "family": "databricks",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 0.22000999999999998,
+        "output_usd_per_mtok": 2.20003,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.22000999999999998
+      },
+      "agentic_score": 0.6,
+      "w_swe": 0.6,
+      "capability": {
+        "swe_verified": {
+          "acc": 60.0,
+          "source": "ncz-known-good",
+          "harness": "curated"
+        }
+      },
+      "workflows": {
+        "single_pass": 0.78,
+        "grind": 0.66
       }
     },
     {
@@ -61762,8 +63234,8 @@
       "paid": true,
       "gated_reason": "paid (non-zero public price)",
       "economics": {
-        "input_usd_per_mtok": 0.049999999999999996,
-        "output_usd_per_mtok": 0.24,
+        "input_usd_per_mtok": 0.13,
+        "output_usd_per_mtok": 0.59,
         "source": "openrouter"
       },
       "agentic_score": 0.649,
@@ -61910,8 +63382,8 @@
       "paid": true,
       "gated_reason": "paid (non-zero public price)",
       "economics": {
-        "input_usd_per_mtok": 0.3,
-        "output_usd_per_mtok": 1.2,
+        "input_usd_per_mtok": 0.15,
+        "output_usd_per_mtok": 0.6,
         "source": "openrouter"
       },
       "agentic_score": 0.649,
@@ -73831,7 +75303,7 @@
         "input_usd_per_mtok": 0.15,
         "output_usd_per_mtok": 0.6,
         "source": "litellm",
-        "cache_read_usd_per_mtok": 0.003
+        "cache_read_usd_per_mtok": 0.0
       },
       "agentic_score": 0.6,
       "w_swe": 0.6,
@@ -76332,10 +77804,10 @@
       "paid": true,
       "gated_reason": "paid (non-zero public price)",
       "economics": {
-        "input_usd_per_mtok": 0.75,
-        "output_usd_per_mtok": 3.75,
+        "input_usd_per_mtok": 1.5,
+        "output_usd_per_mtok": 7.5,
         "source": "litellm",
-        "cache_read_usd_per_mtok": 0.075
+        "cache_read_usd_per_mtok": 0.15
       }
     },
     {
@@ -76852,10 +78324,10 @@
       "paid": true,
       "gated_reason": "paid (non-zero public price)",
       "economics": {
-        "input_usd_per_mtok": 0.75,
-        "output_usd_per_mtok": 3.75,
+        "input_usd_per_mtok": 1.5,
+        "output_usd_per_mtok": 7.5,
         "source": "litellm",
-        "cache_read_usd_per_mtok": 0.075
+        "cache_read_usd_per_mtok": 0.15
       },
       "agentic_score": 0.778,
       "arena_coding_elo": 1537.9,
@@ -76937,10 +78409,10 @@
       "paid": true,
       "gated_reason": "paid (non-zero public price)",
       "economics": {
-        "input_usd_per_mtok": 0.75,
-        "output_usd_per_mtok": 3.75,
+        "input_usd_per_mtok": 1.5,
+        "output_usd_per_mtok": 7.5,
         "source": "litellm",
-        "cache_read_usd_per_mtok": 0.075
+        "cache_read_usd_per_mtok": 0.15
       },
       "agentic_score": 0.523,
       "arena_coding_elo": 1585.2,
@@ -77207,10 +78679,10 @@
       "paid": true,
       "gated_reason": "paid (non-zero public price)",
       "economics": {
-        "input_usd_per_mtok": 0.75,
-        "output_usd_per_mtok": 3.75,
+        "input_usd_per_mtok": 1.5,
+        "output_usd_per_mtok": 7.5,
         "source": "litellm",
-        "cache_read_usd_per_mtok": 0.075
+        "cache_read_usd_per_mtok": 0.15
       }
     },
     {
@@ -77389,10 +78861,10 @@
       "paid": true,
       "gated_reason": "paid (non-zero public price)",
       "economics": {
-        "input_usd_per_mtok": 1.0,
-        "output_usd_per_mtok": 5.0,
+        "input_usd_per_mtok": 2.0,
+        "output_usd_per_mtok": 10.0,
         "source": "litellm",
-        "cache_read_usd_per_mtok": 0.09999999999999999
+        "cache_read_usd_per_mtok": 0.19999999999999998
       }
     },
     {
@@ -77406,8 +78878,8 @@
       "paid": true,
       "gated_reason": "paid (non-zero public price)",
       "economics": {
-        "input_usd_per_mtok": 1.0,
-        "output_usd_per_mtok": 5.0,
+        "input_usd_per_mtok": 2.0,
+        "output_usd_per_mtok": 10.0,
         "source": "litellm"
       }
     },
@@ -79687,6 +81159,36 @@
         "output_usd_per_mtok": 20.0,
         "source": "litellm",
         "cache_read_usd_per_mtok": 0.19999999999999998
+      },
+      "agentic_score": 0.6,
+      "w_swe": 0.6,
+      "capability": {
+        "swe_verified": {
+          "acc": 60.0,
+          "source": "ncz-known-good",
+          "harness": "curated"
+        }
+      },
+      "workflows": {
+        "single_pass": 0.8,
+        "grind": 0.52
+      }
+    },
+    {
+      "id": "global.moonshotai.kimi-k3.2-flash",
+      "host": "",
+      "leaf": "global.moonshotai.kimi-k3.2-flash",
+      "family": "global.moonshotai.kimi-k3.2-flash",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 0.36,
+        "output_usd_per_mtok": 1.44,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.0072
       },
       "agentic_score": 0.6,
       "w_swe": 0.6,
@@ -85279,8 +86781,8 @@
       "paid": true,
       "gated_reason": "paid (non-zero public price)",
       "economics": {
-        "input_usd_per_mtok": 0.75,
-        "output_usd_per_mtok": 3.75,
+        "input_usd_per_mtok": 1.5,
+        "output_usd_per_mtok": 7.5,
         "source": "openrouter"
       },
       "agentic_score": 0.778,
@@ -85315,8 +86817,8 @@
       "paid": true,
       "gated_reason": "paid (non-zero public price)",
       "economics": {
-        "input_usd_per_mtok": 0.375,
-        "output_usd_per_mtok": 1.875,
+        "input_usd_per_mtok": 0.75,
+        "output_usd_per_mtok": 3.75,
         "source": "openrouter"
       }
     },
@@ -85331,8 +86833,8 @@
       "paid": true,
       "gated_reason": "paid (non-zero public price)",
       "economics": {
-        "input_usd_per_mtok": 0.75,
-        "output_usd_per_mtok": 3.75,
+        "input_usd_per_mtok": 1.5,
+        "output_usd_per_mtok": 7.5,
         "source": "openrouter"
       },
       "agentic_score": 0.507,
@@ -85378,8 +86880,8 @@
       "paid": true,
       "gated_reason": "paid (non-zero public price)",
       "economics": {
-        "input_usd_per_mtok": 0.375,
-        "output_usd_per_mtok": 1.875,
+        "input_usd_per_mtok": 0.75,
+        "output_usd_per_mtok": 3.75,
         "source": "openrouter"
       }
     },
@@ -85394,8 +86896,8 @@
       "paid": true,
       "gated_reason": "paid (non-zero public price)",
       "economics": {
-        "input_usd_per_mtok": 0.8250000000000001,
-        "output_usd_per_mtok": 4.125,
+        "input_usd_per_mtok": 1.6500000000000001,
+        "output_usd_per_mtok": 8.25,
         "source": "openrouter"
       },
       "agentic_score": 0.523,
@@ -85445,8 +86947,8 @@
       "paid": true,
       "gated_reason": "paid (non-zero public price)",
       "economics": {
-        "input_usd_per_mtok": 0.375,
-        "output_usd_per_mtok": 1.875,
+        "input_usd_per_mtok": 0.75,
+        "output_usd_per_mtok": 3.75,
         "source": "openrouter"
       }
     },
@@ -98056,22 +99558,6 @@
       }
     },
     {
-      "id": "microsoft/phi-4",
-      "host": "microsoft",
-      "leaf": "phi-4",
-      "family": "microsoft",
-      "kind": "chat",
-      "route_candidate": false,
-      "free": false,
-      "paid": true,
-      "gated_reason": "paid (non-zero public price)",
-      "economics": {
-        "input_usd_per_mtok": 0.07,
-        "output_usd_per_mtok": 0.14,
-        "source": "openrouter"
-      }
-    },
-    {
       "id": "microsoft_365_copilot/chat",
       "host": "microsoft_365_copilot",
       "leaf": "chat",
@@ -100397,64 +101883,6 @@
       "workflows": {
         "single_pass": 0.76,
         "grind": 0.62
-      }
-    },
-    {
-      "id": "mistralai/codestral-2508",
-      "host": "mistralai",
-      "leaf": "codestral-2508",
-      "family": "mistralai",
-      "kind": "chat",
-      "route_candidate": false,
-      "free": false,
-      "paid": true,
-      "gated_reason": "paid (non-zero public price)",
-      "economics": {
-        "input_usd_per_mtok": 0.3,
-        "output_usd_per_mtok": 0.8999999999999999,
-        "source": "openrouter"
-      },
-      "agentic_score": 0.56,
-      "w_swe": 0.56,
-      "capability": {
-        "swe_verified": {
-          "acc": 56.0,
-          "source": "ncz-known-good",
-          "harness": "curated"
-        }
-      },
-      "workflows": {
-        "single_pass": 0.74,
-        "grind": 0.52
-      }
-    },
-    {
-      "id": "mistralai/codestral-2508:batch",
-      "host": "mistralai",
-      "leaf": "codestral-2508:batch",
-      "family": "mistralai",
-      "kind": "chat",
-      "route_candidate": false,
-      "free": false,
-      "paid": true,
-      "gated_reason": "paid (non-zero public price)",
-      "economics": {
-        "input_usd_per_mtok": 0.15,
-        "output_usd_per_mtok": 0.44999999999999996,
-        "source": "openrouter"
-      },
-      "agentic_score": 0.56,
-      "w_swe": 0.56,
-      "capability": {
-        "swe_verified": {
-          "acc": 56.0,
-          "source": "ncz-known-good",
-          "harness": "curated"
-        }
-      },
-      "workflows": {
-        "single_pass": 0.74,
-        "grind": 0.52
       }
     },
     {
@@ -114804,8 +116232,8 @@
       "paid": true,
       "gated_reason": "paid (non-zero public price)",
       "economics": {
-        "input_usd_per_mtok": 0.16999999999999998,
-        "output_usd_per_mtok": 0.36,
+        "input_usd_per_mtok": 0.07,
+        "output_usd_per_mtok": 0.19999999999999998,
         "source": "openrouter"
       },
       "agentic_score": 0.5,
@@ -121458,6 +122886,98 @@
       }
     },
     {
+      "id": "perplexity_orchestrator/perplexity/deepseek-v4.1-flash",
+      "host": "perplexity_orchestrator",
+      "leaf": "perplexity/deepseek-v4.1-flash",
+      "family": "perplexity_orchestrator",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 0.3,
+        "output_usd_per_mtok": 1.2,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.006
+      },
+      "agentic_score": 0.649,
+      "w_swe": 0.996,
+      "capability": {
+        "terminal_bench": {
+          "acc": 56.97,
+          "date": "2026-12-14",
+          "harness": "Claude Code",
+          "source": "terminal-bench"
+        }
+      },
+      "workflows": {
+        "single_pass": 0.9,
+        "grind": 0.85
+      },
+      "arena_coding_elo": 1695.5,
+      "arena_webdev_elo": 1695.5,
+      "preference": {
+        "arena_agent": {
+          "rank": 30,
+          "score": 0.0549,
+          "source": "arena.ai"
+        },
+        "arena_webdev": {
+          "rank": 22,
+          "rating": 1695.5,
+          "source": "arena.ai",
+          "votes": 10372
+        }
+      }
+    },
+    {
+      "id": "perplexity_orchestrator/perplexity/deepseek-v4.1-flash-1214",
+      "host": "perplexity_orchestrator",
+      "leaf": "perplexity/deepseek-v4.1-flash-1214",
+      "family": "perplexity_orchestrator",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 0.3,
+        "output_usd_per_mtok": 1.2,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.006
+      },
+      "agentic_score": 0.649,
+      "w_swe": 0.996,
+      "capability": {
+        "terminal_bench": {
+          "acc": 56.97,
+          "date": "2026-12-14",
+          "harness": "Claude Code",
+          "source": "terminal-bench"
+        }
+      },
+      "workflows": {
+        "single_pass": 0.9,
+        "grind": 0.85
+      },
+      "arena_coding_elo": 1695.5,
+      "arena_webdev_elo": 1695.5,
+      "preference": {
+        "arena_agent": {
+          "rank": 30,
+          "score": 0.0549,
+          "source": "arena.ai"
+        },
+        "arena_webdev": {
+          "rank": 22,
+          "rating": 1695.5,
+          "source": "arena.ai",
+          "votes": 10372
+        }
+      }
+    },
+    {
       "id": "perplexity_orchestrator/perplexity/glm-5.3",
       "host": "perplexity_orchestrator",
       "leaf": "perplexity/glm-5.3",
@@ -121515,15 +123035,15 @@
       "leaf": "perplexity/glm-5.3-flash",
       "family": "perplexity_orchestrator",
       "kind": "chat",
-      "route_candidate": true,
-      "free": true,
-      "paid": false,
-      "gated_reason": null,
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
       "economics": {
-        "input_usd_per_mtok": 0.0,
-        "output_usd_per_mtok": 0.0,
+        "input_usd_per_mtok": 0.15,
+        "output_usd_per_mtok": 0.5,
         "source": "litellm",
-        "cache_read_usd_per_mtok": 0.0
+        "cache_read_usd_per_mtok": 0.03
       },
       "agentic_score": 0.633,
       "w_swe": 0.927,
@@ -123030,8 +124550,8 @@
       "paid": true,
       "gated_reason": "paid (non-zero public price)",
       "economics": {
-        "input_usd_per_mtok": 0.26,
-        "output_usd_per_mtok": 2.6,
+        "input_usd_per_mtok": 0.195,
+        "output_usd_per_mtok": 1.56,
         "source": "openrouter"
       },
       "agentic_score": 0.43,
@@ -123293,7 +124813,7 @@
       "paid": true,
       "gated_reason": "paid (non-zero public price)",
       "economics": {
-        "input_usd_per_mtok": 0.44999999999999996,
+        "input_usd_per_mtok": 0.32,
         "output_usd_per_mtok": 3.1999999999999997,
         "source": "openrouter"
       },
@@ -126402,8 +127922,8 @@
       "paid": true,
       "gated_reason": "paid (non-zero public price)",
       "economics": {
-        "input_usd_per_mtok": 0.125,
-        "output_usd_per_mtok": 0.39999999999999997,
+        "input_usd_per_mtok": 0.26,
+        "output_usd_per_mtok": 1.0,
         "source": "openrouter"
       },
       "agentic_score": 0.403,
@@ -136968,8 +138488,8 @@
       "paid": true,
       "gated_reason": "paid (non-zero public price)",
       "economics": {
-        "input_usd_per_mtok": 0.075,
-        "output_usd_per_mtok": 0.3,
+        "input_usd_per_mtok": 0.09,
+        "output_usd_per_mtok": 0.36,
         "source": "litellm",
         "cache_read_usd_per_mtok": 0.0015
       },
@@ -137523,6 +139043,36 @@
           "source": "arena.ai",
           "votes": 8588
         }
+      }
+    },
+    {
+      "id": "together_ai/moonshotai/Kimi-K3.1-Pro-spot",
+      "host": "together_ai",
+      "leaf": "moonshotai/Kimi-K3.1-Pro-spot",
+      "family": "together_ai",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 1.0,
+        "output_usd_per_mtok": 5.0,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.09999999999999999
+      },
+      "agentic_score": 0.6,
+      "w_swe": 0.6,
+      "capability": {
+        "swe_verified": {
+          "acc": 60.0,
+          "source": "ncz-known-good",
+          "harness": "curated"
+        }
+      },
+      "workflows": {
+        "single_pass": 0.8,
+        "grind": 0.52
       }
     },
     {
@@ -140327,6 +141877,36 @@
         "output_usd_per_mtok": 22.0,
         "source": "litellm",
         "cache_read_usd_per_mtok": 0.22
+      },
+      "agentic_score": 0.6,
+      "w_swe": 0.6,
+      "capability": {
+        "swe_verified": {
+          "acc": 60.0,
+          "source": "ncz-known-good",
+          "harness": "curated"
+        }
+      },
+      "workflows": {
+        "single_pass": 0.8,
+        "grind": 0.52
+      }
+    },
+    {
+      "id": "us.moonshotai.kimi-k3.2-flash",
+      "host": "",
+      "leaf": "us.moonshotai.kimi-k3.2-flash",
+      "family": "us.moonshotai.kimi-k3.2-flash",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 0.396,
+        "output_usd_per_mtok": 1.584,
+        "source": "litellm",
+        "cache_read_usd_per_mtok": 0.00792
       },
       "agentic_score": 0.6,
       "w_swe": 0.6,
@@ -152241,6 +153821,35 @@
       }
     },
     {
+      "id": "z-ai/glm-5.4:tee",
+      "host": "z-ai",
+      "leaf": "glm-5.4:tee",
+      "family": "z-ai",
+      "kind": "chat",
+      "route_candidate": false,
+      "free": false,
+      "paid": true,
+      "gated_reason": "paid (non-zero public price)",
+      "economics": {
+        "input_usd_per_mtok": 1.4,
+        "output_usd_per_mtok": 4.4,
+        "source": "openrouter"
+      },
+      "agentic_score": 0.68,
+      "w_swe": 0.68,
+      "capability": {
+        "swe_verified": {
+          "acc": 68.0,
+          "source": "ncz-known-good",
+          "harness": "curated"
+        }
+      },
+      "workflows": {
+        "single_pass": 0.86,
+        "grind": 0.78
+      }
+    },
+    {
       "id": "z-ai/glm-5v-turbo",
       "host": "z-ai",
       "leaf": "glm-5v-turbo",
@@ -153574,8 +155183,8 @@
       "paid": true,
       "gated_reason": "paid (non-zero public price)",
       "economics": {
-        "input_usd_per_mtok": 0.3,
-        "output_usd_per_mtok": 1.2,
+        "input_usd_per_mtok": 0.15,
+        "output_usd_per_mtok": 0.6,
         "source": "openrouter"
       },
       "agentic_score": 0.68,
@@ -154159,8 +155768,8 @@
       "paid": true,
       "gated_reason": "paid (non-zero public price)",
       "economics": {
-        "input_usd_per_mtok": 1.7999999999999998,
-        "output_usd_per_mtok": 5.75,
+        "input_usd_per_mtok": 1.4,
+        "output_usd_per_mtok": 4.4,
         "source": "openrouter"
       },
       "agentic_score": 0.58,
